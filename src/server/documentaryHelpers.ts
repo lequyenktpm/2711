@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import {
   DocumentaryAsset,
+  DocumentaryAssetResolveItem,
 } from '../engine/documentarySchema.ts';
 import {
   probeMediaMeta,
@@ -27,11 +29,34 @@ const ALLOWED_VIDEO_MIME: Record<string, string> = {
   'video/x-m4v': '.m4v',
 };
 
-const ALLOWED_WIKIMEDIA_HOSTS = new Set([
-  'commons.wikimedia.org',
-  'upload.wikimedia.org',
-  'en.wikipedia.org',
-]);
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === 'metadata.google.internal' ||
+    h === '169.254.169.254'
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(h);
+  if (ipVer === 4) {
+    const parts = h.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  } else if (ipVer === 6) {
+    if (h === '::1' || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function escapeXml(raw: string): string {
   return String(raw || '')
@@ -43,7 +68,7 @@ function escapeXml(raw: string): string {
 }
 
 function buildArchivalPlateSvg(title: string, yearLabel: string, query: string): string {
-  const safeTitle = escapeXml((title || 'Tư liệu lịch sử').slice(0, 64));
+  const safeTitle = escapeXml((title || 'Tư liệu minh họa').slice(0, 64));
   const safeYear = escapeXml((yearLabel || 'ARCHIVE PLATE').slice(0, 32));
   const safeQuery = escapeXml((query || '').slice(0, 72));
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800">
@@ -146,9 +171,69 @@ export async function saveUploadedDocumentaryAsset(
   return saveUploadedDocumentaryBinaryAsset(fileName, mime, buf);
 }
 
-async function fetchWikimediaArchivalImage(
-  query: string,
-): Promise<{ buffer: Buffer; ext: string; credit: string } | null> {
+interface DownloadedMediaPayload {
+  buffer: Buffer;
+  ext: string;
+  mimeType: string;
+  source: DocumentaryAsset['source'];
+  credit: string;
+}
+
+async function downloadVerifiedExternalMedia(
+  candidateUrl: string,
+  source: DocumentaryAsset['source'],
+  credit: string,
+): Promise<DownloadedMediaPayload | null> {
+  try {
+    const parsed = new URL(candidateUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (isPrivateOrBlockedHost(parsed.hostname)) return null;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    const res = await fetch(parsed.toString(), {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'KineticSubDocumentaryStudio/1.0 (Educational Documentary Engine)',
+        Accept: 'image/*,*/*;q=0.8',
+      },
+    }).finally(() => clearTimeout(timer));
+
+    if (!res.ok) return null;
+    const rawCt = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    let ext = ALLOWED_IMAGE_MIME[rawCt];
+    let mimeType = rawCt;
+    if (!ext) {
+      const pathExt = path.extname(parsed.pathname).toLowerCase();
+      if (pathExt === '.jpg' || pathExt === '.jpeg') {
+        ext = '.jpg';
+        mimeType = 'image/jpeg';
+      } else if (pathExt === '.png') {
+        ext = '.png';
+        mimeType = 'image/png';
+      } else if (pathExt === '.webp') {
+        ext = '.webp';
+        mimeType = 'image/webp';
+      }
+    }
+    if (!ext || ext === '.svg') return null;
+
+    const arr = Buffer.from(await res.arrayBuffer());
+    if (arr.byteLength < 1024 || arr.byteLength > 12 * 1024 * 1024) return null;
+
+    return {
+      buffer: arr,
+      ext,
+      mimeType: mimeType || 'image/jpeg',
+      source,
+      credit,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWikimediaCommonsImage(query: string): Promise<DownloadedMediaPayload | null> {
   const q = String(query || '').trim();
   if (!q) return null;
   try {
@@ -160,16 +245,13 @@ async function fetchWikimediaArchivalImage(
     searchUrl.searchParams.set('gsrsearch', q);
     searchUrl.searchParams.set('gsrlimit', '5');
     searchUrl.searchParams.set('prop', 'imageinfo');
-    searchUrl.searchParams.set('iiprop', 'url|mime|extmetadata');
+    searchUrl.searchParams.set('iiprop', 'url|mime');
     searchUrl.searchParams.set('iiurlwidth', '1440');
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
     const res = await fetch(searchUrl.toString(), {
-      signal: controller.signal,
+      signal: AbortSignal.timeout(7000),
       headers: { 'User-Agent': 'KineticSubDocumentaryStudio/1.0' },
-    }).finally(() => clearTimeout(timer));
-
+    });
     if (!res.ok) return null;
     const json = (await res.json()) as {
       query?: {
@@ -177,51 +259,22 @@ async function fetchWikimediaArchivalImage(
           string,
           {
             title?: string;
-            imageinfo?: Array<{
-              thumburl?: string;
-              url?: string;
-              mime?: string;
-              extmetadata?: { Artist?: { value?: string } };
-            }>;
+            imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string }>;
           }
         >;
       };
     };
 
-    const pages = Object.values(json.query?.pages || {});
-    for (const p of pages) {
+    for (const p of Object.values(json.query?.pages || {})) {
       const info = p.imageinfo?.[0];
       if (!info) continue;
       const mime = String(info.mime || '').toLowerCase();
       if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') continue;
-      const candidateUrl = info.thumburl || info.url;
-      if (!candidateUrl) continue;
-
-      const parsed = new URL(candidateUrl);
-      if (parsed.protocol !== 'https:' || !ALLOWED_WIKIMEDIA_HOSTS.has(parsed.hostname)) {
-        continue;
-      }
-
-      const imgCtrl = new AbortController();
-      const imgTimer = setTimeout(() => imgCtrl.abort(), 8000);
-      const imgRes = await fetch(parsed.toString(), {
-        signal: imgCtrl.signal,
-        headers: { 'User-Agent': 'KineticSubDocumentaryStudio/1.0' },
-      }).finally(() => clearTimeout(imgTimer));
-
-      if (!imgRes.ok) continue;
-      const ct = String(imgRes.headers.get('content-type') || mime).split(';')[0].trim().toLowerCase();
-      const ext = ALLOWED_IMAGE_MIME[ct];
-      if (!ext || ext === '.svg') continue;
-      const arr = Buffer.from(await imgRes.arrayBuffer());
-      if (arr.byteLength < 1024 || arr.byteLength > 8 * 1024 * 1024) continue;
-
+      const url = info.thumburl || info.url;
+      if (!url) continue;
       const cleanTitle = (p.title || 'Wikimedia Commons').replace(/^File:/i, '').slice(0, 60);
-      return {
-        buffer: arr,
-        ext,
-        credit: `Wikimedia Commons · ${cleanTitle}`,
-      };
+      const dl = await downloadVerifiedExternalMedia(url, 'wikimedia', `Wikimedia Commons · ${cleanTitle}`);
+      if (dl) return dl;
     }
     return null;
   } catch {
@@ -229,64 +282,318 @@ async function fetchWikimediaArchivalImage(
   }
 }
 
+async function fetchWikipediaPageImage(query: string): Promise<DownloadedMediaPayload | null> {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  try {
+    const url = new URL('https://en.wikipedia.org/w/api.php');
+    url.searchParams.set('action', 'query');
+    url.searchParams.set('format', 'json');
+    url.searchParams.set('generator', 'search');
+    url.searchParams.set('gsrsearch', q);
+    url.searchParams.set('gsrlimit', '4');
+    url.searchParams.set('prop', 'pageimages');
+    url.searchParams.set('piprop', 'thumbnail|original');
+    url.searchParams.set('pithumbsize', '1400');
+
+    const res = await fetch(url.toString(), {
+      signal: AbortSignal.timeout(6500),
+      headers: { 'User-Agent': 'KineticSubDocumentaryStudio/1.0' },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            title?: string;
+            thumbnail?: { source?: string };
+            original?: { source?: string };
+          }
+        >;
+      };
+    };
+    for (const p of Object.values(json.query?.pages || {})) {
+      const src = p.thumbnail?.source || p.original?.source;
+      if (!src) continue;
+      const dl = await downloadVerifiedExternalMedia(src, 'wikipedia', `Wikipedia · ${p.title || q}`.slice(0, 80));
+      if (dl) return dl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchNasaLibraryImage(query: string): Promise<DownloadedMediaPayload | null> {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  try {
+    const url = new URL('https://images-api.nasa.gov/search');
+    url.searchParams.set('q', q);
+    url.searchParams.set('media_type', 'image');
+
+    const res = await fetch(url.toString(), {
+      signal: AbortSignal.timeout(6500),
+      headers: { 'User-Agent': 'KineticSubDocumentaryStudio/1.0' },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      collection?: {
+        items?: Array<{
+          data?: Array<{ title?: string }>;
+          links?: Array<{ href?: string; rel?: string; render?: string }>;
+        }>;
+      };
+    };
+    const items = json.collection?.items || [];
+    for (const item of items.slice(0, 5)) {
+      const link = item.links?.find((l) => l.href && (l.rel === 'preview' || l.render === 'image'));
+      if (!link?.href) continue;
+      const title = item.data?.[0]?.title || q;
+      const dl = await downloadVerifiedExternalMedia(link.href, 'nasa', `NASA Image Library · ${title.slice(0, 52)}`);
+      if (dl) return dl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchOpenverseImage(query: string): Promise<DownloadedMediaPayload | null> {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  try {
+    const url = new URL('https://api.openverse.org/v1/images/');
+    url.searchParams.set('q', q);
+    url.searchParams.set('page_size', '5');
+
+    const res = await fetch(url.toString(), {
+      signal: AbortSignal.timeout(7000),
+      headers: { 'User-Agent': 'KineticSubDocumentaryStudio/1.0' },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      results?: Array<{ url?: string; thumbnail?: string; title?: string; source?: string; creator?: string }>;
+    };
+    for (const r of json.results || []) {
+      const targetUrl = r.url || r.thumbnail;
+      if (!targetUrl) continue;
+      const credit = `Openverse (${r.source || 'CC'})${r.title ? ` · ${r.title.slice(0, 44)}` : ''}`;
+      const dl = await downloadVerifiedExternalMedia(targetUrl, 'openverse', credit);
+      if (dl) return dl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLibraryOfCongressImage(query: string): Promise<DownloadedMediaPayload | null> {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  try {
+    const url = new URL('https://www.loc.gov/photos/');
+    url.searchParams.set('q', q);
+    url.searchParams.set('fo', 'json');
+    url.searchParams.set('c', '4');
+
+    const res = await fetch(url.toString(), {
+      signal: AbortSignal.timeout(7000),
+      headers: { 'User-Agent': 'KineticSubDocumentaryStudio/1.0' },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      results?: Array<{ title?: string; image_url?: string[] }>;
+    };
+    for (const r of json.results || []) {
+      const urls = Array.isArray(r.image_url) ? r.image_url : [];
+      const best = urls.find((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+      if (!best) continue;
+      const dl = await downloadVerifiedExternalMedia(
+        best,
+        'loc',
+        `Library of Congress · ${(r.title || q).slice(0, 48)}`,
+      );
+      if (dl) return dl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFromMultiSources(
+  query: string,
+  directImageUrl?: string,
+): Promise<{ media: DownloadedMediaPayload | null; failureReason?: string }> {
+  const errors: string[] = [];
+
+  if (directImageUrl && /^https?:\/\//i.test(directImageUrl.trim())) {
+    const direct = await downloadVerifiedExternalMedia(
+      directImageUrl.trim(),
+      'external-url',
+      'Direct Media URL',
+    );
+    if (direct) return { media: direct };
+    errors.push(`URL trực tiếp không tải được (${directImageUrl.slice(0, 60)})`);
+  }
+
+  const rawQ = String(query || '').trim();
+  const q = rawQ
+    .replace(/\bsite:\S+/gi, ' ')
+    .replace(/\bfiletype:\S+/gi, ' ')
+    .replace(/\b(?:OR|AND)\b/g, ' ')
+    .replace(/["“”()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!q) {
+    return {
+      media: null,
+      failureReason: errors[0] || 'Thiếu từ khóa tìm kiếm media (imageQuery).',
+    };
+  }
+
+  // Try Wikimedia -> Wikipedia -> NASA -> Openverse -> Library of Congress
+  const fetchers: Array<{ name: string; fn: (queryText: string) => Promise<DownloadedMediaPayload | null> }> = [
+    { name: 'Wikimedia', fn: fetchWikimediaCommonsImage },
+    { name: 'Wikipedia', fn: fetchWikipediaPageImage },
+    { name: 'NASA', fn: fetchNasaLibraryImage },
+    { name: 'Openverse', fn: fetchOpenverseImage },
+    { name: 'Library of Congress', fn: fetchLibraryOfCongressImage },
+  ];
+
+  for (const source of fetchers) {
+    const hit = await source.fn(q);
+    if (hit) return { media: hit };
+  }
+
+  errors.push(`Không tìm hoặc tải được media phù hợp từ Wikimedia/Wikipedia/NASA/Openverse/LOC cho "${q.slice(0, 60)}"`);
+  return { media: null, failureReason: errors.join('; ') };
+}
+
+function deriveSearchQueryFromImagePrompt(imagePrompt?: string): string {
+  const raw = String(imagePrompt || '').trim();
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\b(no text|no watermarks?|no captions?|no ui letters?|photorealistic|cinematic lighting|kodak 35mm|film grain|shallow depth of field|studio photograph|documentary archival photograph style of|macro studio photograph of|4k|8k|hd)\b/gi, ' ')
+    .replace(/[,.;:()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.split(' ').slice(0, 8).join(' ');
+}
+
 export async function resolveDocumentaryAssetsOnServer(
-  queries: Array<{ sceneId: string; query: string; title: string; yearLabel?: string }>,
+  queries: Array<{
+    sceneId: string;
+    query: string;
+    imagePrompt?: string;
+    title: string;
+    yearLabel?: string;
+    imageUrl?: string;
+    assetId?: string;
+  }>,
 ): Promise<{
   assetsBySceneId: Record<string, string>;
+  assetIdsBySceneId: Record<string, string>;
   assets: DocumentaryAsset[];
+  items: DocumentaryAssetResolveItem[];
 }> {
   await fs.promises.mkdir(DOC_ASSETS_DIR, { recursive: true });
   const assetsBySceneId: Record<string, string> = {};
+  const assetIdsBySceneId: Record<string, string> = {};
   const assets: DocumentaryAsset[] = [];
+  const items: DocumentaryAssetResolveItem[] = [];
 
   for (const item of queries.slice(0, 60)) {
-    const id = crypto.randomUUID();
-    const wiki = await fetchWikimediaArchivalImage(item.query);
-    if (wiki) {
-      const diskName = `wiki-${id.slice(0, 10)}${wiki.ext}`;
+    const id = (item.assetId && item.assetId.trim()) || `asset-${crypto.randomUUID().slice(0, 12)}`;
+    const effectiveQuery =
+      String(item.query || '').trim() || deriveSearchQueryFromImagePrompt(item.imagePrompt);
+    const { media, failureReason } = await resolveFromMultiSources(effectiveQuery, item.imageUrl);
+
+    if (media) {
+      const diskName = `media-${id.replace(/^asset-/, '').slice(0, 10)}${media.ext}`;
       const diskPath = resolveDocumentaryAssetFile(diskName);
       if (diskPath) {
-        await fs.promises.writeFile(diskPath, wiki.buffer);
+        await fs.promises.writeFile(diskPath, media.buffer);
         const url = `/api/documentary/asset/${encodeURIComponent(diskName)}`;
         assetsBySceneId[item.sceneId] = url;
+        assetIdsBySceneId[item.sceneId] = id;
         assets.push({
           id,
           name: item.title,
           url,
           kind: 'image',
-          mimeType: wiki.ext === '.png' ? 'image/png' : wiki.ext === '.webp' ? 'image/webp' : 'image/jpeg',
-          source: 'wikimedia',
-          credit: wiki.credit,
-          query: item.query,
+          mimeType: media.mimeType,
+          source: media.source,
+          credit: media.credit,
+          query: effectiveQuery,
+          imagePrompt: item.imagePrompt,
           createdAt: Date.now(),
+        });
+        items.push({
+          sceneId: item.sceneId,
+          assetId: id,
+          title: item.title,
+          query: effectiveQuery,
+          imagePrompt: item.imagePrompt,
+          status: 'downloaded',
+          source: media.source,
+          url,
+          credit: media.credit,
         });
         continue;
       }
     }
 
-    // Deterministic offline/fallback archival SVG plate
-    const svg = buildArchivalPlateSvg(item.title, item.yearLabel || 'ARCHIVE', item.query);
-    const diskName = `plate-${id.slice(0, 10)}.svg`;
+    // Fallback archival SVG plate when remote download fails
+    const svg = buildArchivalPlateSvg(item.title, item.yearLabel || 'ARCHIVE', effectiveQuery || item.title);
+    const diskName = `plate-${id.replace(/^asset-/, '').slice(0, 10)}.svg`;
     const diskPath = resolveDocumentaryAssetFile(diskName);
     if (diskPath) {
       await fs.promises.writeFile(diskPath, svg, 'utf8');
       const url = `/api/documentary/asset/${encodeURIComponent(diskName)}`;
       assetsBySceneId[item.sceneId] = url;
+      assetIdsBySceneId[item.sceneId] = id;
       assets.push({
         id,
-        name: `${item.title} (Archival Plate)`,
+        name: `${item.title} (Minh họa thay thế)`,
         url,
         kind: 'image',
         mimeType: 'image/svg+xml',
         source: 'generated-plate',
-        credit: 'Archival Plate Generator',
-        query: item.query,
+        credit: 'Minh họa SVG tự động',
+        query: effectiveQuery,
+        imagePrompt: item.imagePrompt,
         createdAt: Date.now(),
+      });
+      items.push({
+        sceneId: item.sceneId,
+        assetId: id,
+        title: item.title,
+        query: effectiveQuery,
+        imagePrompt: item.imagePrompt,
+        status: 'fallback-plate',
+        source: 'generated-plate',
+        url,
+        credit: 'Minh họa SVG tự động',
+        error: failureReason || 'Không tải được media từ internet.',
+      });
+    } else {
+      items.push({
+        sceneId: item.sceneId,
+        assetId: id,
+        title: item.title,
+        query: effectiveQuery,
+        imagePrompt: item.imagePrompt,
+        status: 'error',
+        source: 'error',
+        error: failureReason || 'Không ghi được tệp media lên đĩa.',
       });
     }
   }
 
-  return { assetsBySceneId, assets };
+  return { assetsBySceneId, assetIdsBySceneId, assets, items };
 }
 
 export async function concatDocumentaryAudioSegments(

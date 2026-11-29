@@ -106,6 +106,56 @@ test('zipBuilder roundtrips STORE and DEFLATE entries cleanly', async () => {
   const deflatedZip = new Uint8Array(Buffer.concat([localHdr, deflated, centralHdr, eocd]));
   const unpackedDeflate = await extractFilesFromZipArchive(deflatedZip);
   assert.equal(new TextDecoder().decode(unpackedDeflate['compressed.json']), '{"hello":"compressed"}');
+
+  // Large (>256KB) DEFLATE entry with Data Descriptor (bit 3 = 0x08, local compSize = 0)
+  // This previously deadlocked Web DecompressionStream when output exceeded ~16KB-64KB!
+  const largePayload = Buffer.from('A'.repeat(280000) + '-END', 'utf-8');
+  const largeDeflated = zlib.deflateRawSync(largePayload);
+  const largeNameBuf = Buffer.from('assets/large-image.bin', 'utf-8');
+  const largeLocalHdr = Buffer.alloc(30 + largeNameBuf.length);
+  largeLocalHdr.writeUInt32LE(0x04034b50, 0);
+  largeLocalHdr.writeUInt16LE(20, 4);
+  largeLocalHdr.writeUInt16LE(0x0808, 6); // UTF-8 + Data Descriptor
+  largeLocalHdr.writeUInt16LE(8, 8); // DEFLATE
+  largeLocalHdr.writeUInt32LE(0, 18); // local compSize omitted (in data descriptor)
+  largeLocalHdr.writeUInt32LE(0, 22);
+  largeLocalHdr.writeUInt16LE(largeNameBuf.length, 26);
+  largeNameBuf.copy(largeLocalHdr, 30);
+
+  const dataDesc = Buffer.alloc(16);
+  dataDesc.writeUInt32LE(0x08074b50, 0);
+  dataDesc.writeUInt32LE(largeDeflated.length, 8);
+  dataDesc.writeUInt32LE(largePayload.length, 12);
+
+  const largeCentralHdr = Buffer.alloc(46 + largeNameBuf.length);
+  largeCentralHdr.writeUInt32LE(0x02014b50, 0);
+  largeCentralHdr.writeUInt16LE(20, 4);
+  largeCentralHdr.writeUInt16LE(20, 6);
+  largeCentralHdr.writeUInt16LE(0x0808, 8);
+  largeCentralHdr.writeUInt16LE(8, 10);
+  largeCentralHdr.writeUInt32LE(largeDeflated.length, 20);
+  largeCentralHdr.writeUInt32LE(largePayload.length, 24);
+  largeCentralHdr.writeUInt16LE(largeNameBuf.length, 28);
+  largeCentralHdr.writeUInt32LE(0, 42);
+  largeNameBuf.copy(largeCentralHdr, 46);
+
+  const largeCdOffset = largeLocalHdr.length + largeDeflated.length + dataDesc.length;
+  const largeEocd = Buffer.alloc(22);
+  largeEocd.writeUInt32LE(0x06054b50, 0);
+  largeEocd.writeUInt16LE(1, 8);
+  largeEocd.writeUInt16LE(1, 10);
+  largeEocd.writeUInt32LE(largeCentralHdr.length, 12);
+  largeEocd.writeUInt32LE(largeCdOffset, 16);
+
+  const largeZip = new Uint8Array(
+    Buffer.concat([largeLocalHdr, largeDeflated, dataDesc, largeCentralHdr, largeEocd]),
+  );
+  const unpackedLarge = await extractFilesFromZipArchive(largeZip);
+  assert.equal(unpackedLarge['assets/large-image.bin']?.byteLength, largePayload.length);
+  assert.equal(
+    new TextDecoder().decode(unpackedLarge['assets/large-image.bin']!.slice(-4)),
+    '-END',
+  );
 });
 
 test('resolveLessonTitleBox lowers default title Y and supports custom titleLayout + hitTest', () => {

@@ -6,6 +6,7 @@ import {
   createStarterDocumentaryStoryboard,
   DOCUMENTARY_LANGUAGE_LIST,
   DocumentaryTemplateId,
+  ensureTemplatePayloadDefaults,
   normalizeDocumentaryLanguage,
   recalculateDocumentaryTiming,
   validateDocumentaryStoryboard,
@@ -17,19 +18,32 @@ import {
   parseAndValidateDocumentaryJson,
 } from '../documentaryPromptBuilder.ts';
 import {
+  computeSceneLayoutRegions,
   DocumentarySceneSvg,
+  getDocumentaryDimensions,
   getDocumentZoomSafeLayout,
+  SceneRegionRect,
   wrapSvgLines,
 } from '../../components/documentary/DocumentarySvgTemplates.tsx';
+import { RESOLUTION_OPTIONS } from '../mp4Config.ts';
+import { resolveDocumentaryExportSize } from '../documentaryExporter.ts';
 import {
   concatPcmWavBuffers,
   ensureVoiceGenderLabel,
   formatVoicevoxVoiceLabel,
   getSamplePreviewText,
+  groupVoicesByGender,
   parseWavDurationSec,
+  sortVoicesByGender,
   splitVoicevoxTextChunks,
   VOICEVOX_DEFAULT_VOICES,
 } from '../voicevoxHelper.ts';
+import { buildZipArchive, extractFilesFromZipArchive } from '../../utils/zipBuilder.ts';
+import {
+  findMissingMediaScenes,
+  importDocumentaryZipEntries,
+  resolveExistingAssetsForStoryboard,
+} from '../documentaryZipImporter.ts';
 
 test('validateDocumentaryStoryboard validates Japanese starter storyboard across all 6 templates and preserves videoUrl', () => {
   const starter = createStarterDocumentaryStoryboard('16:9');
@@ -219,7 +233,16 @@ test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic dir
   assert.ok(autoLongPrompt.includes('60 minutes'));
   assert.ok(autoLongPrompt.includes('Health, daily-life habits'));
   assert.ok(autoLongPrompt.includes('STRICT FACTUAL INTEGRITY'));
-  assert.ok(autoLongPrompt.includes('PRIORITY ON DEPTH & ACCURACY OVER EXACT RUNTIME'));
+  assert.ok(autoLongPrompt.includes('STORY DICTATES LENGTH & STRUCTURE'));
+  assert.ok(autoLongPrompt.includes('STORY-FIRST'));
+  assert.ok(autoLongPrompt.includes('ANTI-FORMULA RULE'));
+  assert.ok(autoLongPrompt.includes('VISUAL DIVERSITY'));
+  assert.ok(autoLongPrompt.includes('SURPRISE & CURIOSITY'));
+  assert.ok(autoLongPrompt.includes('CINEMATIC DIRECTION'));
+  assert.ok(autoLongPrompt.includes('CONTENT-DRIVEN GRAPHICS'));
+  assert.ok(autoLongPrompt.includes('LESS UI, MORE DOCUMENTARY'));
+  assert.ok(autoLongPrompt.includes('FACTUAL STORYTELLING'));
+  assert.ok(autoLongPrompt.includes('DOWNLOADABLE ".json" FILE'));
 });
 
 test('parseAndValidateDocumentaryJson extracts fenced JSON from Web AI, preserves componentOverlay, and enforces strict payload checks', () => {
@@ -331,5 +354,599 @@ test('voicevoxHelper formats [Nữ]/[Nam] labels, splits long text, and merges W
   assert.ok(getSamplePreviewText('vi').includes('Xin chào'));
 });
 
+function rectsIntersect(a: SceneRegionRect, b: SceneRegionRect): boolean {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+test('computeSceneLayoutRegions guarantees zero bounding-box overlaps across all 4 aspect ratios and 1-4 overlays', () => {
+  const aspects = ['16:9', '9:16', '1:1', '4:5'] as const;
+  for (const aspect of aspects) {
+    const dims = getDocumentaryDimensions(aspect);
+    assert.ok(dims.width > 0 && dims.height > 0);
+    const zoomLayout = getDocumentZoomSafeLayout(aspect);
+    assert.ok(zoomLayout.minInnerLeftMarginPx >= 48);
+
+    for (const overlayCount of [1, 2, 3, 4]) {
+      const { primaryRect, overlayRects } = computeSceneLayoutRegions(aspect, overlayCount, 'auto');
+      assert.equal(overlayRects.length, overlayCount);
+      assert.ok(primaryRect.w > 200 && primaryRect.h > 200, `Primary too small on ${aspect}`);
+
+      for (let i = 0; i < overlayRects.length; i++) {
+        assert.equal(
+          rectsIntersect(primaryRect, overlayRects[i]),
+          false,
+          `primaryRect overlapped overlayRect[${i}] on ${aspect} (count=${overlayCount})`,
+        );
+        for (let j = i + 1; j < overlayRects.length; j++) {
+          assert.equal(
+            rectsIntersect(overlayRects[i], overlayRects[j]),
+            false,
+            `overlayRect[${i}] overlapped overlayRect[${j}] on ${aspect} (count=${overlayCount})`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test('DocumentarySceneSvg renders responsive SVGs across 1:1 and 4:5 plus custom-composition with customPrimitives and multiple componentOverlays', () => {
+  const starter = createStarterDocumentaryStoryboard('1:1');
+  for (const aspect of ['1:1', '4:5'] as const) {
+    const expectedDims = aspect === '1:1' ? '0 0 1080 1080' : '0 0 1080 1350';
+    const customScene = {
+      ...starter.scenes[0],
+      id: 'custom-scene-1',
+      templateId: 'custom-composition' as const,
+      title: 'Solar Probe Telemetry',
+      narration: 'Tàu thăm dò tiến sát vành nhật hoa.',
+      customCompositionData: {
+        heading: 'Parker Solar Probe',
+        subheading: '6.1M km perihelion',
+        accentColor: '#38BDF8',
+      },
+      customPrimitives: [
+        {
+          id: 'p1',
+          shape: 'card' as const,
+          coordSystem: 'percent' as const,
+          x: 8,
+          y: 12,
+          w: 44,
+          h: 34,
+          text: 'Corona Temp',
+          subText: '1,377°C Shield',
+          layerOrder: 1,
+          animation: { entrance: 'slide-up' as const, enterAt: 0.05, exitAt: 0.95 },
+        },
+        {
+          id: 'p2',
+          shape: 'progress' as const,
+          coordSystem: 'percent' as const,
+          x: 8,
+          y: 55,
+          w: 44,
+          h: 12,
+          text: 'Orbit Speed',
+          progressPercent: 92,
+          layerOrder: 2,
+        },
+      ],
+      componentOverlays: [
+        {
+          variant: 'bs-progress-panel',
+          title: 'Velocity Metric',
+          badge: 'BOOTSTRAP 5',
+          items: ['692,000 km/h', 'Heat Shield Active'],
+          progressPercent: 92,
+        },
+        {
+          variant: 'css-glass-metric',
+          title: 'Perihelion Pass',
+          badge: 'MODERN CSS',
+          items: ['Pass #21', 'Telemetry Nominal'],
+        },
+      ],
+    };
+
+    const markup = renderToStaticMarkup(
+      React.createElement(DocumentarySceneSvg, {
+        scene: customScene,
+        localFrame: 60,
+        durationFrames: 180,
+        fps: 30,
+        aspectRatio: aspect,
+        showNarrationCaption: true,
+      }),
+    );
+    assert.ok(markup.startsWith('<svg'));
+    assert.ok(markup.includes(expectedDims));
+    assert.ok(markup.includes('Parker Solar Probe'));
+    assert.ok(markup.includes('Corona Temp'));
+    assert.ok(markup.includes('Velocity Metric'));
+    assert.ok(markup.includes('Perihelion Pass'));
+  }
+});
+
+test('validateDocumentaryStoryboard accepts custom-composition + customPrimitives and rejects raw React/JS source code', () => {
+  const validCustom = validateDocumentaryStoryboard(
+    {
+      title: 'Creative Composition',
+      language: 'vi',
+      aspectRatio: '4:5',
+      scenes: [
+        {
+          id: 'sc-custom',
+          templateId: 'custom-composition',
+          title: 'Infographic Scene',
+          narration: 'Phân tích số liệu trực quan không trùng lặp.',
+          customCompositionData: { heading: 'Bản đồ dữ liệu' },
+          customPrimitives: [
+            { shape: 'badge', x: 10, y: 10, w: 30, h: 10, text: 'DATA 2025' },
+          ],
+          componentOverlays: [
+            { variant: 'bs-card-header', title: 'Ghi chú', items: ['Mục 1'] },
+            { variant: 'css-bento-stats', title: 'Chỉ số', items: ['Mục 2'] },
+          ],
+        },
+      ],
+    },
+    '4:5',
+  );
+  assert.equal(validCustom.valid, true, validCustom.errors.join('; '));
+  assert.equal(validCustom.storyboard?.aspectRatio, '4:5');
+
+  const injectedCode = validateDocumentaryStoryboard({
+    title: 'Unsafe Scene',
+    scenes: [
+      {
+        id: 'sc-unsafe',
+        templateId: 'custom-composition',
+        title: 'Bad Scene',
+        narration: 'Contains disallowed code.',
+        customPrimitives: [
+          {
+            shape: 'text',
+            x: 10,
+            y: 10,
+            text: 'const Widget = () => { return <script>alert(1)</script>; }',
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(injectedCode.valid, false);
+  assert.ok(injectedCode.errors.some((e) => e.toLowerCase().includes('react') || e.toLowerCase().includes('javascript')));
+});
+
+test('RESOLUTION_OPTIONS and resolveDocumentaryExportSize support 360p, 480p, and 1440p across all 4 aspect ratios', () => {
+  const ids = RESOLUTION_OPTIONS.map((r) => r.id);
+  for (const required of ['360p', '480p', '540p', '720p', '1080p', '1440p'] as const) {
+    assert.ok(ids.includes(required), `Missing resolution option ${required}`);
+  }
+
+  assert.deepEqual(resolveDocumentaryExportSize('9:16', '360p'), { width: 360, height: 640 });
+  assert.deepEqual(resolveDocumentaryExportSize('16:9', '360p'), { width: 640, height: 360 });
+  assert.deepEqual(resolveDocumentaryExportSize('9:16', '480p'), { width: 480, height: 854 });
+  assert.deepEqual(resolveDocumentaryExportSize('16:9', '480p'), { width: 854, height: 480 });
+  assert.deepEqual(resolveDocumentaryExportSize('16:9', '1440p'), { width: 2560, height: 1440 });
+  assert.deepEqual(resolveDocumentaryExportSize('1:1', '1440p'), { width: 1440, height: 1440 });
+  assert.deepEqual(resolveDocumentaryExportSize('4:5', '1080p'), { width: 1080, height: 1350 });
+});
+
+test('buildDocumentaryStoryboardPrompt and validateDocumentaryStoryboard support 7-stage pipeline with imagePrompt, assetId, and assets[]', () => {
+  const prompt = buildDocumentaryStoryboardPrompt({
+    topicOrSource: 'Voyager 1 interstellar mission',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2,
+  });
+  assert.ok(prompt.includes('imagePrompt'));
+  assert.ok(prompt.includes('imageQuery'));
+  assert.ok(prompt.includes('assetId'));
+  assert.ok(prompt.includes('ImageGen'));
+  assert.ok(prompt.includes('Remotion render'));
+  assert.ok(prompt.includes('run out of ImageGen tokens'));
+  assert.ok(prompt.includes('Web Search / Image Search'));
+  assert.ok(prompt.includes('manual image upload'));
+  assert.ok(prompt.includes('Partial "assets/" bundles'));
+
+  const validated = validateDocumentaryStoryboard({
+    version: '1.0',
+    title: 'Hành trình Voyager',
+    subtitle: 'Tài liệu vũ trụ',
+    language: 'vi',
+    aspectRatio: '16:9',
+    assets: [
+      {
+        id: 'asset-abc123',
+        name: 'Voyager Launch',
+        url: '/api/documentary/asset/media-abc123.jpg',
+        kind: 'image',
+        source: 'nasa',
+        query: 'Voyager 1 launch NASA',
+        imagePrompt: 'Archival 1977 rocket launch at dusk, no text',
+        createdAt: 1700000000000,
+      },
+    ],
+    scenes: [
+      {
+        id: 'sc-1',
+        templateId: 'archival-photo',
+        title: 'Phóng tàu Voyager',
+        narration: 'Tàu thăm dò rời bệ phóng năm 1977.',
+        imagePrompt: 'Archival 1977 rocket launch at dusk, no text',
+        imageQuery: 'Voyager 1 launch NASA',
+        assetId: 'asset-abc123',
+        archivalPhotoData: {
+          title: 'Voyager Launch',
+          caption: 'Cape Canaveral 1977',
+          imagePrompt: 'Archival 1977 rocket launch at dusk, no text',
+          imageQuery: 'Voyager 1 launch NASA',
+          assetId: 'asset-abc123',
+        },
+      },
+    ],
+  });
+  assert.equal(validated.valid, true, validated.errors.join('; '));
+  assert.equal(validated.storyboard?.assets?.length, 1);
+  assert.equal(validated.storyboard?.assets?.[0].id, 'asset-abc123');
+  assert.equal(validated.storyboard?.scenes[0].assetId, 'asset-abc123');
+  assert.equal(
+    validated.storyboard?.scenes[0].imagePrompt,
+    'Archival 1977 rocket launch at dusk, no text',
+  );
+});
+
+test('importDocumentaryZipEntries extracts storyboard.json + assets/ from .zip, auto-links assetId/assetPath, and reports missing scenes with imagePrompt/imageQuery', async () => {
+  const prompt = buildDocumentaryStoryboardPrompt({
+    topicOrSource: 'Deep ocean hydrothermal vents',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2,
+  });
+  assert.ok(prompt.includes('storyboard.json'));
+  assert.ok(prompt.includes('assets/'));
+  assert.ok(prompt.includes('assetPath'));
+  assert.ok(prompt.includes('visualDescription'));
+
+  const bundleJson = {
+    version: '1.0',
+    title: 'Hệ sinh thái miệng phun thủy nhiệt',
+    subtitle: 'Sự sống không cần ánh sáng mặt trời',
+    language: 'vi',
+    aspectRatio: '16:9',
+    assets: [
+      {
+        id: 'asset-vent-1',
+        name: 'vent.png',
+        asset_path: 'assets/vent-02.png',
+        kind: 'image',
+        source: 'imagegen',
+        image_prompt: 'Deep ocean hydrothermal vent smoking in abyssal darkness, glowing mineral chimneys, no text',
+      },
+    ],
+    scenes: [
+      {
+        id: 'scene-01-chapter',
+        templateId: 'chapter-card',
+        title: 'Chương 1: Đáy đại dương',
+        narration: 'Dưới độ sâu hơn hai nghìn mét, không một tia sáng nào chạm tới.',
+        chapterData: {
+          chapterNumber: 'CHƯƠNG 01',
+          eraLabel: 'ABYSSAL ZONE',
+          title: 'Đáy đại dương',
+          subtitle: 'Thế giới không ánh sáng',
+        },
+      },
+      {
+        id: 'scene-02-vent',
+        templateId: 'archival-photo',
+        title: 'Ống khói đen thủy nhiệt',
+        narration: 'Những cột khói giàu khoáng chất phun trào từ vỏ Trái Đất.',
+        visual_description: 'Cận cảnh cột thủy nhiệt phun khói đen giữa đáy biển thẳm.',
+        image_prompt: 'Deep ocean hydrothermal vent smoking in abyssal darkness, glowing mineral chimneys, no text',
+        image_query: 'hydrothermal vent black smoker ocean',
+        asset_id: 'asset-vent-1',
+        asset_path: 'assets/vent-02.png',
+        archivalPhotoData: {
+          title: 'Black Smoker Vent',
+          caption: 'Miệng phun thủy nhiệt dưới đáy Thái Bình Dương',
+        },
+      },
+      {
+        id: 'scene-03-microbe',
+        templateId: 'archival-photo',
+        title: 'Vi khuẩn hóa tổng hợp',
+        narration: 'Vi khuẩn biến đổi hydro sunfua thành năng lượng cho cả chuỗi thức ăn.',
+        image_prompt: 'Microscopic fluorescence visual of chemosynthetic deep sea bacteria around mineral pores, no text',
+        image_query: 'chemosynthetic bacteria hydrothermal vent',
+        archivalPhotoData: {
+          title: 'Chemosynthetic Microbes',
+          caption: 'Cộng đồng vi sinh vật hóa tổng hợp',
+        },
+      },
+    ],
+  };
+
+  // Package inside a nested directory ("doc-package/") to test real-world ZIP wrapping
+  const fakePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+  const zipBytes = buildZipArchive({
+    'doc-package/storyboard.json': JSON.stringify(bundleJson, null, 2),
+    'doc-package/assets/vent-02.png': fakePng,
+  });
+  const extracted = await extractFilesFromZipArchive(zipBytes);
+
+  const imported = await importDocumentaryZipEntries(extracted, {
+    fallbackAspectRatio: '16:9',
+    uploadMediaFile: async (file) => ({
+      id: `srv-${file.name}`,
+      name: file.name,
+      url: `/api/documentary/asset/${file.name}`,
+      kind: 'image',
+      mimeType: file.type,
+      source: 'upload',
+      createdAt: 1700000000000,
+    }),
+  });
+
+  assert.equal(imported.storyboardEntryName, 'doc-package/storyboard.json');
+  assert.equal(imported.matchedCount, 1);
+  assert.equal(imported.resolvedUrlsBySceneId['scene-02-vent'], '/api/documentary/asset/vent-02.png');
+  assert.equal(imported.storyboard.scenes[1].imageUrl, '/api/documentary/asset/vent-02.png');
+  assert.equal(
+    imported.storyboard.scenes[1].visualDescription,
+    'Cận cảnh cột thủy nhiệt phun khói đen giữa đáy biển thẳm.',
+  );
+
+  // Scene 3 had no image in ZIP -> reported in missingMediaItems with ImagePrompt & Query ready to copy/upload
+  assert.equal(imported.missingMediaItems.length, 1);
+  assert.equal(imported.missingMediaItems[0].sceneId, 'scene-03-microbe');
+  assert.equal(imported.missingMediaItems[0].query, 'chemosynthetic bacteria hydrothermal vent');
+  assert.ok(imported.missingMediaItems[0].imagePrompt?.includes('chemosynthetic deep sea bacteria'));
+
+  // Standalone JSON asset auto-resolution against existing Studio assets
+  const res = resolveExistingAssetsForStoryboard(
+    {
+      ...imported.storyboard,
+      scenes: imported.storyboard.scenes.map((s) =>
+        s.id === 'scene-02-vent' ? { ...s, imageUrl: undefined, archivalPhotoData: { ...s.archivalPhotoData!, imageUrl: undefined } } : s,
+      ),
+    },
+    imported.uploadedAssets,
+  );
+  assert.equal(res.resolvedUrlsBySceneId['scene-02-vent'], '/api/documentary/asset/vent-02.png');
+  assert.equal(findMissingMediaScenes(res.storyboard, res.resolvedUrlsBySceneId).length, 1);
+});
+
+test('sortVoicesByGender and groupVoicesByGender sort female ([Nữ]) voices before male ([Nam]) voices cleanly', () => {
+  const mixed = [
+    { id: 'm2', label: '[Nam] Keita (日本語)', lang: 'ja-JP' },
+    { id: 'f2', label: '[Nữ] Zundamon', lang: 'ja-JP' },
+    { id: 'u1', label: 'Narrator Alpha', lang: 'en-US' },
+    { id: 'm1', label: '[Nam] Aoyama', lang: 'ja-JP' },
+    { id: 'f1', label: '[Nữ] Anko', lang: 'ja-JP' },
+  ];
+  const sorted = sortVoicesByGender(mixed);
+  assert.deepEqual(
+    sorted.map((v) => v.id),
+    ['f1', 'f2', 'm1', 'm2', 'u1'],
+  );
+
+  const grouped = groupVoicesByGender(mixed);
+  assert.deepEqual(grouped.female.map((v) => v.id), ['f1', 'f2']);
+  assert.deepEqual(grouped.male.map((v) => v.id), ['m1', 'm2']);
+  assert.deepEqual(grouped.other.map((v) => v.id), ['u1']);
+
+  const defaultSorted = sortVoicesByGender(VOICEVOX_DEFAULT_VOICES);
+  const firstMaleIdx = defaultSorted.findIndex((v) => v.label.includes('[Nam]'));
+  const lastFemaleIdx = defaultSorted.reduce(
+    (acc, v, idx) => (v.label.includes('[Nữ]') ? idx : acc),
+    -1,
+  );
+  assert.ok(lastFemaleIdx >= 0 && firstMaleIdx > lastFemaleIdx);
+});
+
+test('Japanese storyboard normalization, Web AI prompt, and SVG templates emit zero Vietnamese fallback leaks', () => {
+  const viLeakTokens = [
+    'CHƯƠNG',
+    'Tư liệu lưu trữ',
+    'Hồ sơ gốc',
+    'TIÊU CHÍ',
+    'TRƯỚC ĐÂY',
+    'SAU BIẾN ĐỔI',
+    'Đầu vào',
+    'Trung tâm',
+    'Đầu ra',
+    'Dữ liệu',
+    'Tài liệu lịch sử',
+    'NGUỒN TƯ LIỆU',
+    'Hồ sơ số',
+  ];
+
+  const jaPrompt = buildDocumentaryStoryboardPrompt({
+    topicOrSource: '江戸時代の建築技術',
+    language: 'ja',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2,
+  });
+  assert.ok(jaPrompt.includes('STRICT LANGUAGE PURITY'));
+  assert.ok(jaPrompt.includes('DENSE-TEXT, DIAGRAM & MULTI-DETAIL IMAGE RULE'));
+  assert.ok(!jaPrompt.includes('KHÔNG MẶC ĐỊNH'));
+  assert.ok(!jaPrompt.includes('[Đạo diễn'));
+
+  const templates: DocumentaryTemplateId[] = [
+    'chapter-card',
+    'archival-photo',
+    'document-zoom',
+    'quote-card',
+    'timeline-comparison',
+    'schematic-diagram',
+  ];
+
+  // Test 1: Fallback payloads generated by ensureTemplatePayloadDefaults when payload objects are omitted
+  for (let idx = 0; idx < templates.length; idx++) {
+    const templateId = templates[idx];
+    const normalized = ensureTemplatePayloadDefaults(
+      {
+        id: `ja-empty-${idx + 1}`,
+        templateId,
+        title: `第${idx + 1}章 伝統構法`,
+        narration: '心柱と呼ばれる中央の柱が地震の揺れを吸収し、建物を守っています。',
+      },
+      idx,
+      'ja',
+    );
+    const serialized = JSON.stringify(normalized);
+    const svg = renderToStaticMarkup(
+      React.createElement(DocumentarySceneSvg, {
+        scene: normalized,
+        localFrame: 20,
+        durationFrames: 180,
+        fps: 30,
+        aspectRatio: '16:9',
+        language: 'ja',
+        showNarrationCaption: true,
+      }),
+    );
+    for (const viToken of viLeakTokens) {
+      assert.ok(
+        !serialized.includes(viToken),
+        `Normalized scene payload leaked Vietnamese token "${viToken}": ${serialized}`,
+      );
+      assert.ok(
+        !svg.includes(viToken),
+        `SVG output for ${templateId} leaked Vietnamese token "${viToken}"`,
+      );
+    }
+  }
+
+  // Test 2: Validated storyboard where optional labels are omitted
+  const validMinimalJaJson = JSON.stringify({
+    title: '江戸の木造建築',
+    subtitle: '五重塔の耐震構造',
+    language: 'ja',
+    aspectRatio: '16:9',
+    scenes: [
+      {
+        id: 'ja-v-1',
+        templateId: 'chapter-card',
+        title: '第1章 伝統構法',
+        narration: '心柱と呼ばれる中央の柱が地震の揺れを吸収します。',
+      },
+      {
+        id: 'ja-v-2',
+        templateId: 'archival-photo',
+        title: '五重塔の写真',
+        narration: '江戸時代から残る木造塔の姿です。',
+      },
+      {
+        id: 'ja-v-3',
+        templateId: 'timeline-comparison',
+        title: '構法の比較',
+        narration: '従来構法と耐震構法を比較します。',
+        timelineComparisonData: {
+          mode: 'comparison',
+          heading: '構法の比較',
+          items: [
+            { label: '柔軟性', detail: '柔構造で揺れを逃がす' },
+            { label: '耐久性', detail: '数百年維持される' },
+          ],
+        },
+      },
+    ],
+  });
+  const parsed = parseAndValidateDocumentaryJson(validMinimalJaJson, {
+    fallbackAspectRatio: '16:9',
+    strictPayloads: true,
+  });
+  assert.equal(parsed.valid, true, parsed.errors.join('; '));
+  for (const scene of parsed.storyboard!.scenes) {
+    const svg = renderToStaticMarkup(
+      React.createElement(DocumentarySceneSvg, {
+        scene,
+        localFrame: 20,
+        durationFrames: 180,
+        fps: 30,
+        aspectRatio: '16:9',
+        language: 'ja',
+        showNarrationCaption: true,
+      }),
+    );
+    for (const viToken of viLeakTokens) {
+      assert.ok(!svg.includes(viToken), `Validated scene ${scene.id} leaked "${viToken}"`);
+    }
+  }
+});
+
+test('Dense-detail archival scene disables Ken Burns zoom, uses contain (no cropping), suppresses overlapping cards, and renders focusCallouts', () => {
+  const denseScene = ensureTemplatePayloadDefaults(
+    {
+      id: 'dense-blueprint-1',
+      templateId: 'archival-photo',
+      title: '五重塔の断面図解',
+      narration: '図面の上部と中央の心柱に注目してください。',
+      denseVisualContent: true,
+      imageFit: 'contain',
+      imageUrl: '/api/documentary/asset/sample-blueprint.png',
+      focusCallouts: [
+        {
+          id: 'c1',
+          shape: 'circle',
+          x: 50,
+          y: 32,
+          r: 12,
+          label: '心柱',
+          color: '#F59E0B',
+        },
+        {
+          id: 'c2',
+          shape: 'arrow',
+          fromX: 18,
+          fromY: 75,
+          x: 42,
+          y: 58,
+          label: '免震構造',
+          color: '#38BDF8',
+        },
+      ],
+      componentOverlays: [
+        {
+          variant: 'bs-card-callout',
+          title: 'SHOULD_NOT_COVER_DENSE_IMAGE',
+          subtitle: 'Hidden overlay',
+        },
+      ],
+      archivalPhotoData: {
+        title: 'ON_PHOTO_TITLE_HIDDEN',
+        caption: '断面図の詳細',
+        yearLabel: '1880年',
+        kenBurnsDirection: 'zoom-in',
+        sepiaTone: true,
+      },
+    },
+    0,
+    'ja',
+  );
+
+  const svg = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: denseScene,
+      localFrame: 45,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+      language: 'ja',
+      resolvedImageUrl: '/api/documentary/asset/sample-blueprint.png',
+      showNarrationCaption: true,
+    }),
+  );
+
+  assert.ok(svg.includes('preserveAspectRatio="xMidYMid meet"'), 'Dense image must use contain (xMidYMid meet)');
+  assert.ok(!svg.includes('scale(1.'), 'Dense image must not apply Ken Burns zoom scale');
+  assert.ok(!svg.includes('SHOULD_NOT_COVER_DENSE_IMAGE'), 'Overlapping component overlays must be suppressed on dense images');
+  assert.ok(!svg.includes('ON_PHOTO_TITLE_HIDDEN'), 'On-photo title must not cover dense image content');
+  assert.ok(svg.includes('data-testid="doc-focus-callouts-layer"'), 'FocusCallouts layer must render');
+  assert.ok(svg.includes('心柱') && svg.includes('免震構造'), 'Callout labels must appear in SVG');
+});
 
 

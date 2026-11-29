@@ -5903,6 +5903,8 @@ export const EducationalStudioTab: React.FC<EducationalStudioTabProps> = ({
                               onChange={(e) => setReadingResolution(e.target.value as ExportResolutionId)}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
                             >
+                              <option value="360p">360p (Siêu nhẹ · Nhanh)</option>
+                              <option value="480p">480p · SD</option>
                               <option value="540p">540p (Nhanh)</option>
                               <option value="720p">720p (HD Chuẩn)</option>
                               <option value="1080p">1080p (Full HD)</option>

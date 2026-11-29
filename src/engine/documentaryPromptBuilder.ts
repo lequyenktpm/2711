@@ -24,7 +24,7 @@ export interface DocumentaryJsonParseResult {
   extractedFromFences?: boolean;
 }
 
-const REQUIRED_PAYLOAD_KEY: Record<DocumentaryTemplateId, string> = {
+const REQUIRED_PAYLOAD_KEY: Partial<Record<DocumentaryTemplateId, string>> = {
   'chapter-card': 'chapterData',
   'archival-photo': 'archivalPhotoData',
   'document-zoom': 'documentZoomData',
@@ -57,7 +57,7 @@ export function computeDocumentaryPromptTargets(targetDurationMinutes = 1.0): {
 
 /**
  * Generates a strict, self-contained prompt that forces any external Web AI (ChatGPT, Gemini Web, Claude Web)
- * to emit strictly valid DocumentaryStoryboard JSON.
+ * to emit strictly valid DocumentaryStoryboard JSON with full Bootstrap 5, Modern CSS, and customPrimitives creative freedom.
  */
 export function buildDocumentaryStoryboardPrompt(options: DocumentaryPromptOptions): string {
   const mins = Math.max(0.5, Math.min(60, Number(options.targetDurationMinutes) || 1.0));
@@ -95,77 +95,116 @@ ${sourceBlock}
   const exampleChapterLabel = options.language === 'ja' ? '第01章' : 'CHAPTER 01';
 
   const effectiveCatalog = getEffectiveVectorCatalog();
-  const bootstrapAndCssCatalog = effectiveCatalog
-    .filter(
-      (c) =>
-        c.variant.startsWith('bs-') ||
-        c.variant.startsWith('css-') ||
-        c.variant.startsWith('p168-') ||
-        c.isCustom,
-    )
+  const fullComponentCatalog = effectiveCatalog
     .map(
       (c) =>
-        `     * "${c.variant}" (${c.label}${c.isCustom ? ' [Custom]' : ''}): ${c.description}`,
+        `     * "${c.variant}" [${c.category}] (${c.label}${c.isCustom ? ' · Custom' : ''}): ${c.description}`,
     )
     .join('\n');
 
   const schemaJson = JSON.stringify(DOCUMENTARY_STORYBOARD_JSON_SCHEMA, null, 2);
 
-  return `ROLE: You are a senior documentary researcher, writer, and 2D motion-graphics director.
-TASK: Create a strictly valid JSON storyboard file for an insightful documentary video (using chapter cards, archival photos, document highlights, real quotes, timelines/flowcharts/comparisons, 2D schematic diagrams, and Bootstrap / Modern CSS infographic cards — NEVER AI video clips).
+  return `ROLE: You are a senior documentary filmmaker, investigative writer, cinematographer, ImageGen art director, and 2D motion-graphics director.
+TASK: Follow the Story-First documentary production workflow and deliver a ready-to-render file deliverable:
+  1. [Research & Story-First Structure] → Uncover verifiable facts, narrative tension, unexpected discoveries, and emotional beats BEFORE thinking about visual templates or scene count.
+  2. [Visual Direction, ImageGen & Out-of-Tokens Web Search Fallback] →
+     - TIER 1 (ImageGen): IF you have built-in ImageGen tools (e.g. image_gen / DALL·E / Imagen) and quota/tokens remain: ACTUALLY GENERATE bespoke cinematic images for key scenes (respecting explicit camera angle, focal length, lighting, and texture) and save them into "assets/" (e.g. "assets/cold-open.png").
+     - TIER 2 (ImageGen tokens exhausted → Live Web Image Search): IF you do NOT have ImageGen tools OR you **run out of ImageGen tokens / hit daily quota / rate-limit mid-project**: DO NOT STOP and NEVER invent fake URLs! Automatically switch to your built-in **Web Search / Image Search** tool to find real, verified public-domain/open-license archival images (Wikimedia Commons, Wikipedia, NASA, Library of Congress, Openverse, Pexels, museum archives). If you retrieve/verify a real image, save it into "assets/" (if exporting a ZIP) OR put its verified direct "https://..." URL into "imageUrl".
+     - TIER 3 (Search query & prompt for manual user upload): For ANY remaining scene where you ran out of ImageGen tokens AND could not verify/download a real image URL via search: omit "imageUrl", "assetId", and "assetPath" for that scene, and ALWAYS provide a clean, copy-ready English search command in "imageQuery" (plus full "imagePrompt" and "visualDescription") so the Studio displays the search query on that scene card for 1-click search and manual image upload!
+  3. [Finalize Storyboard JSON] → Attach "assetId", "assetPath" (for generated/saved assets), "imageUrl" (ONLY if directly verified from real search), "imagePrompt", "imageQuery", "visualDescription", and top-level "assets": [...] so the Studio parser automatically resolves all media on import.
+  4. [Deliver as File] →
+     - IF generating images + files: Export and provide a downloadable **".zip" file** containing "storyboard.json" at root and images inside "assets/".
+     - IF outputting JSON ONLY (without generated images): **YOU MUST WRITE AND DELIVER A DOWNLOADABLE ".json" FILE (e.g. "storyboard.json")** whenever your environment supports creating/saving files! Do NOT dump raw JSON text inside chat if you can export a ".json" file. Only output raw RFC-8259 JSON in chat as a last resort when your environment cannot create or attach files.
+
+Never output AI video clips.
 
 ${sourceSection}
 
 PRODUCTION PARAMETERS:
 - "language": "${options.language}" (${langInstruction})
-- "aspectRatio": "${options.aspectRatio}"
-- Reference pacing target: ${durationDisplay} (roughly ~${targetScenes} scenes as a loose guide, max 240 scenes).
-- PRIORITY ON DEPTH & ACCURACY OVER EXACT RUNTIME:
-  - Rich, accurate, thought-provoking substance is MORE IMPORTANT than hitting an exact timestamp.
-  - The final duration MAY freely be shorter OR longer than ${durationDisplay} whenever needed to explain the ideas thoroughly, clearly, and authentically without filler or rushed summaries.
-  - Use longer per-scene narrations (10–35 seconds when diving deep into mechanisms/stories) for long-form documentaries up to 1 hour.
+- "aspectRatio": "${options.aspectRatio}" (Engine supports responsive framing across "16:9", "9:16", "1:1", and "4:5")
+- Loose duration horizon: ${durationDisplay} (~${targetScenes} scenes ONLY as a rough mathematical ballpark — NOT a fixed scene target, max 240 scenes).
+- STORY DICTATES LENGTH & STRUCTURE (CRITICAL):
+  - Richness, curiosity, narrative flow, and factual depth outweigh hitting an exact duration or template quota.
+  - Let the story dictate the exact number of scenes (whether 4 punchy scenes, 11 varied beats, or 45 deep-dive scenes), individual scene durations (3s quick contrast cuts up to 35s deep explorations), and pacing shifts.
 
-STRICT JSON OUTPUT CONTRACT (MUST FOLLOW 100%):
-1. Output ONLY ONE raw, valid RFC-8259 JSON object starting with "{" and ending with "}".
-2. Do NOT output markdown code fences (\`\`\`json or \`\`\`), commentary, explanations, apologies, trailing commas, or "//" comments.
+STRICT LANGUAGE PURITY (ZERO FOREIGN-LANGUAGE LEAKAGE — CRITICAL):
+- EVERY viewer-visible field in the JSON ("title", "subtitle", "topic", every scene's "title", "narration", "chapterData.*", "archivalPhotoData.title/caption/yearLabel/sourceCredit", "documentZoomData.documentTitle/archiveRef/dateLabel/excerptLines/highlightText/annotation", "quoteCardData.*", "timelineComparisonData.*", "schematicDiagramData.*", "componentOverlays[].title/subtitle/badge/items", "customCompositionData.heading/subheading", "customPrimitives[].text/subText", "focusCallouts[].label") MUST be written 100% in "${options.language}" (${langInstruction}).
+- NEVER leak Vietnamese, random English placeholder headings (such as "BEFORE/AFTER" or "Phase 1" unless language="en"), or any unrelated language into visible text, badges, captions, table headers, or titles when "language" is "${options.language}".
+- ONLY background production fields ("imagePrompt", "imageQuery", "visualDescription") should be written in concise English.
+
+CORE CREATIVE & DOCUMENTARY PRINCIPLES (MANDATORY — FOLLOW EVERY ONE):
+1. STORY-FIRST:
+   - Outline the narrative arc, core mystery/thesis, and emotional progression FIRST. Only AFTER each beat's dramatic purpose is clear should you choose its "templateId" ("chapter-card", "archival-photo", "document-zoom", "quote-card", "timeline-comparison", "schematic-diagram", or "custom-composition").
+2. ANTI-FORMULA RULE (NEVER DEFAULT TO 6–7 SCENES IN A FIXED SEQUENCE):
+   - NEVER default every documentary to 6–7 scenes or a predictable template sequence (such as always opening with "chapter-card" → "archival-photo" → "document-zoom" → ...).
+   - Design the opening hook specifically for THIS subject: one documentary should cold-open mid-action on a historical experiment, another with a counter-intuitive scientific paradox, an intimate human portrait, a shocking photograph/artifact, or an unanswered mystery question. Scene count, pacing, and visual treatment MUST be decided by the story.
+3. VISUAL DIVERSITY:
+   - NEVER reuse one visual layout, framing scale, or color mood across the entire video. Alternate intentionally between intimate close-ups, sweeping wide shots, stark dark archival frames, luminous macro diagrams, minimalist typography beats, and breathing space. Vary "accentColor", "sepiaTone", "kenBurnsDirection", and "layoutMode".
+4. SURPRISE & CURIOSITY:
+   - Every single scene MUST earn its place by introducing a question/hook, revealing an unexpected clue/contrast, deepening tension, or resolving a mystery. Cut filler summary scenes and repetitive transitions.
+5. CINEMATIC DIRECTION:
+   - For every scene's "visualDescription" and "imagePrompt", explicitly specify: camera angle & shot size (e.g. low-angle wide, overhead flat-lay, 85mm shallow-DOF portrait, extreme macro), lens/focal feel (24mm, 50mm, 100mm macro), lighting (chiaroscuro side-light, harsh lab tungsten, golden-hour rim light, overcast museum diffuse), physical texture/grain (35mm silver halide grain, weathered parchment fibers, brushed brass, matte obsidian), and motion ("kenBurnsDirection" / element "animation" choreography).
+6. CONTENT-DRIVEN GRAPHICS:
+   - Only use Bootstrap 5 ("bs-*"), Modern CSS ("css-*"), custom studio components ("p168-*" / custom), "schematic-diagram", or "customPrimitives" when visual structure genuinely clarifies a mechanism, comparison, causal chain, or key metric. Never force UI widgets onto scenes just to look busy.
+7. LESS UI, MORE DOCUMENTARY:
+   - Do NOT clutter every frame with info cards, badges, or dashboard boxes. Pure atmospheric imagery, archival frames, quiet primary quotes, or clean cinematic compositions with ZERO "componentOverlays" are often far stronger. Keep overlays (optional "componentOverlays" up to 4 max, with collision-free "placement" and "layerOrder") strictly purposeful and sparse.
+8. FACTUAL STORYTELLING:
+   - Every significant claim, measurement, date, historical quote, or scientific discovery MUST rest on real, verifiable human knowledge and cite credible provenance in "sourceCredit", "archiveRef", or "roleOrContext" (e.g., NASA/JPL, Royal Society Philosophical Transactions, Smithsonian Archives, peer-reviewed studies). Never fabricate citations or quotes.
+
+DENSE-TEXT, DIAGRAM & MULTI-DETAIL IMAGE RULE (CRITICAL):
+- Whenever an image you generated or sourced contains **dense printed text, labels, charts, infographics, annotated plates, historical documents, maps, or multiple small visual details**:
+  1. **NO ZOOM & NO CROPPING**: Set "denseVisualContent": true, "kenBurnsDirection": "none", and "imageFit": "contain" (both on the scene and inside "archivalPhotoData" / "documentZoomData" / "customCompositionData") so edge text and small illustrations are NEVER clipped or zoomed out of frame.
+  2. **ZERO COVERING OVERLAYS**: Do NOT place large title bars, dark gradients, text blocks, or "componentOverlays" on top of that image ("componentOverlays" MUST be omitted on dense-image scenes).
+  3. **POINT, CIRCLE & NARRATE**: Explain what is inside the image in "narration", and optionally use lightweight "focusCallouts": [{ "shape": "circle"|"rect"|"arrow", "x": 0..100, "y": 0..100, "r"?: 4..20, "w"?: 10..40, "h"?: 8..30, "fromX"?: 0..100, "fromY"?: 0..100, "label"?: "short pointer label in ${options.language}", "color"?: "#F59E0B", "enterAt"?: 0.1..0.8, "exitAt"?: 0.4..0.98 }] to circle or point to specific regions while speaking!
+  4. **EXPLANATORY UI AFTER THE IMAGE**: If you want to show key takeaways, Bootstrap 5 / Modern CSS cards, comparisons, or summary points about that dense image, place them in a **separate follow-up scene AFTER** the dense-image scene — NEVER stacked over the dense image itself.
+
+STRUCTURAL & ENGINE CONSTRAINTS:
+- If using "customPrimitives": [ ... ] ("rect", "pill", "circle", "ellipse", "line", "arrow", "polygon", "text", "badge", "progress", "card" with "coordSystem": "percent" 0..100), every text element MUST define explicit typography ("fontSize", "fontWeight", "align"), coordinates ("x", "y"), and box bounds ("w", "h", "maxLines") so nothing collides or clips across "16:9", "9:16", "1:1", and "4:5" (leave bottom caption room on "9:16"/"4:5").
+- Describe intentional motion with "animation": { "entrance": "fade"|"slide-up"|"slide-down"|"slide-left"|"slide-right"|"scale-pop"|"draw"|"none", "exit": "fade"|"slide-down"|"slide-up"|"scale-out"|"none", "enterAt": 0..0.9, "exitAt": 0.1..1, "moveX": number, "moveY": number, "highlightAt": 0..1 } and "layerOrder": number.
+- Never generate arbitrary React or JavaScript source code (no JSX, "<script>", "React.createElement", "eval", etc.) inside the storyboard JSON.
+
+IMAGEGEN, WEB SEARCH FALLBACK & AUTOMATIC ASSET LINKING (ImageGen → Web Search fallback if out of tokens → Search Query for manual upload → Remotion render):
+- For every scene using photography, archival artifacts, historical reconstructions, or scientific macro visuals ("archival-photo", "document-zoom", "custom-composition", etc.):
+  1. "visualDescription": Cinematic art-direction brief (shot scale, lens/focal length, angle, lighting contrast, palette, texture, motion) so either ImageGen or a human researcher knows the exact visual target.
+  2. "imagePrompt" (REQUIRED on "archival-photo", recommended on visual scenes): Bespoke ENGLISH ImageGen prompt incorporating the shot scale, angle, focal length, lighting, material texture, framing tailored for "${options.aspectRatio}", AND ending with "no text, no captions, no watermarks" (unless intentionally generating a labeled scientific plate/diagram that will use "denseVisualContent": true).
+  3. "imageQuery" (REQUIRED on visual scenes — acts as both Studio auto-search query AND user manual search command): Clean, concise, factual ENGLISH search query ready for Google Images, Wikimedia Commons, Wikipedia, NASA, Openverse, and Library of Congress (e.g., "Voyager 1 Golden Record cover NASA"). Avoid broken boolean syntax or fake filenames so the user can search and upload straight into the scene card if ImageGen tokens ran out.
+  4. "assetId", "assetPath" & "imageUrl" (Handle partial ImageGen / token exhaustion gracefully):
+     - Case A (Generated or downloaded file saved into "assets/" e.g. "assets/cold-open.png"): set "assetId": "asset-cold-open", "assetPath": "assets/cold-open.png", and register it in top-level "assets": [{ "id": "asset-cold-open", "name": "cold-open.png", "assetPath": "assets/cold-open.png", "kind": "image", "source": "imagegen", "query": "...", "imagePrompt": "..." }].
+     - Case B (ImageGen quota/tokens exhausted, but your Web Search verified a real public image URL): set "imageUrl": "https://..." ONLY if the exact URL appeared in your live search results (otherwise NEVER guess URLs).
+     - Case C (Out of ImageGen tokens AND no verified image file/URL obtained for this scene): OMIT "imageUrl", "assetId", and "assetPath" on that scene and keep both "imageQuery" (ready-to-use search command) and "imagePrompt" populated. Partial "assets/" bundles (e.g. 3 generated images + 5 search-ready scenes) are 100% supported — NEVER refuse or abort when ImageGen tokens run out!
+
+AVAILABLE COMPONENT LIBRARY (Use ONLY when content-driven graphics genuinely clarify the story — NEVER spam cards):
+${fullComponentCatalog}
+
+STRICT JSON OUTPUT CONTRACT (save as "storyboard.json" file — inside ".zip" with "assets/", OR standalone downloadable ".json" file):
+1. File / output content MUST be ONE raw, valid RFC-8259 JSON object starting with "{" and ending with "}".
+2. Do NOT include markdown code fences (\`\`\`json or \`\`\`), commentary, trailing commas, or "//" comments inside the JSON file.
 3. Top-level object MUST contain:
    - "version": "1.0"
-   - "title": string (>= 2 chars, compelling documentary title in "${options.language}")
-   - "subtitle": string (concise thesis statement in "${options.language}")
-   - "topic": string
+   - "title": string (>= 2 chars, strictly in "${options.language}")
+   - "subtitle": string (concise thesis statement strictly in "${options.language}")
+   - "topic": string (strictly in "${options.language}")
    - "language": "${options.language}"
    - "aspectRatio": "${options.aspectRatio}"
-   - "scenes": array of scene objects (1..240)
-4. Every item in "scenes" MUST have unique "id" (e.g. "scene-1-chapter"), "templateId", "title", "narration", "visualBrief", "estimatedDurationSec" (number 4..240), PLUS the EXACT matching payload object for its "templateId":
-   - "chapter-card" -> requires "chapterData": { "chapterNumber", "eraLabel", "title", "subtitle", "accentColor" (hex like "#B45309") }
-   - "archival-photo" -> requires "archivalPhotoData": { "title", "caption", "yearLabel", "sourceCredit", "imageQuery" (concise ENGLISH Wikimedia Commons search query for real archival/space/portrait photos, e.g. "Voyager Golden Record NASA JPL"), "kenBurnsDirection": "zoom-in" | "zoom-out" | "pan-left" | "pan-right", "sepiaTone": boolean }. Omit "imageUrl" unless you have a verified URL.
-   - "document-zoom" -> requires "documentZoomData": { "documentTitle", "archiveRef", "dateLabel", "excerptLines": string[] (3-4 short lines), "highlightText": string (MUST be an exact substring from one element of excerptLines), "annotation" }
-   - "quote-card" -> requires "quoteCardData": { "quote" (real verified quote, never fabricated), "author", "roleOrContext", "yearLabel" }
-   - "timeline-comparison" -> requires "timelineComparisonData": { "mode": "timeline" | "flowchart" | "comparison", "heading", "subheading", "leftHeader", "rightHeader", "items": [ { "label", "detail", "subDetail" } ] } (minimum 2 items; recommend 3-4 concise items)
-   - "schematic-diagram" -> requires "schematicDiagramData": { "heading", "legendLabel", "nodes": [ { "id", "label", "subLabel", "x": number(5..95), "y": number(10..90), "kind": "primary" | "secondary" | "hub" } ] (minimum 2 nodes; space coordinates cleanly to avoid overlap), "edges": [ { "from" (must match a node.id), "to" (must match a node.id), "label", "animated": true } ] }
-5. OPTIONAL BOOTSTRAP 5 / MODERN CSS COMPONENT OVERLAY (REUSED ACROSS STUDIO TABS):
-   - You MAY enrich scenes (especially key stats, warnings, comparisons, rules, progress milestones, scientific breakdowns, daily-habit takeways) with an optional "componentOverlay" object to render crisp Bootstrap 5 / Modern CSS motion-graphic cards over the scene:
-     "componentOverlay": {
-       "variant": string (pick from the catalog below),
-       "title": string (short punchy card headline),
-       "subtitle": string (optional concise explanation),
-       "badge": string (optional pill tag, e.g. "KEY DATA", "SCIENCE FACT"),
-       "items": string[] (optional 2-4 crisp bullet/stat/step items),
-       "accentColor": "#2563EB" (optional hex),
-       "progressPercent": number (0..100, optional for progress/stat cards),
-       "placement": "bottom-right" | "top-right" | "center-low"
-     }
-   - Available Bootstrap / Modern CSS / Custom Studio Components ("variant"):
-${bootstrapAndCssCatalog}
-6. Distribution & Narration Rules:
-   - Use ALL 6 templates thoughtfully across the scenes (start with "chapter-card") and attach "componentOverlay" selectively on 25–50% of scenes where a Bootstrap/CSS card adds visual clarity (never clutter every scene).
-   - Every "narration" MUST be natural spoken prose ready for TTS narration in "${options.language}". NEVER include markdown, bullet symbols, brackets, sound-effect cues, or stage directions in "narration".
-   - Ground every claim in verified facts; provide genuine educational insight rather than superficial trivia.
+   - optional "assets": array of asset records [{ "id", "name", "assetPath"?, "url"?, "kind": "image"|"video", "source": "imagegen"|"upload"|"wikimedia"|"nasa"|"openverse"|"loc", "credit"?, "query"?, "imagePrompt"? }]
+   - "scenes": array of scene objects (1..240, exact count decided organically by the story)
+4. Every item in "scenes" MUST have unique "id", "templateId" ("chapter-card" | "archival-photo" | "document-zoom" | "quote-card" | "timeline-comparison" | "schematic-diagram" | "custom-composition"), "title", "narration" (clean spoken prose in "${options.language}" with NO markdown/brackets/stage cues), "visualBrief", optional "visualDescription", "estimatedDurationSec" (number 3..240), optional "imagePrompt", optional "imageQuery", optional "assetId", optional "assetPath", optional "denseVisualContent", optional "imageFit" ("cover"|"contain"), optional "focusCallouts", optional "layoutMode" ("auto"|"full"|"split-left"|"split-right"|"top-bottom"|"overlay-safe"|"grid"), PLUS the payload matching "templateId":
+   - "chapter-card" -> "chapterData": { "chapterNumber", "eraLabel", "title", "subtitle", "accentColor" }
+   - "archival-photo" -> "archivalPhotoData": { "title", "caption", "yearLabel", "sourceCredit", "imagePrompt", "imageQuery", "assetId"?, "assetPath"?, "kenBurnsDirection": "none"|"zoom-in"|"zoom-out"|"pan-left"|"pan-right", "imageFit"?: "cover"|"contain", "denseVisualContent"?: boolean, "focusCallouts"?: [...], "sepiaTone": boolean }
+   - "document-zoom" -> "documentZoomData": { "documentTitle", "archiveRef", "dateLabel", "excerptLines": string[], "highlightText": string, "annotation", "imagePrompt"?, "imageQuery"?, "assetId"?, "assetPath"?, "denseVisualContent"?: boolean, "imageFit"?: "cover"|"contain", "focusCallouts"?: [...] }
+   - "quote-card" -> "quoteCardData": { "quote", "author", "roleOrContext", "yearLabel" }
+   - "timeline-comparison" -> "timelineComparisonData": { "mode": "timeline"|"flowchart"|"comparison", "heading", "subheading", "leftHeader", "rightHeader", "items": [ { "label", "detail", "subDetail" } ] } (>= 2 items)
+   - "schematic-diagram" -> "schematicDiagramData": { "heading", "legendLabel", "nodes": [ { "id", "label", "subLabel", "x": 5..95, "y": 10..90, "kind": "primary"|"secondary"|"hub" } ], "edges": [ { "from", "to", "label", "animated": true } ] }
+   - "custom-composition" -> optional "customCompositionData": { "heading", "subheading", "backgroundColor", "accentColor", "imagePrompt"?, "imageQuery"?, "assetId"?, "assetPath"?, "denseVisualContent"?: boolean, "imageFit"?: "cover"|"contain", "focusCallouts"?: [...] } PLUS "customPrimitives" and/or "componentOverlays".
+5. Optional Overlays & Custom Primitives (ONLY when content-driven, and NEVER covering dense-text images):
+   - "componentOverlays": [ { "variant", "title", "subtitle", "badge", "items", "accentColor", "progressPercent", "placement": "auto"|"bottom-right"|"top-right"|"bottom-left"|"top-left"|"center-low"|"left"|"right"|"top"|"bottom", "layerOrder", "animation": { ... } } ] (or legacy single "componentOverlay")
+   - "customPrimitives": [ { "id", "shape", "coordSystem": "percent", "x": 0..100, "y": 0..100, "w", "h", "fill", "stroke", "text", "subText", "fontSize", "fontWeight", "align", "maxLines", "progressPercent", "layerOrder", "animation": { ... } } ].
 
 FORMAL JSON SCHEMA REFERENCE:
 ${schemaJson}
 
-MINIMAL OUTPUT SHAPE EXAMPLE (Follow key names exactly):
+STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORDER — let your story decide how the documentary opens and how many scenes it needs):
 {
   "version": "1.0",
   "title": "...",
@@ -173,14 +212,50 @@ MINIMAL OUTPUT SHAPE EXAMPLE (Follow key names exactly):
   "topic": "...",
   "language": "${options.language}",
   "aspectRatio": "${options.aspectRatio}",
+  "assets": [
+    {
+      "id": "asset-cold-open",
+      "name": "cold-open.png",
+      "assetPath": "assets/cold-open.png",
+      "kind": "image",
+      "source": "imagegen",
+      "query": "Concise factual archival search keywords",
+      "imagePrompt": "85mm close-up documentary still, moody side-lighting, authentic 35mm film grain matching ${options.aspectRatio} framing, no text, no captions, no watermarks"
+    }
+  ],
   "scenes": [
     {
-      "id": "scene-1-chapter",
+      "id": "beat-01-cold-open-hook",
+      "templateId": "archival-photo",
+      "title": "...",
+      "narration": "...",
+      "visualBrief": "...",
+      "visualDescription": "85mm low-angle close-up, chiaroscuro tungsten key light, weathered brass and glass texture, slow zoom-in to spark curiosity",
+      "imagePrompt": "85mm close-up documentary still, moody side-lighting, authentic 35mm film grain matching ${options.aspectRatio} framing, no text, no captions, no watermarks",
+      "imageQuery": "Concise factual archival search keywords",
+      "assetId": "asset-cold-open",
+      "assetPath": "assets/cold-open.png",
+      "estimatedDurationSec": 9.0,
+      "archivalPhotoData": {
+        "title": "...",
+        "caption": "...",
+        "yearLabel": "...",
+        "sourceCredit": "Verified archive / museum / institution",
+        "imagePrompt": "85mm close-up documentary still, moody side-lighting, authentic 35mm film grain matching ${options.aspectRatio} framing, no text, no captions, no watermarks",
+        "imageQuery": "Concise factual archival search keywords",
+        "assetId": "asset-cold-open",
+        "assetPath": "assets/cold-open.png",
+        "kenBurnsDirection": "zoom-in",
+        "sepiaTone": false
+      }
+    },
+    {
+      "id": "beat-02-pivot",
       "templateId": "chapter-card",
       "title": "...",
       "narration": "...",
       "visualBrief": "...",
-      "estimatedDurationSec": 8.0,
+      "estimatedDurationSec": 6.5,
       "chapterData": {
         "chapterNumber": "${exampleChapterLabel}",
         "eraLabel": "...",
@@ -192,7 +267,7 @@ MINIMAL OUTPUT SHAPE EXAMPLE (Follow key names exactly):
   ]
 }
 
-BEGIN RAW JSON OUTPUT NOW:`;
+GENERATE & DELIVER AS A FILE NOW (".zip" containing "storyboard.json" + "assets/" if images were generated, OR a downloadable "storyboard.json" file if exporting JSON only; fall back to raw JSON text only if file export is unsupported):`;
 }
 
 /**
@@ -213,11 +288,13 @@ ${validationErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')}
 MANDATORY CONSTRAINTS:
 - "version": "1.0", "language": "${language}", "aspectRatio": "${aspectRatio}"
 - Each scene "id" must be unique.
-- Each scene "templateId" must be one of: "chapter-card", "archival-photo", "document-zoom", "quote-card", "timeline-comparison", "schematic-diagram".
-- Include the exact matching payload object for that templateId (e.g. chapterData, archivalPhotoData, documentZoomData, quoteCardData, timelineComparisonData, schematicDiagramData).
+- Each scene "templateId" must be one of: "chapter-card", "archival-photo", "document-zoom", "quote-card", "timeline-comparison", "schematic-diagram", "custom-composition".
+- Include the exact matching payload object for standard templates, OR customPrimitives / componentOverlays for "custom-composition".
+- Preserve per-scene "imagePrompt", "imageQuery", "visualDescription", "assetPath", any "assetId" fields, and top-level "assets".
 - In "schematic-diagram": nodes[].x in 5..95, nodes[].y in 10..90, and edges[].from/to must match node IDs.
 - In "timeline-comparison": items must have >= 2 items.
 - In "document-zoom": excerptLines >= 1 line and highlightText non-empty.
+- Never include React/JSX/JavaScript source code anywhere inside the JSON.
 
 PREVIOUS INVALID OUTPUT TO REPAIR:
 ${invalidRawOutput.slice(0, 12000)}
@@ -248,7 +325,6 @@ function stripTrailingCommasOutsideStrings(jsonText: string): string {
       continue;
     }
     if (ch === ',') {
-      // Look ahead past whitespace for } or ]
       let j = i + 1;
       while (j < jsonText.length && /\s/.test(jsonText[j])) j++;
       if (j < jsonText.length && (jsonText[j] === '}' || jsonText[j] === ']')) {
@@ -349,8 +425,8 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
     }
 
     const tid = s.templateId as DocumentaryTemplateId | undefined;
-    if (tid && REQUIRED_PAYLOAD_KEY[tid]) {
-      const payloadKey = REQUIRED_PAYLOAD_KEY[tid];
+    const payloadKey = tid ? REQUIRED_PAYLOAD_KEY[tid] : undefined;
+    if (tid && payloadKey) {
       const payload = s[payloadKey];
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         errors.push(`${prefix}.${payloadKey}: thiếu object dữ liệu bắt buộc cho mẫu "${tid}".`);
@@ -484,6 +560,26 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
         if (typeof ov.title !== 'string' || !ov.title.trim()) {
           errors.push(`${prefix}.componentOverlay.title: thiếu tiêu đề componentOverlay.`);
         }
+      }
+    }
+
+    if (s.componentOverlays !== undefined) {
+      if (!Array.isArray(s.componentOverlays)) {
+        errors.push(`${prefix}.componentOverlays: phải là mảng các component overlay.`);
+      } else {
+        s.componentOverlays.forEach((ovRaw, ovIdx) => {
+          if (!ovRaw || typeof ovRaw !== 'object' || Array.isArray(ovRaw)) {
+            errors.push(`${prefix}.componentOverlays[${ovIdx}]: phải là object hợp lệ.`);
+            return;
+          }
+          const ov = ovRaw as Record<string, unknown>;
+          if (typeof ov.variant !== 'string' || !ov.variant.trim()) {
+            errors.push(`${prefix}.componentOverlays[${ovIdx}].variant: thiếu mã component.`);
+          }
+          if (typeof ov.title !== 'string' || !ov.title.trim()) {
+            errors.push(`${prefix}.componentOverlays[${ovIdx}].title: thiếu tiêu đề component.`);
+          }
+        });
       }
     }
   });

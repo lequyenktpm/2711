@@ -1213,7 +1213,7 @@ async function synthesizeVoicevoxTtsBuffer(
         });
         const parsed = (await res.json().catch(() => ({}))) as typeof payload;
         if (res.status === 429 || (Number(parsed.retryAfter || 0) > 0 && !parsed.success)) {
-          const waitMs = Math.min(6000, Math.max(1500, Number(parsed.retryAfter || 2) * 1000 + 350));
+          const waitMs = Math.min(7000, Math.max(1500, Number(parsed.retryAfter || 2) * 1000 + 350));
           await new Promise((r) => setTimeout(r, waitMs));
           lastVoicevoxPublicCallMs = Date.now();
           continue;
@@ -1225,8 +1225,13 @@ async function synthesizeVoicevoxTtsBuffer(
         break;
       }
 
-      const audioUrl = payload.wavDownloadUrl || payload.mp3DownloadUrl || payload.mp3StreamingUrl;
-      if (!payload.success || !audioUrl) {
+      const candidateDownloadUrls = [
+        payload.wavDownloadUrl,
+        payload.mp3DownloadUrl,
+        payload.mp3StreamingUrl,
+      ].filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+
+      if (!payload.success || candidateDownloadUrls.length === 0) {
         throw new Error(
           payload.errorMessage
             ? `VOICEVOX Web API: ${String(payload.errorMessage)}`
@@ -1235,7 +1240,8 @@ async function synthesizeVoicevoxTtsBuffer(
       }
 
       if (payload.audioStatusUrl) {
-        for (let pollIdx = 0; pollIdx < 40; pollIdx++) {
+        let ready = false;
+        for (let pollIdx = 0; pollIdx < 70; pollIdx++) {
           const stRes = await fetch(payload.audioStatusUrl, {
             headers: { 'User-Agent': 'Mozilla/5.0' },
             signal: AbortSignal.timeout(10000),
@@ -1244,43 +1250,57 @@ async function synthesizeVoicevoxTtsBuffer(
             const stJson = (await stRes.json().catch(() => ({}))) as {
               isAudioReady?: boolean;
               isAudioError?: boolean;
+              status?: string;
             };
             if (stJson.isAudioError) {
               throw new Error('VOICEVOX Web API báo lỗi khi tổng hợp đoạn âm thanh.');
             }
-            if (stJson.isAudioReady) {
+            if (stJson.isAudioReady || stJson.status === 'done') {
+              ready = true;
               break;
             }
           }
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        if (!ready) {
+          // Proceed to download attempts with retries in case status endpoint lagged behind CDN
         }
       }
 
       let audioRes: Response | null = null;
-      for (let dlTry = 0; dlTry < 6; dlTry++) {
-        const candidateRes = await fetch(audioUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-          signal: AbortSignal.timeout(25000),
-        });
-        if (candidateRes.ok) {
-          audioRes = candidateRes;
-          break;
+      let chosenUrl = candidateDownloadUrls[0];
+      let lastDlStatus = 0;
+      for (let dlTry = 0; dlTry < 10; dlTry++) {
+        for (const candUrl of candidateDownloadUrls) {
+          const candidateRes = await fetch(candUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(25000),
+          }).catch(() => null);
+          if (candidateRes && candidateRes.ok) {
+            audioRes = candidateRes;
+            chosenUrl = candUrl;
+            break;
+          }
+          if (candidateRes) {
+            lastDlStatus = candidateRes.status;
+          }
         }
-        if (candidateRes.status === 404 && dlTry < 5) {
-          await new Promise((r) => setTimeout(r, 500));
-          continue;
-        }
-        throw new Error(`Không tải được audio VOICEVOX (HTTP ${candidateRes.status}).`);
+        if (audioRes) break;
+        await new Promise((r) => setTimeout(r, 750));
       }
       if (!audioRes || !audioRes.ok) {
-        throw new Error('Không tải được audio VOICEVOX từ Web API.');
+        throw new Error(
+          lastDlStatus
+            ? `Không tải được audio VOICEVOX (HTTP ${lastDlStatus}).`
+            : 'Không tải được audio VOICEVOX từ Web API.',
+        );
       }
 
       const buf = Buffer.from(await audioRes.arrayBuffer());
       if (buf.length < 128) {
         throw new Error('Audio VOICEVOX Web API bị rỗng.');
       }
-      const ext = payload.wavDownloadUrl ? 'wav' : 'mp3';
+      const ext = chosenUrl.includes('.wav') ? 'wav' : 'mp3';
       const rawPath = path.join(tmpDir, `${prefix}_vvweb_${idx}.${ext}`);
       await fs.promises.writeFile(rawPath, buf);
       return { filePath: rawPath, rateHandled: false };

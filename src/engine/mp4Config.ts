@@ -1,4 +1,4 @@
-export type ExportResolutionId = '540p' | '720p' | '1080p' | '1440p';
+export type ExportResolutionId = '360p' | '480p' | '540p' | '720p' | '1080p' | '1440p';
 export type ExportQualityId = 'standard' | 'high' | 'ultra';
 export type ExportFpsOption = 24 | 30 | 60;
 export type ExportAspectRatioId = '9:16' | '16:9' | '1:1' | '4:5';
@@ -45,6 +45,8 @@ export const RESOLUTION_OPTIONS: Array<{
   height: number;
   label: string;
 }> = [
+  { id: '360p', width: 360, height: 640, label: '360p (Siêu nhẹ · Nhanh)' },
+  { id: '480p', width: 480, height: 854, label: '480p · SD' },
   { id: '540p', width: 540, height: 960, label: '540p (Nhanh & Nhẹ)' },
   { id: '720p', width: 720, height: 1280, label: '720p · HD' },
   { id: '1080p', width: 1080, height: 1920, label: '1080p · Full HD' },

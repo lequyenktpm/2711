@@ -96,6 +96,52 @@ export function ensureVoiceGenderLabel(label: string, fallbackGender?: VoiceGend
   return tag ? `${tag} ${clean}` : clean;
 }
 
+export function inferVoiceOptionGender(voice: {
+  label?: string;
+  gender?: VoiceGender;
+}): VoiceGender {
+  if (voice.gender === 'female' || voice.gender === 'male') return voice.gender;
+  const label = String(voice.label || '').trim();
+  if (/^\[Nữ\]/i.test(label)) return 'female';
+  if (/^\[Nam\]/i.test(label)) return 'male';
+  if (/\bFemale\b|\bNữ\b/i.test(label)) return 'female';
+  if (/\bMale\b|\bNam\b/i.test(label)) return 'male';
+  const vvName = label.replace(/^\[[^\]]+\]\s*/, '').split('(')[0]?.trim() || '';
+  return inferVoicevoxGender(vvName);
+}
+
+export function sortVoicesByGender<
+  T extends { id: string; label: string; lang: string; gender?: VoiceGender },
+>(voices: readonly T[]): T[] {
+  const rank = (v: T): number => {
+    const g = inferVoiceOptionGender(v);
+    if (g === 'female') return 0;
+    if (g === 'male') return 1;
+    return 2;
+  };
+  return [...voices].sort((a, b) => {
+    const diff = rank(a) - rank(b);
+    if (diff !== 0) return diff;
+    return a.label.localeCompare(b.label, 'vi', { numeric: true, sensitivity: 'base' });
+  });
+}
+
+export function groupVoicesByGender<
+  T extends { id: string; label: string; lang: string; gender?: VoiceGender },
+>(voices: readonly T[]): { female: T[]; male: T[]; other: T[] } {
+  const sorted = sortVoicesByGender(voices);
+  const female: T[] = [];
+  const male: T[] = [];
+  const other: T[] = [];
+  for (const v of sorted) {
+    const g = inferVoiceOptionGender(v);
+    if (g === 'female') female.push(v);
+    else if (g === 'male') male.push(v);
+    else other.push(v);
+  }
+  return { female, male, other };
+}
+
 export function formatVoicevoxVoiceLabel(
   speakerName: string,
   styleName: string,
@@ -335,9 +381,36 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
 export interface DesktopVoicevoxSpeakersResult {
   online: boolean;
   corsBlocked: boolean;
+  httpsPrivateNetworkBlocked?: boolean;
   baseUrl: string;
   voices: VoiceCatalogOption[];
   errorMessage?: string;
+}
+
+function getVoicevoxCandidateUrls(baseUrl: string): string[] {
+  const candidates = [baseUrl];
+  try {
+    const u = new URL(baseUrl);
+    if (u.hostname === '127.0.0.1') {
+      candidates.push(`${u.protocol}//localhost${u.port ? `:${u.port}` : ''}${u.pathname.replace(/\/+$/, '')}`);
+    } else if (u.hostname.toLowerCase() === 'localhost') {
+      candidates.push(`${u.protocol}//127.0.0.1${u.port ? `:${u.port}` : ''}${u.pathname.replace(/\/+$/, '')}`);
+    }
+  } catch {
+    // ignore
+  }
+  return Array.from(new Set(candidates));
+}
+
+export function isHttpsToHttpLoopbackBlocked(targetUrl: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const pageHttps = window.location?.protocol === 'https:';
+    const u = new URL(targetUrl);
+    return pageHttps && u.protocol === 'http:' && isLocalLoopbackVoicevoxUrl(targetUrl);
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchDesktopVoicevoxSpeakers(
@@ -357,66 +430,72 @@ export async function fetchDesktopVoicevoxSpeakers(
     };
   }
 
-  try {
-    const res = await fetch(`${baseUrl}/speakers`, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      return {
-        online: false,
-        corsBlocked: res.status === 403,
-        baseUrl,
-        voices: VOICEVOX_DEFAULT_VOICES,
-        errorMessage: `VOICEVOX Desktop HTTP ${res.status}`,
+  const candidates = getVoicevoxCandidateUrls(baseUrl);
+  let lastErrMsg = '';
+  let lastStatus = 0;
+
+  for (const candidateUrl of candidates) {
+    try {
+      const fetchInit: RequestInit & { targetAddressSpace?: string } = {
+        signal: AbortSignal.timeout(timeoutMs),
       };
-    }
-    const list = (await res.json()) as Array<{
-      name?: string;
-      styles?: Array<{ id?: number; name?: string }>;
-    }>;
-    if (!Array.isArray(list) || list.length === 0) {
-      return {
-        online: false,
-        corsBlocked: false,
-        baseUrl,
-        voices: VOICEVOX_DEFAULT_VOICES,
-        errorMessage: 'Không có danh sách giọng từ VOICEVOX Desktop.',
-      };
-    }
-    const voices: VoiceCatalogOption[] = [];
-    for (const sp of list) {
-      const charName = String(sp?.name || '').trim();
-      if (!charName) continue;
-      const gender = inferVoicevoxGender(charName);
-      for (const st of sp?.styles || []) {
-        if (typeof st?.id === 'number') {
-          const styleName = String(st?.name || 'ノーマル').trim();
-          voices.push({
-            id: String(st.id),
-            label: formatVoicevoxVoiceLabel(charName, styleName, st.id),
-            lang: 'ja-JP',
-            gender,
-          });
+      // Chrome Private Network Access / Local Network Access opt-in when supported
+      if (isLocalLoopbackVoicevoxUrl(candidateUrl)) {
+        fetchInit.targetAddressSpace = 'loopback';
+      }
+      const res = await fetch(`${candidateUrl}/speakers`, fetchInit);
+      if (!res.ok) {
+        lastStatus = res.status;
+        lastErrMsg = `VOICEVOX Desktop HTTP ${res.status}`;
+        continue;
+      }
+      const list = (await res.json()) as Array<{
+        name?: string;
+        styles?: Array<{ id?: number; name?: string }>;
+      }>;
+      if (!Array.isArray(list) || list.length === 0) {
+        lastErrMsg = 'Không có danh sách giọng từ VOICEVOX Desktop.';
+        continue;
+      }
+      const voices: VoiceCatalogOption[] = [];
+      for (const sp of list) {
+        const charName = String(sp?.name || '').trim();
+        if (!charName) continue;
+        const gender = inferVoicevoxGender(charName);
+        for (const st of sp?.styles || []) {
+          if (typeof st?.id === 'number') {
+            const styleName = String(st?.name || 'ノーマル').trim();
+            voices.push({
+              id: String(st.id),
+              label: formatVoicevoxVoiceLabel(charName, styleName, st.id),
+              lang: 'ja-JP',
+              gender,
+            });
+          }
         }
       }
+      return {
+        online: voices.length > 0,
+        corsBlocked: false,
+        httpsPrivateNetworkBlocked: false,
+        baseUrl: candidateUrl,
+        voices: voices.length > 0 ? sortVoicesByGender(voices) : sortVoicesByGender(VOICEVOX_DEFAULT_VOICES),
+      };
+    } catch (err) {
+      lastErrMsg = err instanceof Error ? err.message : String(err);
     }
-    return {
-      online: voices.length > 0,
-      corsBlocked: false,
-      baseUrl,
-      voices: voices.length > 0 ? voices : VOICEVOX_DEFAULT_VOICES,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const looksCorsOrNetwork = /failed to fetch|networkerror|load failed|cors/i.test(msg);
-    return {
-      online: false,
-      corsBlocked: looksCorsOrNetwork,
-      baseUrl,
-      voices: VOICEVOX_DEFAULT_VOICES,
-      errorMessage: msg,
-    };
   }
+
+  const looksCorsOrNetwork =
+    lastStatus === 403 || /failed to fetch|networkerror|load failed|cors|private network/i.test(lastErrMsg);
+  return {
+    online: false,
+    corsBlocked: looksCorsOrNetwork,
+    httpsPrivateNetworkBlocked: looksCorsOrNetwork && isHttpsToHttpLoopbackBlocked(baseUrl),
+    baseUrl,
+    voices: VOICEVOX_DEFAULT_VOICES,
+    errorMessage: lastErrMsg || 'Không kết nối được VOICEVOX Desktop.',
+  };
 }
 
 export async function synthesizeDesktopVoicevoxWav(params: {
@@ -439,24 +518,74 @@ export async function synthesizeDesktopVoicevoxWav(params: {
   const speakerId = m ? Number(m[0]) : 3;
   const speedScale = Number(Math.max(0.5, Math.min(2.0, params.rate ?? 1.0)).toFixed(2));
 
+  const candidates = getVoicevoxCandidateUrls(baseUrl);
+  let activeBaseUrl = candidates[0];
+  let lastNetworkErr: unknown = null;
+
   const wavParts: Uint8Array[] = [];
-  for (const chunk of chunks) {
-    const qRes = await fetch(
-      `${baseUrl}/audio_query?text=${encodeURIComponent(chunk)}&speaker=${speakerId}`,
-      { method: 'POST', signal: params.signal },
-    );
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+    const chunk = chunks[chunkIdx];
+    let qRes: Response | null = null;
+    if (chunkIdx === 0) {
+      for (const candidateUrl of candidates) {
+        try {
+          const qInit: RequestInit & { targetAddressSpace?: string } = {
+            method: 'POST',
+            signal: params.signal,
+          };
+          if (isLocalLoopbackVoicevoxUrl(candidateUrl)) {
+            qInit.targetAddressSpace = 'loopback';
+          }
+          qRes = await fetch(
+            `${candidateUrl}/audio_query?text=${encodeURIComponent(chunk)}&speaker=${speakerId}`,
+            qInit,
+          );
+          activeBaseUrl = candidateUrl;
+          break;
+        } catch (err) {
+          lastNetworkErr = err;
+        }
+      }
+      if (!qRes) {
+        if (isHttpsToHttpLoopbackBlocked(baseUrl)) {
+          throw new Error(
+            `Trình duyệt HTTPS chặn gọi trực tiếp ${baseUrl} (Mixed Content / Private Network Access, dù đã bật CORS = all).`,
+          );
+        }
+        throw lastNetworkErr instanceof Error
+          ? lastNetworkErr
+          : new Error('Failed to fetch VOICEVOX Desktop');
+      }
+    } else {
+      const qInit: RequestInit & { targetAddressSpace?: string } = {
+        method: 'POST',
+        signal: params.signal,
+      };
+      if (isLocalLoopbackVoicevoxUrl(activeBaseUrl)) {
+        qInit.targetAddressSpace = 'loopback';
+      }
+      qRes = await fetch(
+        `${activeBaseUrl}/audio_query?text=${encodeURIComponent(chunk)}&speaker=${speakerId}`,
+        qInit,
+      );
+    }
+
     if (!qRes.ok) {
       throw new Error(`VOICEVOX Desktop /audio_query HTTP ${qRes.status}`);
     }
     const queryJson = (await qRes.json()) as Record<string, unknown>;
     queryJson.speedScale = speedScale;
 
-    const sRes = await fetch(`${baseUrl}/synthesis?speaker=${speakerId}`, {
+    const sInit: RequestInit & { targetAddressSpace?: string } = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(queryJson),
       signal: params.signal,
-    });
+    };
+    if (isLocalLoopbackVoicevoxUrl(activeBaseUrl)) {
+      sInit.targetAddressSpace = 'loopback';
+    }
+    const sRes = await fetch(`${activeBaseUrl}/synthesis?speaker=${speakerId}`, sInit);
     if (!sRes.ok) {
       throw new Error(`VOICEVOX Desktop /synthesis HTTP ${sRes.status}`);
     }

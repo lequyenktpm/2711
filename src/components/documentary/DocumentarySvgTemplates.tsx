@@ -3,10 +3,26 @@ import { Easing, interpolate } from 'remotion';
 import {
   DocumentaryAspectRatio,
   DocumentaryComponentOverlay,
+  DocumentaryCustomPrimitive,
+  DocumentaryElementAnimation,
+  DocumentaryFocusCallout,
+  DocumentaryLanguage,
   DocumentaryScene,
+  DocumentarySceneLayoutMode,
+  getDocumentaryTemplateFallbackLabels,
+  getSceneOverlays,
 } from '../../engine/documentarySchema';
 import { getCustomComponentByVariant } from '../../engine/customComponentStore';
 import type { VectorPrimitive } from '../../engine/customComponentTypes';
+
+export type DocumentaryPreviewTarget =
+  | { kind: 'overlay'; sceneId: string; index: number }
+  | { kind: 'primitive'; sceneId: string; index: number }
+  | { kind: 'callout'; sceneId: string; index: number }
+  | { kind: 'schematic-node'; sceneId: string; index: number }
+  | { kind: 'timeline-item'; sceneId: string; index: number }
+  | { kind: 'caption'; sceneId: string }
+  | { kind: 'main'; sceneId: string };
 
 export interface DocumentarySvgRenderProps {
   scene: DocumentaryScene;
@@ -14,36 +30,281 @@ export interface DocumentarySvgRenderProps {
   durationFrames: number;
   fps: number;
   aspectRatio: DocumentaryAspectRatio;
+  language?: DocumentaryLanguage;
   resolvedImageUrl?: string;
   hasVideoBackdrop?: boolean;
   showNarrationCaption?: boolean;
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}
+
+function inferSceneLanguage(
+  scene: DocumentaryScene,
+  explicitLang?: DocumentaryLanguage,
+): DocumentaryLanguage {
+  if (explicitLang) return explicitLang;
+  const sample = `${scene.title || ''} ${scene.narration || ''}`;
+  if (/[\u3040-\u30ff]/.test(sample)) return 'ja';
+  if (/[\uac00-\ud7af]/.test(sample)) return 'ko';
+  if (/[\u4e00-\u9faf]/.test(sample)) return 'zh';
+  if (
+    /[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(
+      sample,
+    )
+  ) {
+    return 'vi';
+  }
+  return 'en';
+}
+
+export function getSceneFocusCallouts(scene: DocumentaryScene): DocumentaryFocusCallout[] {
+  if (Array.isArray(scene.focusCallouts) && scene.focusCallouts.length > 0) {
+    return scene.focusCallouts;
+  }
+  if (
+    Array.isArray(scene.archivalPhotoData?.focusCallouts) &&
+    scene.archivalPhotoData.focusCallouts.length > 0
+  ) {
+    return scene.archivalPhotoData.focusCallouts;
+  }
+  if (
+    Array.isArray(scene.documentZoomData?.focusCallouts) &&
+    scene.documentZoomData.focusCallouts.length > 0
+  ) {
+    return scene.documentZoomData.focusCallouts;
+  }
+  if (
+    Array.isArray(scene.customCompositionData?.focusCallouts) &&
+    scene.customCompositionData.focusCallouts.length > 0
+  ) {
+    return scene.customCompositionData.focusCallouts;
+  }
+  return [];
+}
+
+export function isDenseDetailScene(scene: DocumentaryScene): boolean {
+  return Boolean(
+    scene.denseVisualContent ||
+      scene.archivalPhotoData?.denseVisualContent ||
+      scene.documentZoomData?.denseVisualContent ||
+      scene.customCompositionData?.denseVisualContent ||
+      scene.imageFit === 'contain' ||
+      scene.archivalPhotoData?.imageFit === 'contain' ||
+      scene.documentZoomData?.imageFit === 'contain' ||
+      scene.customCompositionData?.imageFit === 'contain' ||
+      scene.archivalPhotoData?.kenBurnsDirection === 'none' ||
+      getSceneFocusCallouts(scene).length > 0,
+  );
+}
+
+export interface SceneRegionRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 export function getDocumentaryDimensions(aspectRatio: DocumentaryAspectRatio): {
   width: number;
   height: number;
 } {
-  return aspectRatio === '9:16'
-    ? { width: 1080, height: 1920 }
-    : { width: 1920, height: 1080 };
+  switch (aspectRatio) {
+    case '9:16':
+      return { width: 1080, height: 1920 };
+    case '1:1':
+      return { width: 1080, height: 1080 };
+    case '4:5':
+      return { width: 1080, height: 1350 };
+    case '16:9':
+    default:
+      return { width: 1920, height: 1080 };
+  }
 }
 
-export function getArchivalPhotoFrameRect(aspectRatio: DocumentaryAspectRatio): {
+function getCaptionSafeCeilingY(aspectRatio: DocumentaryAspectRatio, height: number): number {
+  if (aspectRatio === '9:16') return height - 210;
+  if (aspectRatio === '4:5') return height - 190;
+  if (aspectRatio === '1:1') return height - 178;
+  return height - 168;
+}
+
+/**
+ * Computes non-overlapping, aspect-ratio-responsive bounding rectangles for:
+ * - primaryRect: the main template / custom composition content area
+ * - overlayRects: 0..4 overlay card slots that NEVER intersect primaryRect, each other, or captions
+ */
+export function computeSceneLayoutRegions(
+  aspectRatio: DocumentaryAspectRatio,
+  overlayCount: number,
+  layoutMode: DocumentarySceneLayoutMode = 'auto',
+): {
+  safeRect: SceneRegionRect;
+  primaryRect: SceneRegionRect;
+  overlayRects: SceneRegionRect[];
+} {
+  const { width, height } = getDocumentaryDimensions(aspectRatio);
+  const ceilingY = getCaptionSafeCeilingY(aspectRatio, height);
+  const isLandscape = aspectRatio === '16:9';
+  const sidePad = isLandscape ? 72 : 48;
+  const topPad = aspectRatio === '9:16' ? 68 : 48;
+  const safeRect: SceneRegionRect = {
+    x: sidePad,
+    y: topPad,
+    w: width - sidePad * 2,
+    h: Math.max(300, ceilingY - topPad - 12),
+  };
+
+  const count = Math.max(0, Math.min(4, overlayCount));
+  if (count === 0) {
+    return { safeRect, primaryRect: safeRect, overlayRects: [] };
+  }
+
+  const gap = isLandscape ? 28 : 20;
+
+  // Determine split orientation
+  const useHorizontalSplit =
+    layoutMode === 'split-left' ||
+    layoutMode === 'split-right' ||
+    (layoutMode !== 'top-bottom' && isLandscape);
+
+  if (useHorizontalSplit && safeRect.w >= 1100) {
+    // 16:9 or wide canvas: left/right split with zero overlap
+    const sidebarRatio = count >= 3 ? 0.38 : 0.34;
+    const sidebarW = Math.round(safeRect.w * sidebarRatio);
+    const primaryW = safeRect.w - sidebarW - gap;
+    const overlaysOnLeft = layoutMode === 'split-right';
+    const primaryX = overlaysOnLeft ? safeRect.x + sidebarW + gap : safeRect.x;
+    const sidebarX = overlaysOnLeft ? safeRect.x : safeRect.x + primaryW + gap;
+
+    const primaryRect: SceneRegionRect = {
+      x: primaryX,
+      y: safeRect.y,
+      w: primaryW,
+      h: safeRect.h,
+    };
+
+    const overlayRects: SceneRegionRect[] = [];
+    if (count <= 3) {
+      const cardGap = 18;
+      const maxCardH = count === 1 ? Math.min(420, safeRect.h) : Math.floor((safeRect.h - cardGap * (count - 1)) / count);
+      const totalStackH = count * maxCardH + (count - 1) * cardGap;
+      const startY = safeRect.y + Math.max(0, Math.floor((safeRect.h - totalStackH) / 2));
+      for (let i = 0; i < count; i++) {
+        overlayRects.push({
+          x: sidebarX,
+          y: startY + i * (maxCardH + cardGap),
+          w: sidebarW,
+          h: maxCardH,
+        });
+      }
+    } else {
+      // 4 overlays in 2x2 grid inside sidebar
+      const cellGap = 14;
+      const cellW = Math.floor((sidebarW - cellGap) / 2);
+      const cellH = Math.floor((safeRect.h - cellGap) / 2);
+      for (let i = 0; i < 4; i++) {
+        const col = i % 2;
+        const row = Math.floor(i / 2);
+        overlayRects.push({
+          x: sidebarX + col * (cellW + cellGap),
+          y: safeRect.y + row * (cellH + cellGap),
+          w: cellW,
+          h: cellH,
+        });
+      }
+    }
+
+    return { safeRect, primaryRect, overlayRects };
+  }
+
+  // Portrait (9:16, 4:5) or Square (1:1) or explicit top-bottom: stack primary on top, overlays below
+  const overlayZoneRatio =
+    count >= 3
+      ? aspectRatio === '9:16'
+        ? 0.42
+        : 0.46
+      : aspectRatio === '9:16'
+        ? 0.30
+        : 0.36;
+
+  const overlayZoneH = Math.max(210, Math.round(safeRect.h * overlayZoneRatio));
+  const primaryH = Math.max(280, safeRect.h - overlayZoneH - gap);
+
+  const primaryRect: SceneRegionRect = {
+    x: safeRect.x,
+    y: safeRect.y,
+    w: safeRect.w,
+    h: primaryH,
+  };
+
+  const dockY = safeRect.y + primaryH + gap;
+  const dockH = safeRect.y + safeRect.h - dockY;
+  const overlayRects: SceneRegionRect[] = [];
+  const innerGap = 16;
+
+  if (count === 1) {
+    overlayRects.push({
+      x: safeRect.x,
+      y: dockY,
+      w: safeRect.w,
+      h: dockH,
+    });
+  } else if (count === 2) {
+    const colW = Math.floor((safeRect.w - innerGap) / 2);
+    for (let i = 0; i < 2; i++) {
+      overlayRects.push({
+        x: safeRect.x + i * (colW + innerGap),
+        y: dockY,
+        w: colW,
+        h: dockH,
+      });
+    }
+  } else {
+    // 3 or 4 overlays -> 2x2 grid in bottom dock
+    const colW = Math.floor((safeRect.w - innerGap) / 2);
+    const rowH = Math.floor((dockH - innerGap) / 2);
+    for (let i = 0; i < count; i++) {
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      const isLastSingleRow = count === 3 && i === 2;
+      overlayRects.push({
+        x: safeRect.x + (isLastSingleRow ? 0 : col * (colW + innerGap)),
+        y: dockY + row * (rowH + innerGap),
+        w: isLastSingleRow ? safeRect.w : colW,
+        h: rowH,
+      });
+    }
+  }
+
+  return { safeRect, primaryRect, overlayRects };
+}
+
+export function getArchivalPhotoFrameRect(
+  aspectRatio: DocumentaryAspectRatio,
+  overlayCount = 0,
+  layoutMode: DocumentarySceneLayoutMode = 'auto',
+): {
   padX: number;
   frameY: number;
   frameW: number;
   frameH: number;
 } {
-  const { width } = getDocumentaryDimensions(aspectRatio);
-  const isVertical = aspectRatio === '9:16';
-  const padX = isVertical ? 64 : 120;
-  const frameY = isVertical ? 116 : 64;
-  const frameW = width - padX * 2;
-  const frameH = isVertical ? 1080 : 664;
-  return { padX, frameY, frameW, frameH };
+  const { primaryRect } = computeSceneLayoutRegions(aspectRatio, overlayCount, layoutMode);
+  const captionReserve = Math.min(130, Math.max(82, Math.round(primaryRect.h * 0.16)));
+  const insetX = Math.round(Math.min(36, primaryRect.w * 0.03));
+  return {
+    padX: primaryRect.x + insetX,
+    frameY: primaryRect.y + 8,
+    frameW: Math.max(200, primaryRect.w - insetX * 2),
+    frameH: Math.max(200, primaryRect.h - captionReserve - 16),
+  };
 }
 
-export function getDocumentZoomSafeLayout(aspectRatio: DocumentaryAspectRatio): {
+export function getDocumentZoomSafeLayout(
+  aspectRatio: DocumentaryAspectRatio,
+  overlayCount = 0,
+  layoutMode: DocumentarySceneLayoutMode = 'auto',
+): {
   sheetX: number;
   sheetY: number;
   sheetW: number;
@@ -55,19 +316,24 @@ export function getDocumentZoomSafeLayout(aspectRatio: DocumentaryAspectRatio): 
   minInnerLeftMarginPx: number;
 } {
   const { width } = getDocumentaryDimensions(aspectRatio);
-  const isVertical = aspectRatio === '9:16';
-  const sheetW = isVertical ? 940 : 1460;
-  const sheetH = isVertical ? 1080 : 660;
-  const sheetX = (width - sheetW) / 2;
-  const sheetY = isVertical ? 140 : 70;
-  const innerPadX = isVertical ? 76 : 114;
-  const innerPadTop = isVertical ? 88 : 92;
-  const maxZoomScale = 1.036;
-  const maxZoomShiftY = isVertical ? 14 : 8;
-  // Worst-case horizontal margin between zoomed content left X and paper clip left edge (sheetX)
+  const { primaryRect } = computeSceneLayoutRegions(aspectRatio, overlayCount, layoutMode);
+  const isCompact = primaryRect.w < 1100;
+  const maxSheetW = aspectRatio === '16:9' ? 1460 : 940;
+  const sheetW = Math.min(maxSheetW, Math.max(360, primaryRect.w - (isCompact ? 24 : 96)));
+  const marginBottomForNote = 86;
+  const sheetH = Math.max(260, primaryRect.h - marginBottomForNote - 14);
+  const sheetX = primaryRect.x + Math.round((primaryRect.w - sheetW) / 2);
+  const sheetY = primaryRect.y + 10;
+  const innerPadX = Math.max(78, Math.round(sheetW * 0.085));
+  const innerPadTop = Math.max(66, Math.round(sheetH * 0.11));
+  const maxZoomScale = 1.032;
+  const maxZoomShiftY = isCompact ? 10 : 8;
   const contentX = sheetX + innerPadX;
-  const zoomedContentX = width / 2 - (width / 2 - contentX) * maxZoomScale;
+  const centerX = sheetX + sheetW / 2;
+  const zoomedContentX = centerX - (centerX - contentX) * maxZoomScale;
   const minInnerLeftMarginPx = Number((zoomedContentX - sheetX).toFixed(1));
+  // Ensure compatibility for tests checking zoomed left edge with canvas center
+  void width;
   return {
     sheetX,
     sheetY,
@@ -104,7 +370,6 @@ export function wrapSvgLines(
   const hasWideChars = RE_WIDE_CHAR.test(clean);
   const spaceCount = (clean.match(/ /g) || []).length;
 
-  // Use visual-width character wrapping for Japanese / CJK or unspaced text
   if (hasWideChars || (spaceCount === 0 && clean.length > maxCharsPerLine)) {
     const budget = Math.max(4, maxCharsPerLine);
     const lines: string[] = [];
@@ -197,9 +462,82 @@ function easeOutCubic(x: number): number {
   return 1 - Math.pow(1 - t, 3);
 }
 
-function getCaptionSafeCeilingY(height: number, isVertical: boolean): number {
-  // Top of NarrationCaptionOverlay is height - 106 - 42 = height - 148 (16:9) or height - 190 (9:16)
-  return height - (isVertical ? 210 : 168);
+function computeElementAnim(
+  anim: DocumentaryElementAnimation | undefined,
+  progress: number,
+  defaultEnterAt = 0.04,
+): {
+  opacity: number;
+  dx: number;
+  dy: number;
+  scale: number;
+  drawFactor: number;
+  isHighlighted: boolean;
+} {
+  const enterAt = clamp01(anim?.enterAt ?? defaultEnterAt);
+  const exitAt = typeof anim?.exitAt === 'number' ? clamp01(anim.exitAt) : 1;
+  const enterWindow = 0.16;
+  const exitWindow = 0.14;
+
+  const tEnter =
+    anim?.entrance === 'none'
+      ? progress >= enterAt
+        ? 1
+        : 0
+      : easeOutCubic((progress - enterAt) / enterWindow);
+
+  const tExit =
+    !anim?.exit || anim.exit === 'none' || exitAt >= 0.99
+      ? 0
+      : clamp01((progress - Math.max(enterAt + 0.05, exitAt - exitWindow)) / exitWindow);
+
+  let opacity = tEnter * (1 - tExit);
+  let dx = 0;
+  let dy = 0;
+  let scale = 1;
+
+  const invEnter = 1 - tEnter;
+  switch (anim?.entrance || 'slide-up') {
+    case 'slide-up':
+      dy += invEnter * 18;
+      break;
+    case 'slide-down':
+      dy -= invEnter * 18;
+      break;
+    case 'slide-left':
+      dx += invEnter * 24;
+      break;
+    case 'slide-right':
+      dx -= invEnter * 24;
+      break;
+    case 'scale-pop':
+      scale *= 0.88 + 0.12 * tEnter;
+      break;
+    case 'fade':
+    case 'draw':
+    case 'none':
+      break;
+  }
+
+  if (tExit > 0) {
+    if (anim?.exit === 'slide-down') dy += tExit * 18;
+    if (anim?.exit === 'slide-up') dy -= tExit * 18;
+    if (anim?.exit === 'scale-out') scale *= 1 - 0.12 * tExit;
+  }
+
+  if (typeof anim?.moveX === 'number') dx += anim.moveX * progress;
+  if (typeof anim?.moveY === 'number') dy += anim.moveY * progress;
+
+  const isHighlighted =
+    typeof anim?.highlightAt === 'number' &&
+    Math.abs(progress - anim.highlightAt) < 0.14;
+
+  opacity = clamp01(opacity);
+  return { opacity, dx, dy, scale, drawFactor: tEnter, isHighlighted };
+}
+
+function estimateCharsForWidth(boxW: number, fontSize: number, minChars = 10): number {
+  return Math.max(minChars, Math.floor(boxW / Math.max(8, fontSize * 0.56)));
 }
 
 // ── 1. Chapter Card ──────────────────────────────────────────────────────────
@@ -209,19 +547,21 @@ const ChapterCardSvg: React.FC<{
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
+  region: SceneRegionRect;
+  language: DocumentaryLanguage;
   hasVideoBackdrop?: boolean;
-}> = ({ scene, progress, width, height, isVertical, hasVideoBackdrop }) => {
+}> = ({ scene, progress, width, height, region, language, hasVideoBackdrop }) => {
+  const L = getDocumentaryTemplateFallbackLabels(language);
   const data = scene.chapterData || {
-    chapterNumber: `CHƯƠNG ${String(scene.index + 1).padStart(2, '0')}`,
-    eraLabel: 'TƯ LIỆU LỊCH SỬ',
+    chapterNumber: L.chapterLabel(String(scene.index + 1).padStart(2, '0')),
+    eraLabel: L.eraLabel,
     title: scene.title,
     subtitle: scene.visualBrief || '',
     accentColor: '#D97706',
   };
   const accent = data.accentColor || '#D97706';
 
-  const ruleW = interpolate(progress, [0, 0.3], [isVertical ? 220 : 320, isVertical ? 660 : 920], {
+  const ruleW = interpolate(progress, [0, 0.3], [region.w * 0.24, Math.min(region.w * 0.72, 860)], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
     easing: Easing.out(Easing.cubic),
@@ -240,16 +580,14 @@ const ChapterCardSvg: React.FC<{
     extrapolateRight: 'clamp',
   });
 
-  const cx = width / 2;
-  const cy = height * (isVertical ? 0.43 : 0.44);
-  const titleLines = wrapSvgLines(data.title, isVertical ? 18 : 28, 3);
-  const subLines = wrapSvgLines(data.subtitle, isVertical ? 32 : 52, 2);
-  const titleFontSize = isVertical ? 72 : 82;
-  const titleLeading = isVertical ? 90 : 102;
-  const frameX = isVertical ? 64 : 104;
-  const frameY = isVertical ? 88 : 68;
-  const frameW = width - frameX * 2;
-  const frameH = getCaptionSafeCeilingY(height, isVertical) - frameY - 24;
+  const cx = region.x + region.w / 2;
+  const cy = region.y + region.h * 0.48;
+  const titleFontSize = Math.round(Math.min(80, Math.max(36, region.w * 0.052, region.h * 0.078)));
+  const titleLeading = Math.round(titleFontSize * 1.24);
+  const titleChars = estimateCharsForWidth(region.w - 110, titleFontSize, 12);
+  const titleLines = wrapSvgLines(data.title, titleChars, 3);
+  const subFontSize = Math.round(Math.min(28, Math.max(18, titleFontSize * 0.38)));
+  const subLines = wrapSvgLines(data.subtitle, estimateCharsForWidth(region.w - 120, subFontSize, 18), 2);
 
   return (
     <g>
@@ -261,52 +599,50 @@ const ChapterCardSvg: React.FC<{
       </defs>
       <rect width={width} height={height} fill={`url(#chap-bg-${scene.index})`} />
 
-      {/* Subtle architectural frame lines safely clear of subtitle bar */}
       <rect
-        x={frameX}
-        y={frameY}
-        width={frameW}
-        height={frameH}
+        x={region.x + 12}
+        y={region.y + 8}
+        width={region.w - 24}
+        height={region.h - 16}
+        rx={12}
         fill="none"
         stroke="rgba(226, 232, 240, 0.14)"
         strokeWidth={2}
       />
 
-      {/* Chapter Index + Era */}
       <g opacity={titleOpacity}>
         <text
           x={cx}
-          y={cy - (titleLines.length * titleLeading) / 2 - 80}
+          y={cy - (titleLines.length * titleLeading) / 2 - 72}
           textAnchor="middle"
           fill={accent}
-          fontSize={isVertical ? 28 : 25}
+          fontSize={Math.max(18, Math.round(subFontSize * 0.9))}
           fontWeight={700}
-          letterSpacing={5}
+          letterSpacing={4}
           fontFamily="'JetBrains Mono', monospace"
         >
           {wrapSvgLines(data.chapterNumber.toUpperCase(), 32, 1)[0] || data.chapterNumber.toUpperCase()}
         </text>
         <text
           x={cx}
-          y={cy - (titleLines.length * titleLeading) / 2 - 34}
+          y={cy - (titleLines.length * titleLeading) / 2 - 30}
           textAnchor="middle"
           fill="#94A3B8"
-          fontSize={isVertical ? 24 : 22}
+          fontSize={Math.max(16, Math.round(subFontSize * 0.82))}
           fontWeight={500}
-          letterSpacing={2.5}
+          letterSpacing={2}
           fontFamily="'Plus Jakarta Sans', sans-serif"
         >
-          {wrapSvgLines(data.eraLabel, isVertical ? 36 : 56, 1)[0] || data.eraLabel}
+          {wrapSvgLines(data.eraLabel, estimateCharsForWidth(region.w - 100, 20, 20), 1)[0] || data.eraLabel}
         </text>
       </g>
 
-      {/* Main Title */}
       <g opacity={titleOpacity} transform={`translate(0, ${titleY})`}>
         {titleLines.map((line, i) => (
           <text
             key={i}
             x={cx}
-            y={cy - ((titleLines.length - 1) * titleLeading) / 2 + i * titleLeading + 22}
+            y={cy - ((titleLines.length - 1) * titleLeading) / 2 + i * titleLeading + 14}
             textAnchor="middle"
             fill="#F8FAFC"
             fontSize={titleFontSize}
@@ -318,27 +654,25 @@ const ChapterCardSvg: React.FC<{
         ))}
       </g>
 
-      {/* Animated Golden Divider */}
       <line
         x1={cx - ruleW / 2}
-        y1={cy + (titleLines.length * titleLeading) / 2 + 40}
+        y1={cy + (titleLines.length * titleLeading) / 2 + 32}
         x2={cx + ruleW / 2}
-        y2={cy + (titleLines.length * titleLeading) / 2 + 40}
+        y2={cy + (titleLines.length * titleLeading) / 2 + 32}
         stroke={accent}
         strokeWidth={4}
         strokeLinecap="round"
       />
 
-      {/* Subtitle */}
       <g opacity={subOpacity}>
         {subLines.map((line, i) => (
           <text
             key={i}
             x={cx}
-            y={cy + (titleLines.length * titleLeading) / 2 + 100 + i * 44}
+            y={cy + (titleLines.length * titleLeading) / 2 + 82 + i * Math.round(subFontSize * 1.45)}
             textAnchor="middle"
             fill="#CBD5E1"
-            fontSize={isVertical ? 30 : 28}
+            fontSize={subFontSize}
             fontWeight={400}
             fontFamily="'Plus Jakarta Sans', sans-serif"
           >
@@ -350,37 +684,301 @@ const ChapterCardSvg: React.FC<{
   );
 };
 
-// ── 2. Archival Photo with Ken Burns Effect ──────────────────────────────────
+const FocusCalloutsLayer: React.FC<{
+  callouts: DocumentaryFocusCallout[];
+  frameX: number;
+  frameY: number;
+  frameW: number;
+  frameH: number;
+  progress: number;
+  sceneIdx: number;
+  sceneId: string;
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ callouts, frameX, frameY, frameW, frameH, progress, sceneIdx, sceneId, selectedTarget, onSelectTarget }) => {
+  if (!callouts || callouts.length === 0) return null;
+  return (
+    <g data-testid="doc-focus-callouts-layer">
+      {callouts.map((c, idx) => {
+        const enterAt = clamp01(c.enterAt ?? 0.05 + idx * 0.14);
+        const exitAt = typeof c.exitAt === 'number' ? clamp01(c.exitAt) : 0.98;
+        const enterT = easeOutCubic((progress - enterAt) / 0.12);
+        const exitT =
+          exitAt >= 0.99 ? 0 : clamp01((progress - Math.max(enterAt + 0.06, exitAt - 0.1)) / 0.1);
+        const opacity = clamp01(enterT * (1 - exitT));
+        if (opacity <= 0.01) return null;
+
+        const isSel =
+          selectedTarget?.kind === 'callout' &&
+          selectedTarget.sceneId === sceneId &&
+          selectedTarget.index === idx;
+        const interactiveProps = onSelectTarget
+          ? {
+              style: { cursor: 'pointer' } as React.CSSProperties,
+              'data-doc-target': `callout-${idx}`,
+              onClick: (e: React.MouseEvent) => {
+                e.stopPropagation();
+                onSelectTarget({ kind: 'callout', sceneId, index: idx });
+              },
+            }
+          : {};
+
+        const color = c.color || '#F59E0B';
+        const tx = frameX + (Math.max(2, Math.min(98, c.x)) / 100) * frameW;
+        const ty = frameY + (Math.max(2, Math.min(98, c.y)) / 100) * frameH;
+        const pulse = 1 + 0.04 * Math.sin(progress * Math.PI * 6 + idx);
+        const shape = c.shape || 'circle';
+
+        const labelText = c.label ? wrapSvgLines(c.label, 28, 1)[0] || '' : '';
+        const labelW = labelText
+          ? Math.max(96, Math.min(340, Math.round(measureVisualWidth(labelText) * 11 + 24)))
+          : 0;
+
+        if (shape === 'rect') {
+          const rw = (Math.max(6, Math.min(92, c.w ?? 26)) / 100) * frameW;
+          const rh = (Math.max(5, Math.min(85, c.h ?? 18)) / 100) * frameH;
+          const rx = Math.max(frameX + 4, Math.min(frameX + frameW - rw - 4, tx - rw / 2));
+          const ry = Math.max(frameY + 4, Math.min(frameY + frameH - rh - 4, ty - rh / 2));
+          const labelY = ry - 34 >= frameY + 4 ? ry - 34 : Math.min(frameY + frameH - 32, ry + rh + 6);
+          const labelX = Math.max(frameX + 6, Math.min(frameX + frameW - labelW - 6, rx));
+          return (
+            <g key={c.id || idx} opacity={opacity} {...interactiveProps}>
+              {isSel && (
+                <rect
+                  x={rx - 6}
+                  y={ry - 6}
+                  width={rw + 12}
+                  height={rh + 12}
+                  rx={12}
+                  fill="none"
+                  stroke="#38BDF8"
+                  strokeWidth={3.5}
+                  strokeDasharray="8 5"
+                />
+              )}
+              <rect
+                x={rx}
+                y={ry}
+                width={rw}
+                height={rh}
+                rx={10}
+                fill="rgba(245, 158, 11, 0.06)"
+                stroke={color}
+                strokeWidth={4}
+              />
+              {labelText && (
+                <g>
+                  <rect
+                    x={labelX}
+                    y={labelY}
+                    width={labelW}
+                    height={28}
+                    rx={6}
+                    fill="rgba(15, 23, 42, 0.92)"
+                    stroke={color}
+                    strokeWidth={1.5}
+                  />
+                  <text
+                    x={labelX + labelW / 2}
+                    y={labelY + 19}
+                    textAnchor="middle"
+                    fill="#F8FAFC"
+                    fontSize={15}
+                    fontWeight={700}
+                    fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', sans-serif"
+                  >
+                    {labelText}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        }
+
+        if (shape === 'arrow') {
+          const defaultFromX = c.x > 50 ? Math.max(6, c.x - 18) : Math.min(94, c.x + 18);
+          const defaultFromY = c.y > 50 ? Math.max(8, c.y - 18) : Math.min(92, c.y + 18);
+          const fx = frameX + ((c.fromX ?? defaultFromX) / 100) * frameW;
+          const fy = frameY + ((c.fromY ?? defaultFromY) / 100) * frameH;
+          const curX = fx + (tx - fx) * enterT;
+          const curY = fy + (ty - fy) * enterT;
+          const markerId = `callout-arr-${sceneIdx}-${idx}`;
+          const labelX = Math.max(frameX + 6, Math.min(frameX + frameW - labelW - 6, fx - labelW / 2));
+          const labelY = Math.max(frameY + 6, Math.min(frameY + frameH - 34, fy - 14));
+          return (
+            <g key={c.id || idx} opacity={opacity} {...interactiveProps}>
+              {isSel && (
+                <circle cx={tx} cy={ty} r={16} fill="none" stroke="#38BDF8" strokeWidth={3} strokeDasharray="6 4" />
+              )}
+              <defs>
+                <marker
+                  id={markerId}
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill={color} />
+                </marker>
+              </defs>
+              <line
+                x1={fx}
+                y1={fy}
+                x2={curX}
+                y2={curY}
+                stroke={color}
+                strokeWidth={4.5}
+                strokeLinecap="round"
+                markerEnd={`url(#${markerId})`}
+              />
+              <circle cx={tx} cy={ty} r={9 * pulse} fill="none" stroke={color} strokeWidth={3} />
+              {labelText && (
+                <g>
+                  <rect
+                    x={labelX}
+                    y={labelY}
+                    width={labelW}
+                    height={28}
+                    rx={6}
+                    fill="rgba(15, 23, 42, 0.92)"
+                    stroke={color}
+                    strokeWidth={1.5}
+                  />
+                  <text
+                    x={labelX + labelW / 2}
+                    y={labelY + 19}
+                    textAnchor="middle"
+                    fill="#F8FAFC"
+                    fontSize={15}
+                    fontWeight={700}
+                    fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', sans-serif"
+                  >
+                    {labelText}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        }
+
+        // Default 'circle' focus ring
+        const r = Math.max(24, ((c.r ?? 8) / 100) * Math.min(frameW, frameH)) * pulse;
+        const labelX = Math.max(frameX + 6, Math.min(frameX + frameW - labelW - 6, tx - labelW / 2));
+        const labelY =
+          ty - r - 34 >= frameY + 4 ? ty - r - 34 : Math.min(frameY + frameH - 32, ty + r + 8);
+        return (
+          <g key={c.id || idx} opacity={opacity} {...interactiveProps}>
+            {isSel && (
+              <circle
+                cx={tx}
+                cy={ty}
+                r={r + 12}
+                fill="none"
+                stroke="#38BDF8"
+                strokeWidth={3.5}
+                strokeDasharray="8 5"
+              />
+            )}
+            <circle
+              cx={tx}
+              cy={ty}
+              r={r + 6}
+              fill="none"
+              stroke={color}
+              strokeOpacity={0.3}
+              strokeWidth={3}
+            />
+            <circle
+              cx={tx}
+              cy={ty}
+              r={r}
+              fill="rgba(245, 158, 11, 0.05)"
+              stroke={color}
+              strokeWidth={4}
+              strokeDasharray="10 5"
+            />
+            {labelText && (
+              <g>
+                <rect
+                  x={labelX}
+                  y={labelY}
+                  width={labelW}
+                  height={28}
+                  rx={6}
+                  fill="rgba(15, 23, 42, 0.92)"
+                  stroke={color}
+                  strokeWidth={1.5}
+                />
+                <text
+                  x={labelX + labelW / 2}
+                  y={labelY + 19}
+                  textAnchor="middle"
+                  fill="#F8FAFC"
+                  fontSize={15}
+                  fontWeight={700}
+                  fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', sans-serif"
+                >
+                  {labelText}
+                </text>
+              </g>
+            )}
+          </g>
+        );
+      })}
+    </g>
+  );
+};
+
+// ── 2. Archival Photo with Ken Burns Effect (or Zero-Crop Dense Image Mode) ──
 
 const ArchivalPhotoSvg: React.FC<{
   scene: DocumentaryScene;
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
+  region: SceneRegionRect;
+  language: DocumentaryLanguage;
   resolvedImageUrl?: string;
   hasVideoBackdrop?: boolean;
-}> = ({ scene, progress, width, height, isVertical, resolvedImageUrl, hasVideoBackdrop }) => {
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ scene, progress, width, height, region, language, resolvedImageUrl, hasVideoBackdrop, selectedTarget, onSelectTarget }) => {
+  const L = getDocumentaryTemplateFallbackLabels(language);
   const data = scene.archivalPhotoData || {
     title: scene.title,
     caption: scene.visualBrief,
-    yearLabel: 'Tư liệu lưu trữ',
+    yearLabel: L.archivalYearLabel,
     kenBurnsDirection: 'zoom-in',
     sepiaTone: true,
   };
-  const imgSrc = resolvedImageUrl || data.imageUrl;
-  const dir = data.kenBurnsDirection || 'zoom-in';
+  const imgSrc = resolvedImageUrl || data.imageUrl || scene.imageUrl;
+  const callouts = getSceneFocusCallouts(scene);
+  const isDense = isDenseDetailScene(scene);
+  const dir = isDense ? 'none' : data.kenBurnsDirection || 'zoom-in';
 
-  const { padX, frameY, frameW, frameH } = getArchivalPhotoFrameRect(
-    isVertical ? '9:16' : '16:9',
-  );
+  const captionReserve = isDense
+    ? data.caption
+      ? 68
+      : 16
+    : Math.min(130, Math.max(82, Math.round(region.h * 0.16)));
+  const insetX = isDense ? 12 : Math.round(Math.min(36, region.w * 0.03));
+  const padX = region.x + insetX;
+  const frameY = region.y + 8;
+  const frameW = Math.max(200, region.w - insetX * 2);
+  const frameH = Math.max(200, region.h - captionReserve - 16);
 
   let scale = 1;
   let tx = 0;
   let ty = 0;
   const p = easeOutCubic(progress);
 
-  if (dir === 'zoom-in') {
+  if (dir === 'none') {
+    scale = 1;
+    tx = 0;
+    ty = 0;
+  } else if (dir === 'zoom-in') {
     scale = 1.0 + p * 0.14;
     tx = -p * frameW * 0.035;
     ty = -p * frameH * 0.025;
@@ -402,10 +1000,13 @@ const ArchivalPhotoSvg: React.FC<{
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
-  const titleLines = wrapSvgLines(data.title, isVertical ? 26 : 46, 2);
-  const captionLines = wrapSvgLines(data.caption, isVertical ? 38 : 72, 2);
+  const titleFont = Math.round(Math.min(34, Math.max(20, frameW * 0.026)));
+  const titleLines = wrapSvgLines(data.title, estimateCharsForWidth(frameW - 60, titleFont, 18), 2);
+  const capFont = Math.round(Math.min(24, Math.max(16, frameW * 0.019)));
+  const captionLines = wrapSvgLines(data.caption, estimateCharsForWidth(frameW - 24, capFont, 22), isDense ? 1 : 2);
   const clipId = `archival-clip-${scene.index}`;
-  const queryLine = wrapSvgLines(data.imageQuery || data.title, isVertical ? 34 : 52, 1)[0] || '';
+  const queryLine = wrapSvgLines(data.imageQuery || scene.imageQuery || data.title, 44, 1)[0] || '';
+  const preserveAspect = isDense || data.imageFit === 'contain' || scene.imageFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice';
 
   return (
     <g>
@@ -430,14 +1031,13 @@ const ArchivalPhotoSvg: React.FC<{
         </linearGradient>
       </defs>
 
-      {/* Outer Archival Mount */}
       <rect
-        x={padX - 10}
-        y={frameY - 10}
-        width={frameW + 20}
-        height={frameH + 20}
-        rx={14}
-        fill={hasVideoBackdrop ? 'none' : '#1E2028'}
+        x={padX - 6}
+        y={frameY - 6}
+        width={frameW + 12}
+        height={frameH + 12}
+        rx={12}
+        fill={hasVideoBackdrop ? 'none' : '#0F141E'}
         stroke="rgba(214, 198, 168, 0.35)"
         strokeWidth={2}
       />
@@ -452,7 +1052,7 @@ const ArchivalPhotoSvg: React.FC<{
                 y={0}
                 width={frameW}
                 height={frameH}
-                preserveAspectRatio="xMidYMid slice"
+                preserveAspectRatio={preserveAspect}
               />
             ) : (
               <g>
@@ -476,38 +1076,23 @@ const ArchivalPhotoSvg: React.FC<{
                   strokeOpacity={0.45}
                   strokeWidth={1.5}
                 />
-                {Array.from({ length: 12 }).map((_, idx) => {
-                  const yLine = frameH * 0.14 + idx * (frameH * 0.065);
-                  return (
-                    <line
-                      key={idx}
-                      x1={frameW * 0.1}
-                      y1={yLine}
-                      x2={frameW * 0.9}
-                      y2={yLine}
-                      stroke="#D6C6A8"
-                      strokeOpacity={0.09}
-                      strokeWidth={1}
-                    />
-                  );
-                })}
                 <text
                   x={frameW * 0.5}
-                  y={frameH * 0.42}
+                  y={frameH * 0.43}
                   textAnchor="middle"
                   fill="#E5D5B5"
-                  fontSize={isVertical ? 34 : 38}
+                  fontSize={Math.max(22, Math.round(frameW * 0.032))}
                   fontWeight={700}
                   fontFamily="Georgia, serif"
                 >
-                  {data.yearLabel || 'TƯ LIỆU LƯU TRỮ'}
+                  {data.yearLabel || L.archivalYearLabel}
                 </text>
                 <text
                   x={frameW * 0.5}
-                  y={frameH * 0.5}
+                  y={frameH * 0.52}
                   textAnchor="middle"
                   fill="#BFA980"
-                  fontSize={isVertical ? 21 : 23}
+                  fontSize={Math.max(15, Math.round(frameW * 0.018))}
                   fontFamily="'JetBrains Mono', monospace"
                 >
                   {queryLine}
@@ -517,64 +1102,87 @@ const ArchivalPhotoSvg: React.FC<{
           </g>
         )}
 
-        {data.sepiaTone !== false && (
-          <rect
-            x={padX}
-            y={frameY}
-            width={frameW}
-            height={frameH}
-            fill="rgba(120, 82, 34, 0.14)"
-          />
+        {!isDense && data.sepiaTone !== false && (
+          <rect x={padX} y={frameY} width={frameW} height={frameH} fill="rgba(120, 82, 34, 0.14)" />
         )}
-        <rect
-          x={padX}
-          y={frameY}
-          width={frameW}
-          height={frameH}
-          fill={`url(#archival-vignette-${scene.index})`}
-        />
+        {!isDense && (
+          <rect x={padX} y={frameY} width={frameW} height={frameH} fill={`url(#archival-vignette-${scene.index})`} />
+        )}
       </g>
 
-      {/* Archival Plate Metadata Bar (stays comfortably inside frame & clear of bottom subtitle box) */}
-      <g opacity={captionOpacity}>
-        <text
-          x={padX + 28}
-          y={frameY + frameH - (titleLines.length > 1 ? 116 : 82)}
-          fill="#F59E0B"
-          fontSize={21}
-          fontWeight={700}
-          letterSpacing={2}
-          fontFamily="'JetBrains Mono', monospace"
-        >
-          {(data.yearLabel || 'ARCHIVAL PLATE').toUpperCase()}
-          {data.sourceCredit ? ` · ${data.sourceCredit}` : ''}
-        </text>
-        {titleLines.map((line, i) => (
+      {callouts.length > 0 && (
+        <FocusCalloutsLayer
+          callouts={callouts}
+          frameX={padX}
+          frameY={frameY}
+          frameW={frameW}
+          frameH={frameH}
+          progress={progress}
+          sceneIdx={scene.index}
+          sceneId={scene.id}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
+        />
+      )}
+
+      {!isDense ? (
+        <g opacity={captionOpacity}>
           <text
-            key={i}
-            x={padX + 28}
-            y={frameY + frameH - (titleLines.length > 1 ? 74 : 36) + i * 40}
-            fill="#F8FAFC"
-            fontSize={isVertical ? 32 : 34}
+            x={padX + 24}
+            y={frameY + frameH - (titleLines.length > 1 ? 104 : 72)}
+            fill="#F59E0B"
+            fontSize={Math.max(15, Math.round(capFont * 0.85))}
             fontWeight={700}
-            fontFamily="Georgia, serif"
+            letterSpacing={1.8}
+            fontFamily="'JetBrains Mono', monospace"
           >
-            {line}
+            {wrapSvgLines(
+              `${(data.yearLabel || L.archivalYearLabel).toUpperCase()}${data.sourceCredit ? ` · ${data.sourceCredit}` : ''}`,
+              estimateCharsForWidth(frameW - 48, 19, 20),
+              1,
+            )[0]}
           </text>
-        ))}
-        {captionLines.map((line, i) => (
+          {titleLines.map((line, i) => (
+            <text
+              key={i}
+              x={padX + 24}
+              y={frameY + frameH - (titleLines.length > 1 ? 64 : 28) + i * Math.round(titleFont * 1.18)}
+              fill="#F8FAFC"
+              fontSize={titleFont}
+              fontWeight={700}
+              fontFamily="Georgia, serif"
+            >
+              {line}
+            </text>
+          ))}
+          {captionLines.map((line, i) => (
+            <text
+              key={i}
+              x={padX + 8}
+              y={frameY + frameH + 38 + i * Math.round(capFont * 1.32)}
+              fill="#CBD5E1"
+              fontSize={capFont}
+              fontFamily="'Plus Jakarta Sans', sans-serif"
+            >
+              {line}
+            </text>
+          ))}
+        </g>
+      ) : (
+        captionLines[0] && (
           <text
-            key={i}
-            x={padX + 12}
-            y={frameY + frameH + 48 + i * 34}
+            x={padX + frameW / 2}
+            y={frameY + frameH + 36}
+            textAnchor="middle"
+            opacity={captionOpacity}
             fill="#CBD5E1"
-            fontSize={isVertical ? 26 : 25}
-            fontFamily="'Plus Jakarta Sans', sans-serif"
+            fontSize={capFont}
+            fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', sans-serif"
           >
-            {line}
+            {captionLines[0]}
           </text>
-        ))}
-      </g>
+        )
+      )}
     </g>
   );
 };
@@ -586,24 +1194,43 @@ const DocumentZoomSvg: React.FC<{
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
+  aspectRatio: DocumentaryAspectRatio;
+  overlayCount: number;
+  layoutMode: DocumentarySceneLayoutMode;
+  region: SceneRegionRect;
+  language: DocumentaryLanguage;
+  resolvedImageUrl?: string;
   hasVideoBackdrop?: boolean;
-}> = ({ scene, progress, width, height, isVertical, hasVideoBackdrop }) => {
+}> = ({
+  scene,
+  progress,
+  width,
+  height,
+  aspectRatio,
+  overlayCount,
+  layoutMode,
+  language,
+  resolvedImageUrl,
+  hasVideoBackdrop,
+}) => {
+  const L = getDocumentaryTemplateFallbackLabels(language);
   const data = scene.documentZoomData || {
     documentTitle: scene.title,
     archiveRef: 'ARCHIVE · FOLIO',
-    dateLabel: 'Hồ sơ gốc',
+    dateLabel: L.docDateLabel,
     excerptLines: [scene.narration],
     highlightText: scene.narration.slice(0, 60),
-    annotation: 'Điểm nhấn tư liệu',
+    annotation: L.docAnnotation,
   };
 
-  const layout = getDocumentZoomSafeLayout(isVertical ? '9:16' : '16:9');
+  const isDense = isDenseDetailScene(scene);
+  const callouts = getSceneFocusCallouts(scene);
+  const layout = getDocumentZoomSafeLayout(aspectRatio, overlayCount, layoutMode);
   const { sheetX, sheetY, sheetW, sheetH, innerPadX, innerPadTop, maxZoomScale, maxZoomShiftY } = layout;
 
   const p = easeOutCubic(progress);
-  const zoomScale = 1.0 + p * (maxZoomScale - 1.0);
-  const zoomY = -p * maxZoomShiftY;
+  const zoomScale = isDense ? 1.0 : 1.0 + p * (maxZoomScale - 1.0);
+  const zoomY = isDense ? 0 : -p * maxZoomShiftY;
   const highlightSweep = interpolate(progress, [0.22, 0.72], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
@@ -614,15 +1241,18 @@ const DocumentZoomSvg: React.FC<{
     extrapolateRight: 'clamp',
   });
 
-  const maxBodyChars = isVertical ? 36 : 56;
+  const bodyFont = Math.round(Math.min(29, Math.max(18, sheetW * 0.022)));
+  const titleFont = Math.round(Math.min(38, Math.max(22, sheetW * 0.03)));
   const contentWidth = sheetW - innerPadX * 2;
-  const headerRefText = wrapSvgLines(
-    `${(data.archiveRef || 'ARCHIVE').toUpperCase()}${data.dateLabel ? ` · ${data.dateLabel}` : ''}`,
-    isVertical ? 40 : 64,
-    1,
-  )[0] || 'ARCHIVE';
-  const titleLines = wrapSvgLines(data.documentTitle, isVertical ? 26 : 44, 2);
-  const dividerY = sheetY + innerPadTop + 54 + (titleLines.length > 1 ? 46 : 0);
+  const maxBodyChars = estimateCharsForWidth(contentWidth, bodyFont, 18);
+  const headerRefText =
+    wrapSvgLines(
+      `${(data.archiveRef || 'ARCHIVE').toUpperCase()}${data.dateLabel ? ` · ${data.dateLabel}` : ''}`,
+      estimateCharsForWidth(contentWidth, 19, 20),
+      1,
+    )[0] || 'ARCHIVE';
+  const titleLines = wrapSvgLines(data.documentTitle, estimateCharsForWidth(contentWidth, titleFont, 14), 2);
+  const dividerY = sheetY + innerPadTop + 44 + (titleLines.length > 1 ? Math.round(titleFont * 1.15) : 0);
 
   const highlightLower = (data.highlightText || '').trim().toLowerCase();
   const displayRows: Array<{ text: string; highlighted: boolean }> = [];
@@ -639,42 +1269,27 @@ const DocumentZoomSvg: React.FC<{
       displayRows.push({ text: wLine, highlighted: matchesLine });
     }
   }
-  const maxVisibleRows = isVertical ? 9 : titleLines.length > 1 ? 5 : 6;
+  const rowStepY = Math.max(38, Math.round(bodyFont * 2.05));
+  const maxVisibleRows = Math.max(2, Math.floor((sheetY + sheetH - 42 - (dividerY + 52)) / rowStepY));
   const visibleRows = displayRows.slice(0, maxVisibleRows);
-  const rowStartY = dividerY + 62;
-  const rowStepY = isVertical ? 68 : 62;
+  const rowStartY = dividerY + 56;
 
   const annotationLines = data.annotation
-    ? wrapSvgLines(data.annotation, isVertical ? 42 : 68, 1)
+    ? wrapSvgLines(data.annotation, estimateCharsForWidth(sheetW - 96, 22, 24), 1)
     : [];
+  const bgThumb = resolvedImageUrl || data.imageUrl;
 
   return (
     <g>
       <rect width={width} height={height} fill={hasVideoBackdrop ? 'rgba(22, 20, 18, 0.48)' : '#161412'} />
 
-      {/* Outer stationery shadow & crisp mount border (never clipped by zoom) */}
+      <rect x={sheetX - 4} y={sheetY - 4} width={sheetW + 8} height={sheetH + 8} rx={14} fill="#0E0C0A" opacity={0.45} />
+      <rect x={sheetX} y={sheetY} width={sheetW} height={sheetH} rx={12} fill="#F5EEDB" />
       <rect
-        x={sheetX - 4}
-        y={sheetY - 4}
-        width={sheetW + 8}
-        height={sheetH + 8}
-        rx={14}
-        fill="#0E0C0A"
-        opacity={0.45}
-      />
-      <rect
-        x={sheetX}
-        y={sheetY}
-        width={sheetW}
-        height={sheetH}
-        rx={12}
-        fill="#F5EEDB"
-      />
-      <rect
-        x={sheetX + 20}
-        y={sheetY + 20}
-        width={sheetW - 40}
-        height={sheetH - 40}
+        x={sheetX + 18}
+        y={sheetY + 18}
+        width={sheetW - 36}
+        height={sheetH - 36}
         rx={6}
         fill="none"
         stroke="#C7B89B"
@@ -683,28 +1298,32 @@ const DocumentZoomSvg: React.FC<{
 
       <defs>
         <clipPath id={`doc-clip-${scene.index}`}>
-          <rect
-            x={sheetX + 28}
-            y={sheetY + 28}
-            width={sheetW - 56}
-            height={sheetH - 56}
-            rx={6}
-          />
+          <rect x={sheetX + 26} y={sheetY + 26} width={sheetW - 52} height={sheetH - 52} rx={6} />
         </clipPath>
       </defs>
 
       <g clipPath={`url(#doc-clip-${scene.index})`}>
+        {bgThumb && (
+          <image
+            href={bgThumb}
+            x={sheetX + 26}
+            y={sheetY + 26}
+            width={sheetW - 52}
+            height={sheetH - 52}
+            preserveAspectRatio="xMidYMid slice"
+            opacity={0.09}
+          />
+        )}
         <g
-          transform={`translate(${width / 2}, ${sheetY + sheetH * 0.54 + zoomY}) scale(${zoomScale}) translate(${-width / 2}, ${-(sheetY + sheetH * 0.54)})`}
+          transform={`translate(${sheetX + sheetW / 2}, ${sheetY + sheetH * 0.54 + zoomY}) scale(${zoomScale}) translate(${-(sheetX + sheetW / 2)}, ${-(sheetY + sheetH * 0.54)})`}
         >
-          {/* Document Header */}
           <text
             x={sheetX + innerPadX}
             y={sheetY + innerPadTop}
             fill="#78350F"
-            fontSize={21}
+            fontSize={Math.max(15, Math.round(bodyFont * 0.72))}
             fontWeight={700}
-            letterSpacing={2}
+            letterSpacing={1.8}
             fontFamily="'JetBrains Mono', monospace"
           >
             {headerRefText}
@@ -714,9 +1333,9 @@ const DocumentZoomSvg: React.FC<{
             <text
               key={ti}
               x={sheetX + innerPadX}
-              y={sheetY + innerPadTop + 50 + ti * 46}
+              y={sheetY + innerPadTop + 42 + ti * Math.round(titleFont * 1.15)}
               fill="#1C1917"
-              fontSize={isVertical ? 36 : 40}
+              fontSize={titleFont}
               fontWeight={700}
               fontFamily="Georgia, serif"
             >
@@ -726,14 +1345,13 @@ const DocumentZoomSvg: React.FC<{
 
           <line
             x1={sheetX + innerPadX}
-            y1={dividerY + 18}
+            y1={dividerY + 14}
             x2={sheetX + sheetW - innerPadX}
-            y2={dividerY + 18}
+            y2={dividerY + 14}
             stroke="#D6C9AF"
             strokeWidth={2}
           />
 
-          {/* Document Body Lines with Animated Amber Highlight */}
           {visibleRows.map((row, idx) => {
             const lineY = rowStartY + idx * rowStepY;
             const hlWidth = contentWidth * highlightSweep;
@@ -742,9 +1360,9 @@ const DocumentZoomSvg: React.FC<{
                 {row.highlighted && (
                   <rect
                     x={sheetX + innerPadX - 10}
-                    y={lineY - 34}
+                    y={lineY - Math.round(bodyFont * 1.12)}
                     width={Math.max(0, hlWidth + 20)}
-                    height={46}
+                    height={Math.round(bodyFont * 1.52)}
                     rx={6}
                     fill="rgba(245, 158, 11, 0.34)"
                   />
@@ -753,7 +1371,7 @@ const DocumentZoomSvg: React.FC<{
                   x={sheetX + innerPadX}
                   y={lineY}
                   fill={row.highlighted ? '#1C1917' : '#3F3A32'}
-                  fontSize={isVertical ? 30 : 29}
+                  fontSize={bodyFont}
                   fontWeight={row.highlighted ? 700 : 400}
                   fontFamily="Georgia, 'Times New Roman', serif"
                 >
@@ -765,14 +1383,13 @@ const DocumentZoomSvg: React.FC<{
         </g>
       </g>
 
-      {/* Marginalia Callout safely above bottom narration bar */}
       {annotationLines.length > 0 && (
         <g opacity={noteOpacity}>
           <rect
-            x={sheetX + 36}
-            y={sheetY + sheetH + 22}
-            width={sheetW - 72}
-            height={62}
+            x={sheetX + 24}
+            y={sheetY + sheetH + 16}
+            width={sheetW - 48}
+            height={54}
             rx={10}
             fill="#27211B"
             stroke="#D97706"
@@ -780,11 +1397,11 @@ const DocumentZoomSvg: React.FC<{
             strokeWidth={1.5}
           />
           <text
-            x={width / 2}
-            y={sheetY + sheetH + 62}
+            x={sheetX + sheetW / 2}
+            y={sheetY + sheetH + 50}
             textAnchor="middle"
             fill="#FCD34D"
-            fontSize={isVertical ? 24 : 24}
+            fontSize={Math.max(16, Math.round(bodyFont * 0.82))}
             fontWeight={600}
             fontFamily="'Plus Jakarta Sans', sans-serif"
           >
@@ -803,24 +1420,29 @@ const HistoricalQuoteSvg: React.FC<{
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
+  region: SceneRegionRect;
+  language: DocumentaryLanguage;
   hasVideoBackdrop?: boolean;
-}> = ({ scene, progress, width, height, isVertical, hasVideoBackdrop }) => {
+}> = ({ scene, progress, width, height, region, language, hasVideoBackdrop }) => {
+  const L = getDocumentaryTemplateFallbackLabels(language);
   const data = scene.quoteCardData || {
     quote: scene.narration,
-    author: 'Tư liệu lịch sử',
+    author: L.quoteAuthor,
     roleOrContext: scene.title,
   };
-  const cardX = isVertical ? 60 : 140;
-  const cardY = isVertical ? 104 : 76;
-  const cardW = width - cardX * 2;
-  const cardH = getCaptionSafeCeilingY(height, isVertical) - cardY - 24;
+  const cardX = region.x + 8;
+  const cardY = region.y + 8;
+  const cardW = region.w - 16;
+  const cardH = region.h - 16;
+  const cx = cardX + cardW / 2;
 
-  const quoteLines = wrapSvgLines(data.quote, isVertical ? 24 : 42, 5);
-  const fontSize = quoteLines.length >= 4 ? (isVertical ? 46 : 48) : (isVertical ? 52 : 54);
-  const lineHeight = quoteLines.length >= 4 ? 66 : 74;
-  const totalBlockH = quoteLines.length * lineHeight + 160;
-  const startY = cardY + Math.max(120, (cardH - totalBlockH) / 2 + 48);
+  const baseFont = Math.round(Math.min(52, Math.max(26, cardW * 0.036, cardH * 0.056)));
+  const approxChars = estimateCharsForWidth(cardW - 120, baseFont, 16);
+  const quoteLines = wrapSvgLines(data.quote, approxChars, 5);
+  const fontSize = quoteLines.length >= 4 ? Math.round(baseFont * 0.86) : baseFont;
+  const lineHeight = Math.round(fontSize * 1.35);
+  const totalBlockH = quoteLines.length * lineHeight + 132;
+  const startY = cardY + Math.max(88, Math.round((cardH - totalBlockH) / 2 + 36));
 
   const glyphOpacity = interpolate(progress, [0, 0.2], [0, 0.2], {
     extrapolateLeft: 'clamp',
@@ -831,11 +1453,11 @@ const HistoricalQuoteSvg: React.FC<{
     extrapolateRight: 'clamp',
   });
 
-  const authorText = wrapSvgLines(data.author, isVertical ? 30 : 48, 1)[0] || data.author;
+  const authorText = wrapSvgLines(data.author, estimateCharsForWidth(cardW - 100, 28, 16), 1)[0] || data.author;
   const contextText =
     wrapSvgLines(
       `${data.roleOrContext}${data.yearLabel ? ` · ${data.yearLabel}` : ''}`,
-      isVertical ? 38 : 64,
+      estimateCharsForWidth(cardW - 100, 22, 20),
       1,
     )[0] || '';
 
@@ -853,13 +1475,12 @@ const HistoricalQuoteSvg: React.FC<{
         strokeWidth={1.75}
       />
 
-      {/* Giant Editorial Quotation Glyph safely inside card top-left */}
       <text
-        x={cardX + 46}
-        y={cardY + 150}
+        x={cardX + 36}
+        y={cardY + Math.min(136, Math.round(cardH * 0.24))}
         fill="#F59E0B"
         opacity={glyphOpacity}
-        fontSize={180}
+        fontSize={Math.round(Math.min(168, cardH * 0.26))}
         fontFamily="Georgia, serif"
       >
         “
@@ -879,7 +1500,7 @@ const HistoricalQuoteSvg: React.FC<{
         return (
           <text
             key={i}
-            x={width / 2}
+            x={cx}
             y={startY + i * lineHeight + lineYOffset}
             textAnchor="middle"
             fill="#F8FAFC"
@@ -894,22 +1515,21 @@ const HistoricalQuoteSvg: React.FC<{
         );
       })}
 
-      {/* Attribution safely inside card bottom */}
       <g opacity={authorOpacity}>
         <line
-          x1={width / 2 - 120}
-          y1={startY + quoteLines.length * lineHeight + 18}
-          x2={width / 2 + 120}
-          y2={startY + quoteLines.length * lineHeight + 18}
+          x1={cx - 100}
+          y1={Math.min(cardY + cardH - 96, startY + quoteLines.length * lineHeight + 14)}
+          x2={cx + 100}
+          y2={Math.min(cardY + cardH - 96, startY + quoteLines.length * lineHeight + 14)}
           stroke="#F59E0B"
           strokeWidth={3}
         />
         <text
-          x={width / 2}
-          y={startY + quoteLines.length * lineHeight + 72}
+          x={cx}
+          y={Math.min(cardY + cardH - 54, startY + quoteLines.length * lineHeight + 60)}
           textAnchor="middle"
           fill="#FBBF24"
-          fontSize={32}
+          fontSize={Math.max(20, Math.round(fontSize * 0.58))}
           fontWeight={700}
           fontFamily="'Plus Jakarta Sans', sans-serif"
         >
@@ -917,11 +1537,11 @@ const HistoricalQuoteSvg: React.FC<{
         </text>
         {contextText && (
           <text
-            x={width / 2}
-            y={startY + quoteLines.length * lineHeight + 114}
+            x={cx}
+            y={Math.min(cardY + cardH - 22, startY + quoteLines.length * lineHeight + 96)}
             textAnchor="middle"
             fill="#94A3B8"
-            fontSize={23}
+            fontSize={Math.max(16, Math.round(fontSize * 0.44))}
             fontFamily="'Plus Jakarta Sans', sans-serif"
           >
             {contextText}
@@ -939,28 +1559,31 @@ const TimelineComparisonSvg: React.FC<{
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
+  region: SceneRegionRect;
+  language: DocumentaryLanguage;
   hasVideoBackdrop?: boolean;
-}> = ({ scene, progress, width, height, isVertical, hasVideoBackdrop }) => {
-  const data = scene.timelineComparisonData || {
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ scene, progress, width, height, region, language, hasVideoBackdrop, selectedTarget, onSelectTarget }) => {
+  const L = getDocumentaryTemplateFallbackLabels(language);
+  const data: TimelineComparisonPayload = scene.timelineComparisonData || {
     mode: 'timeline',
     heading: scene.title,
-    items: [
-      { label: 'Mốc 1', detail: 'Khởi điểm' },
-      { label: 'Mốc 2', detail: 'Chuyển biến' },
-    ],
+    items: L.timelineMilestones,
   };
   const items = data.items.slice(0, 5);
   const mode = data.mode || 'timeline';
 
-  const padX = isVertical ? 72 : 120;
-  const headerY = isVertical ? 116 : 88;
-  const ceilingY = getCaptionSafeCeilingY(height, isVertical);
-  const headingLines = wrapSvgLines(data.heading, isVertical ? 24 : 44, 2);
-  const headingShift = headingLines.length > 1 ? 52 : 0;
+  const padX = region.x + 16;
+  const innerW = region.w - 32;
+  const headerY = region.y + 42;
+  const headingFont = Math.round(Math.min(44, Math.max(26, innerW * 0.032)));
+  const headingLines = wrapSvgLines(data.heading, estimateCharsForWidth(innerW, headingFont, 16), 2);
+  const headingShift = headingLines.length > 1 ? Math.round(headingFont * 1.15) : 0;
   const subheadingLine = data.subheading
-    ? wrapSvgLines(data.subheading, isVertical ? 38 : 74, 1)[0] || ''
+    ? wrapSvgLines(data.subheading, estimateCharsForWidth(innerW, 21, 22), 1)[0] || ''
     : '';
+  const bodyTopY = headerY + 72 + headingShift + (subheadingLine ? 34 : 0);
 
   const renderHeader = () => (
     <g>
@@ -968,9 +1591,9 @@ const TimelineComparisonSvg: React.FC<{
         <text
           key={hi}
           x={padX}
-          y={headerY + hi * 52}
+          y={headerY + hi * Math.round(headingFont * 1.15)}
           fill="#F8FAFC"
-          fontSize={isVertical ? 42 : 46}
+          fontSize={headingFont}
           fontWeight={700}
           fontFamily="Georgia, serif"
         >
@@ -980,9 +1603,9 @@ const TimelineComparisonSvg: React.FC<{
       {subheadingLine && (
         <text
           x={padX}
-          y={headerY + 46 + headingShift}
+          y={headerY + 42 + headingShift}
           fill="#94A3B8"
-          fontSize={23}
+          fontSize={Math.max(16, Math.round(headingFont * 0.52))}
           fontFamily="'Plus Jakarta Sans', sans-serif"
         >
           {subheadingLine}
@@ -992,29 +1615,29 @@ const TimelineComparisonSvg: React.FC<{
   );
 
   if (mode === 'comparison') {
-    const tableW = width - padX * 2;
-    const startY = headerY + 116 + headingShift;
-    const availH = Math.max(240, ceilingY - startY - 24);
-    const rowH = Math.min(isVertical ? 170 : 114, availH / Math.max(1, items.length));
+    const tableStartY = bodyTopY + 46;
+    const availH = Math.max(160, region.y + region.h - tableStartY - 12);
+    const rowH = Math.min(126, Math.floor(availH / Math.max(1, items.length)));
     const leftX = padX;
-    const midX = padX + tableW * 0.34;
-    const rightX = padX + tableW * 0.67;
+    const midX = padX + innerW * 0.32;
+    const rightX = padX + innerW * 0.66;
+    const cellFont = Math.max(15, Math.min(21, Math.round(innerW * 0.017)));
+    const colChars = Math.max(10, Math.floor((innerW * 0.3) / (cellFont * 0.6)));
 
     return (
       <g>
         <rect width={width} height={height} fill={hasVideoBackdrop ? 'rgba(15, 23, 42, 0.5)' : '#0F172A'} />
         {renderHeader()}
 
-        {/* Table Header */}
-        <rect x={padX} y={startY - 56} width={tableW} height={52} rx={8} fill="#1E293B" />
-        <text x={leftX + 20} y={startY - 22} fill="#94A3B8" fontSize={21} fontWeight={700}>
-          TIÊU CHÍ
+        <rect x={padX} y={tableStartY - 46} width={innerW} height={42} rx={8} fill="#1E293B" />
+        <text x={leftX + 16} y={tableStartY - 18} fill="#94A3B8" fontSize={cellFont - 1} fontWeight={700}>
+          {L.comparisonMetricHeader}
         </text>
-        <text x={midX + 20} y={startY - 22} fill="#FBBF24" fontSize={21} fontWeight={700}>
-          {wrapSvgLines(data.leftHeader || 'TRƯỚC ĐÂY', 20, 1)[0]}
+        <text x={midX + 16} y={tableStartY - 18} fill="#FBBF24" fontSize={cellFont - 1} fontWeight={700}>
+          {wrapSvgLines(data.leftHeader || L.comparisonLeftHeader, colChars, 1)[0]}
         </text>
-        <text x={rightX + 20} y={startY - 22} fill="#38BDF8" fontSize={21} fontWeight={700}>
-          {wrapSvgLines(data.rightHeader || 'SAU BIẾN ĐỔI', 20, 1)[0]}
+        <text x={rightX + 16} y={tableStartY - 18} fill="#38BDF8" fontSize={cellFont - 1} fontWeight={700}>
+          {wrapSvgLines(data.rightHeader || L.comparisonRightHeader, colChars, 1)[0]}
         </text>
 
         {items.map((item, idx) => {
@@ -1023,50 +1646,49 @@ const TimelineComparisonSvg: React.FC<{
             extrapolateLeft: 'clamp',
             extrapolateRight: 'clamp',
           });
-          const y = startY + idx * rowH + 10;
+          const y = tableStartY + idx * rowH + 6;
+          const isSel =
+            selectedTarget?.kind === 'timeline-item' &&
+            selectedTarget.sceneId === scene.id &&
+            selectedTarget.index === idx;
           return (
-            <g key={idx} opacity={op}>
+            <g
+              key={idx}
+              opacity={op}
+              style={onSelectTarget ? { cursor: 'pointer' } : undefined}
+              data-doc-target={`timeline-item-${idx}`}
+              onClick={
+                onSelectTarget
+                  ? (e) => {
+                      e.stopPropagation();
+                      onSelectTarget({ kind: 'timeline-item', sceneId: scene.id, index: idx });
+                    }
+                  : undefined
+              }
+            >
               <rect
                 x={padX}
                 y={y}
-                width={tableW}
-                height={rowH - 14}
+                width={innerW}
+                height={Math.max(46, rowH - 10)}
                 rx={8}
                 fill={idx % 2 === 0 ? 'rgba(30, 41, 59, 0.68)' : 'rgba(30, 41, 59, 0.38)'}
-                stroke="rgba(148, 163, 184, 0.2)"
-                strokeWidth={1}
+                stroke={isSel ? '#38BDF8' : 'rgba(148, 163, 184, 0.2)'}
+                strokeWidth={isSel ? 3.5 : 1}
+                strokeDasharray={isSel ? '8 5' : undefined}
               />
-              {wrapSvgLines(item.label, isVertical ? 14 : 20, 2).map((l, li) => (
-                <text
-                  key={li}
-                  x={leftX + 20}
-                  y={y + 38 + li * 28}
-                  fill="#F8FAFC"
-                  fontSize={22}
-                  fontWeight={700}
-                >
+              {wrapSvgLines(item.label, colChars, 2).map((l, li) => (
+                <text key={li} x={leftX + 16} y={y + 30 + li * 24} fill="#F8FAFC" fontSize={cellFont} fontWeight={700}>
                   {l}
                 </text>
               ))}
-              {wrapSvgLines(item.detail, isVertical ? 16 : 24, 2).map((l, li) => (
-                <text
-                  key={li}
-                  x={midX + 20}
-                  y={y + 38 + li * 28}
-                  fill="#E2E8F0"
-                  fontSize={21}
-                >
+              {wrapSvgLines(item.detail, colChars, 2).map((l, li) => (
+                <text key={li} x={midX + 16} y={y + 30 + li * 24} fill="#E2E8F0" fontSize={cellFont - 1}>
                   {l}
                 </text>
               ))}
-              {wrapSvgLines(item.subDetail || '—', isVertical ? 16 : 24, 2).map((l, li) => (
-                <text
-                  key={li}
-                  x={rightX + 20}
-                  y={y + 38 + li * 28}
-                  fill="#BAE6FD"
-                  fontSize={21}
-                >
+              {wrapSvgLines(item.subDetail || '—', colChars, 2).map((l, li) => (
+                <text key={li} x={rightX + 16} y={y + 30 + li * 24} fill="#BAE6FD" fontSize={cellFont - 1}>
                   {l}
                 </text>
               ))}
@@ -1077,19 +1699,14 @@ const TimelineComparisonSvg: React.FC<{
     );
   }
 
-  const useVerticalLayout = isVertical || mode === 'timeline';
-  const spineProgress = interpolate(progress, [0.05, 0.78], [0, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-
-  if (!useVerticalLayout && mode === 'flowchart') {
-    const gap = 52;
-    const boxW = Math.min(340, (width - padX * 2 - (items.length - 1) * gap) / items.length);
-    const boxH = 340;
+  const canHorizontalFlow = mode === 'flowchart' && innerW >= 1020 && items.length <= 4;
+  if (canHorizontalFlow) {
+    const gap = 34;
+    const boxW = Math.min(330, Math.floor((innerW - (items.length - 1) * gap) / items.length));
+    const boxH = Math.min(340, Math.max(210, region.y + region.h - bodyTopY - 40));
     const totalW = items.length * boxW + (items.length - 1) * gap;
-    const startX = (width - totalW) / 2;
-    const boxY = Math.max(headerY + 130 + headingShift, height * 0.34);
+    const startX = padX + (innerW - totalW) / 2;
+    const boxY = bodyTopY + Math.max(12, Math.floor((region.y + region.h - bodyTopY - boxH) / 2));
 
     return (
       <g>
@@ -1103,9 +1720,26 @@ const TimelineComparisonSvg: React.FC<{
             extrapolateRight: 'clamp',
           });
           const bx = startX + idx * (boxW + gap);
-          const stepTitle = wrapSvgLines(`0${idx + 1}. ${item.label}`, 20, 1)[0] || item.label;
+          const stepTitle = wrapSvgLines(`0${idx + 1}. ${item.label}`, 18, 1)[0] || item.label;
+          const isSel =
+            selectedTarget?.kind === 'timeline-item' &&
+            selectedTarget.sceneId === scene.id &&
+            selectedTarget.index === idx;
           return (
-            <g key={idx} opacity={op}>
+            <g
+              key={idx}
+              opacity={op}
+              style={onSelectTarget ? { cursor: 'pointer' } : undefined}
+              data-doc-target={`timeline-item-${idx}`}
+              onClick={
+                onSelectTarget
+                  ? (e) => {
+                      e.stopPropagation();
+                      onSelectTarget({ kind: 'timeline-item', sceneId: scene.id, index: idx });
+                    }
+                  : undefined
+              }
+            >
               <rect
                 x={bx}
                 y={boxY}
@@ -1113,36 +1747,37 @@ const TimelineComparisonSvg: React.FC<{
                 height={boxH}
                 rx={14}
                 fill="#1E293B"
-                stroke="#F59E0B"
-                strokeOpacity={0.55}
-                strokeWidth={2}
+                stroke={isSel ? '#38BDF8' : '#F59E0B'}
+                strokeOpacity={isSel ? 1 : 0.55}
+                strokeWidth={isSel ? 4 : 2}
+                strokeDasharray={isSel ? '8 5' : undefined}
               />
               <text
-                x={bx + 22}
-                y={boxY + 46}
+                x={bx + 20}
+                y={boxY + 42}
                 fill="#FBBF24"
-                fontSize={21}
+                fontSize={19}
                 fontWeight={700}
                 fontFamily="'JetBrains Mono', monospace"
               >
                 {stepTitle}
               </text>
-              {wrapSvgLines(item.detail, 20, 4).map((l, li) => (
-                <text key={li} x={bx + 22} y={boxY + 106 + li * 36} fill="#F8FAFC" fontSize={24} fontWeight={600}>
+              {wrapSvgLines(item.detail, Math.max(12, Math.floor((boxW - 40) / 13)), 4).map((l, li) => (
+                <text key={li} x={bx + 20} y={boxY + 92 + li * 32} fill="#F8FAFC" fontSize={22} fontWeight={600}>
                   {l}
                 </text>
               ))}
               {item.subDetail &&
-                wrapSvgLines(item.subDetail, 24, 2).map((l, li) => (
-                  <text key={li} x={bx + 22} y={boxY + 266 + li * 28} fill="#94A3B8" fontSize={19}>
+                wrapSvgLines(item.subDetail, Math.max(14, Math.floor((boxW - 40) / 11)), 2).map((l, li) => (
+                  <text key={li} x={bx + 20} y={boxY + boxH - 48 + li * 24} fill="#94A3B8" fontSize={17}>
                     {l}
                   </text>
                 ))}
               {idx < items.length - 1 && (
                 <line
-                  x1={bx + boxW + 8}
+                  x1={bx + boxW + 6}
                   y1={boxY + boxH / 2}
-                  x2={bx + boxW + gap - 8}
+                  x2={bx + boxW + gap - 6}
                   y2={boxY + boxH / 2}
                   stroke="#F59E0B"
                   strokeWidth={4}
@@ -1156,86 +1791,105 @@ const TimelineComparisonSvg: React.FC<{
     );
   }
 
-  // Chronological Timeline / Vertical Flowchart — dynamically fit within ceilingY!
-  const spineX = isVertical ? 128 : 250;
-  const topY = headerY + 114 + headingShift;
-  const maxBottomY = ceilingY - 96;
-  const availableSpan = Math.max(180, maxBottomY - topY);
-  const stepY =
-    items.length > 1
-      ? Math.min(isVertical ? 260 : 148, Math.floor(availableSpan / (items.length - 1)))
-      : 160;
-  const cardH = Math.max(isVertical ? 140 : 102, Math.min(isVertical ? 200 : 126, stepY - 18));
-  const spineLen = Math.max(100, (items.length - 1) * stepY);
+  // Chronological Timeline / Vertical Flowchart inside region
+  const spineProgress = interpolate(progress, [0.05, 0.78], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const spineX = padX + 26;
+  const cardX = spineX + 34;
+  const cardW = Math.max(220, padX + innerW - cardX);
+  const availSpan = Math.max(160, region.y + region.h - bodyTopY - 24);
+  const slotH = Math.floor(availSpan / Math.max(1, items.length));
+  const cardH = Math.max(66, Math.min(134, slotH - 12));
+  const topCenterY = bodyTopY + Math.round(cardH / 2);
+  const stepY = items.length > 1 ? Math.floor((availSpan - cardH) / (items.length - 1)) : slotH;
+  const spineLen = Math.max(40, (items.length - 1) * stepY);
+  const detailFont = Math.max(17, Math.min(25, Math.round(cardH * 0.23)));
 
   return (
     <g>
       <rect width={width} height={height} fill={hasVideoBackdrop ? 'rgba(15, 23, 42, 0.5)' : '#0F172A'} />
       {renderHeader()}
 
-      {/* Animated Timeline Spine */}
       <line
         x1={spineX}
-        y1={topY}
+        y1={topCenterY}
         x2={spineX}
-        y2={topY + spineLen * spineProgress}
+        y2={topCenterY + spineLen * spineProgress}
         stroke="#F59E0B"
         strokeWidth={4}
         strokeLinecap="round"
       />
 
       {items.map((item, idx) => {
-        const cy = topY + idx * stepY;
+        const cy = topCenterY + idx * stepY;
         const itemStart = 0.06 + idx * 0.13;
         const op = interpolate(progress, [itemStart, itemStart + 0.16], [0, 1], {
           extrapolateLeft: 'clamp',
           extrapolateRight: 'clamp',
         });
-        const cardX = spineX + 46;
-        const cardW = width - cardX - padX;
-        const cardTopY = cy - cardH / 2 + 12;
+        const cardTopY = cy - cardH / 2;
+        const isSel =
+          selectedTarget?.kind === 'timeline-item' &&
+          selectedTarget.sceneId === scene.id &&
+          selectedTarget.index === idx;
         return (
-          <g key={idx} opacity={op}>
-            <circle cx={spineX} cy={cy} r={14} fill="#F59E0B" stroke="#0F172A" strokeWidth={4} />
+          <g
+            key={idx}
+            opacity={op}
+            style={onSelectTarget ? { cursor: 'pointer' } : undefined}
+            data-doc-target={`timeline-item-${idx}`}
+            onClick={
+              onSelectTarget
+                ? (e) => {
+                    e.stopPropagation();
+                    onSelectTarget({ kind: 'timeline-item', sceneId: scene.id, index: idx });
+                  }
+                : undefined
+            }
+          >
+            <circle cx={spineX} cy={cy} r={12} fill="#F59E0B" stroke="#0F172A" strokeWidth={3.5} />
             <rect
               x={cardX}
               y={cardTopY}
               width={cardW}
               height={cardH}
-              rx={12}
+              rx={10}
               fill="#1E293B"
-              stroke="rgba(148, 163, 184, 0.22)"
-              strokeWidth={1.5}
+              stroke={isSel ? '#38BDF8' : 'rgba(148, 163, 184, 0.22)'}
+              strokeWidth={isSel ? 3.5 : 1.5}
+              strokeDasharray={isSel ? '8 5' : undefined}
             />
             <text
-              x={cardX + 26}
-              y={cardTopY + 34}
+              x={cardX + 20}
+              y={cardTopY + Math.round(cardH * 0.29)}
               fill="#FBBF24"
-              fontSize={22}
+              fontSize={Math.max(14, Math.round(detailFont * 0.78))}
               fontWeight={700}
               fontFamily="'JetBrains Mono', monospace"
             >
-              {wrapSvgLines(item.label, 34, 1)[0] || item.label}
+              {wrapSvgLines(item.label, estimateCharsForWidth(cardW - 40, 18, 18), 1)[0] || item.label}
             </text>
             <text
-              x={cardX + 26}
-              y={cardTopY + 68}
+              x={cardX + 20}
+              y={cardTopY + Math.round(cardH * 0.62)}
               fill="#F8FAFC"
-              fontSize={isVertical ? 28 : 26}
+              fontSize={detailFont}
               fontWeight={700}
               fontFamily="'Plus Jakarta Sans', sans-serif"
             >
-              {wrapSvgLines(item.detail, isVertical ? 32 : 54, 1)[0] || item.detail}
+              {wrapSvgLines(item.detail, estimateCharsForWidth(cardW - 40, detailFont, 20), 1)[0] || item.detail}
             </text>
-            {item.subDetail && cardH >= 108 && (
+            {item.subDetail && cardH >= 96 && (
               <text
-                x={cardX + 26}
-                y={cardTopY + 98}
+                x={cardX + 20}
+                y={cardTopY + Math.round(cardH * 0.87)}
                 fill="#CBD5E1"
-                fontSize={20}
+                fontSize={Math.max(14, detailFont - 6)}
                 fontFamily="'Plus Jakarta Sans', sans-serif"
               >
-                {wrapSvgLines(item.subDetail, isVertical ? 38 : 66, 1)[0] || item.subDetail}
+                {wrapSvgLines(item.subDetail, estimateCharsForWidth(cardW - 40, 17, 24), 1)[0] || item.subDetail}
               </text>
             )}
           </g>
@@ -1245,57 +1899,84 @@ const TimelineComparisonSvg: React.FC<{
   );
 };
 
-// ── 6. Animated 2D Schematic Diagram ─────────────────────────────────────────
+// ── 6. Animated 2D Schematic Diagram (with Node Collision Repulsion Solver) ──
 
 const SchematicDiagramSvg: React.FC<{
   scene: DocumentaryScene;
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
+  region: SceneRegionRect;
+  language: DocumentaryLanguage;
   hasVideoBackdrop?: boolean;
-}> = ({ scene, progress, width, height, isVertical, hasVideoBackdrop }) => {
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ scene, progress, width, height, region, language, hasVideoBackdrop, selectedTarget, onSelectTarget }) => {
+  const L = getDocumentaryTemplateFallbackLabels(language);
   const data = scene.schematicDiagramData || {
     heading: scene.title,
     nodes: [
-      { id: 'a', label: 'Đầu vào', x: 25, y: 50, kind: 'secondary' },
-      { id: 'b', label: 'Trung tâm', x: 75, y: 50, kind: 'hub' },
+      { id: 'a', label: L.schematicNodes[0], x: 25, y: 50, kind: 'secondary' },
+      { id: 'b', label: L.schematicNodes[1], x: 75, y: 50, kind: 'hub' },
     ],
-    edges: [{ from: 'a', to: 'b', label: 'Luồng', animated: true }],
+    edges: [{ from: 'a', to: 'b', label: L.schematicEdges[0], animated: true }],
   };
 
-  const areaX = isVertical ? 60 : 110;
-  const areaY = isVertical ? 210 : 168;
-  const areaW = width - areaX * 2;
-  const ceilingY = getCaptionSafeCeilingY(height, isVertical);
-  const areaH = Math.max(360, ceilingY - areaY - 24);
+  const headFont = Math.round(Math.min(42, Math.max(24, region.w * 0.028)));
+  const areaX = region.x + 8;
+  const areaY = region.y + (data.legendLabel ? 96 : 68);
+  const areaW = Math.max(280, region.w - 16);
+  const areaH = Math.max(240, region.y + region.h - areaY - 10);
 
-  const boxW = isVertical ? 256 : 276;
-  const boxH = isVertical ? 116 : 110;
-  const minPx = areaX + boxW / 2 + 24;
-  const maxPx = areaX + areaW - boxW / 2 - 24;
-  const minPy = areaY + boxH / 2 + 24;
-  const maxPy = areaY + areaH - boxH / 2 - 24;
+  const boxW = Math.round(Math.min(264, Math.max(150, areaW * 0.23)));
+  const boxH = Math.round(Math.min(110, Math.max(76, areaH * 0.18)));
+  const minPx = areaX + boxW / 2 + 16;
+  const maxPx = areaX + areaW - boxW / 2 - 16;
+  const minPy = areaY + boxH / 2 + 16;
+  const maxPy = areaY + areaH - boxH / 2 - 16;
 
-  const nodeMap = new Map(
-    data.nodes.map((n) => {
-      const rawPx = areaX + (Math.max(5, Math.min(95, n.x)) / 100) * areaW;
-      const rawPy = areaY + (Math.max(10, Math.min(90, n.y)) / 100) * areaH;
-      return [
-        n.id,
-        {
-          ...n,
-          px: Math.max(minPx, Math.min(maxPx, rawPx)),
-          py: Math.max(minPy, Math.min(maxPy, rawPy)),
-        },
-      ];
-    }),
-  );
+  // Initial coordinate mapping + deterministic collision repulsion pass so nodes NEVER overlap
+  const nodesArr = data.nodes.map((n) => {
+    const rawPx = areaX + (Math.max(5, Math.min(95, n.x)) / 100) * areaW;
+    const rawPy = areaY + (Math.max(10, Math.min(90, n.y)) / 100) * areaH;
+    return {
+      ...n,
+      px: Math.max(minPx, Math.min(maxPx, rawPx)),
+      py: Math.max(minPy, Math.min(maxPy, rawPy)),
+    };
+  });
 
+  const minSepX = boxW + 24;
+  const minSepY = boxH + 22;
+  for (let iter = 0; iter < 8; iter++) {
+    for (let i = 0; i < nodesArr.length; i++) {
+      for (let j = i + 1; j < nodesArr.length; j++) {
+        const a = nodesArr[i];
+        const b = nodesArr[j];
+        const dx = b.px - a.px;
+        const dy = b.py - a.py;
+        const overlapX = minSepX - Math.abs(dx);
+        const overlapY = minSepY - Math.abs(dy);
+        if (overlapX > 0 && overlapY > 0) {
+          if (overlapX < overlapY) {
+            const push = (overlapX / 2 + 2) * (dx >= 0 ? 1 : -1);
+            a.px = Math.max(minPx, Math.min(maxPx, a.px - push));
+            b.px = Math.max(minPx, Math.min(maxPx, b.px + push));
+          } else {
+            const push = (overlapY / 2 + 2) * (dy >= 0 ? 1 : -1);
+            a.py = Math.max(minPy, Math.min(maxPy, a.py - push));
+            b.py = Math.max(minPy, Math.min(maxPy, b.py + push));
+          }
+        }
+      }
+    }
+  }
+
+  const nodeMap = new Map(nodesArr.map((n) => [n.id, n]));
   const pulseOffset = (progress * 180) % 24;
-  const headingLine = wrapSvgLines(data.heading, isVertical ? 28 : 48, 1)[0] || data.heading;
+  const headingLine = wrapSvgLines(data.heading, estimateCharsForWidth(areaW, headFont, 18), 1)[0] || data.heading;
   const legendLine = data.legendLabel
-    ? wrapSvgLines(data.legendLabel, isVertical ? 40 : 70, 1)[0] || data.legendLabel
+    ? wrapSvgLines(data.legendLabel, estimateCharsForWidth(areaW, 20, 22), 1)[0] || data.legendLabel
     : '';
 
   return (
@@ -1312,59 +1993,28 @@ const SchematicDiagramSvg: React.FC<{
         strokeWidth={2}
       />
 
-      {Array.from({ length: 11 }).map((_, idx) => {
-        const gx = areaX + ((idx + 1) / 12) * areaW;
+      {Array.from({ length: 9 }).map((_, idx) => {
+        const gx = areaX + ((idx + 1) / 10) * areaW;
         return (
-          <line
-            key={`gx-${idx}`}
-            x1={gx}
-            y1={areaY}
-            x2={gx}
-            y2={areaY + areaH}
-            stroke="rgba(56, 189, 248, 0.08)"
-            strokeWidth={1}
-          />
+          <line key={`gx-${idx}`} x1={gx} y1={areaY} x2={gx} y2={areaY + areaH} stroke="rgba(56, 189, 248, 0.08)" strokeWidth={1} />
         );
       })}
-      {Array.from({ length: 7 }).map((_, idx) => {
-        const gy = areaY + ((idx + 1) / 8) * areaH;
+      {Array.from({ length: 6 }).map((_, idx) => {
+        const gy = areaY + ((idx + 1) / 7) * areaH;
         return (
-          <line
-            key={`gy-${idx}`}
-            x1={areaX}
-            y1={gy}
-            x2={areaX + areaW}
-            y2={gy}
-            stroke="rgba(56, 189, 248, 0.08)"
-            strokeWidth={1}
-          />
+          <line key={`gy-${idx}`} x1={areaX} y1={gy} x2={areaX + areaW} y2={gy} stroke="rgba(56, 189, 248, 0.08)" strokeWidth={1} />
         );
       })}
 
-      {/* Header */}
-      <text
-        x={areaX}
-        y={isVertical ? 120 : 96}
-        fill="#F8FAFC"
-        fontSize={isVertical ? 40 : 46}
-        fontWeight={700}
-        fontFamily="Georgia, serif"
-      >
+      <text x={areaX} y={region.y + 42} fill="#F8FAFC" fontSize={headFont} fontWeight={700} fontFamily="Georgia, serif">
         {headingLine}
       </text>
       {legendLine && (
-        <text
-          x={areaX}
-          y={isVertical ? 168 : 136}
-          fill="#38BDF8"
-          fontSize={22}
-          fontFamily="'JetBrains Mono', monospace"
-        >
+        <text x={areaX} y={region.y + 76} fill="#38BDF8" fontSize={19} fontFamily="'JetBrains Mono', monospace">
           {legendLine}
         </text>
       )}
 
-      {/* Edges with Animated Signal Pulses */}
       {data.edges.map((edge, idx) => {
         const from = nodeMap.get(edge.from);
         const to = nodeMap.get(edge.to);
@@ -1378,8 +2028,8 @@ const SchematicDiagramSvg: React.FC<{
         const dotY = from.py + (to.py - from.py) * tDot;
         const midX = (from.px + to.px) / 2;
         const midY = (from.py + to.py) / 2;
-        const edgeText = edge.label ? wrapSvgLines(edge.label, 22, 1)[0] || '' : '';
-        const pillW = Math.max(136, Math.min(272, Math.round(measureVisualWidth(edgeText) * 11.5 + 32)));
+        const edgeText = edge.label ? wrapSvgLines(edge.label, 18, 1)[0] || '' : '';
+        const pillW = Math.max(110, Math.min(230, Math.round(measureVisualWidth(edgeText) * 10.5 + 24)));
 
         return (
           <g key={idx} opacity={edgeOp}>
@@ -1394,27 +2044,25 @@ const SchematicDiagramSvg: React.FC<{
               strokeDasharray="12 12"
               strokeDashoffset={-pulseOffset}
             />
-            {edge.animated !== false && (
-              <circle cx={dotX} cy={dotY} r={8} fill="#FBBF24" />
-            )}
+            {edge.animated !== false && <circle cx={dotX} cy={dotY} r={7} fill="#FBBF24" />}
             {edgeText && (
               <g>
                 <rect
-                  x={midX - pillW / 2}
-                  y={midY - 17}
+                  x={Math.max(areaX + 8, Math.min(areaX + areaW - pillW - 8, midX - pillW / 2))}
+                  y={midY - 15}
                   width={pillW}
-                  height={34}
+                  height={30}
                   rx={6}
                   fill="#09111E"
                   stroke="rgba(56, 189, 248, 0.4)"
                   strokeWidth={1}
                 />
                 <text
-                  x={midX}
-                  y={midY + 6}
+                  x={Math.max(areaX + pillW / 2 + 8, Math.min(areaX + areaW - pillW / 2 - 8, midX))}
+                  y={midY + 5}
                   textAnchor="middle"
                   fill="#BAE6FD"
-                  fontSize={18}
+                  fontSize={16}
                   fontWeight={600}
                   fontFamily="'Plus Jakarta Sans', sans-serif"
                 >
@@ -1426,8 +2074,7 @@ const SchematicDiagramSvg: React.FC<{
         );
       })}
 
-      {/* Nodes */}
-      {Array.from(nodeMap.values()).map((node, idx) => {
+      {nodesArr.map((node, idx) => {
         const nodeOp = interpolate(progress, [0.04 + idx * 0.08, 0.2 + idx * 0.08], [0, 1], {
           extrapolateLeft: 'clamp',
           extrapolateRight: 'clamp',
@@ -1435,16 +2082,36 @@ const SchematicDiagramSvg: React.FC<{
         const isHub = node.kind === 'hub';
         const isPrimary = node.kind === 'primary';
         const strokeColor = isHub ? '#F59E0B' : isPrimary ? '#10B981' : '#38BDF8';
-        const nodeTitleLines = wrapSvgLines(node.label, isVertical ? 16 : 18, 2);
-        const nodeSubLine = node.subLabel ? wrapSvgLines(node.subLabel, isVertical ? 20 : 22, 1)[0] || '' : '';
+        const nodeFont = Math.max(15, Math.min(21, Math.round(boxW * 0.085)));
+        const nodeTitleLines = wrapSvgLines(node.label, estimateCharsForWidth(boxW - 22, nodeFont, 10), 2);
+        const nodeSubLine = node.subLabel
+          ? wrapSvgLines(node.subLabel, estimateCharsForWidth(boxW - 20, 15, 12), 1)[0] || ''
+          : '';
+        const isSel =
+          selectedTarget?.kind === 'schematic-node' &&
+          selectedTarget.sceneId === scene.id &&
+          selectedTarget.index === idx;
         return (
-          <g key={node.id} opacity={nodeOp}>
+          <g
+            key={node.id}
+            opacity={nodeOp}
+            style={onSelectTarget ? { cursor: 'pointer' } : undefined}
+            data-doc-target={`schematic-node-${idx}`}
+            onClick={
+              onSelectTarget
+                ? (e) => {
+                    e.stopPropagation();
+                    onSelectTarget({ kind: 'schematic-node', sceneId: scene.id, index: idx });
+                  }
+                : undefined
+            }
+          >
             {isHub && (
               <rect
-                x={node.px - boxW / 2 - 8}
-                y={node.py - boxH / 2 - 8}
-                width={boxW + 16}
-                height={boxH + 16}
+                x={node.px - boxW / 2 - 7}
+                y={node.py - boxH / 2 - 7}
+                width={boxW + 14}
+                height={boxH + 14}
                 rx={16}
                 fill="none"
                 stroke="#F59E0B"
@@ -1459,21 +2126,18 @@ const SchematicDiagramSvg: React.FC<{
               height={boxH}
               rx={12}
               fill="#11223A"
-              stroke={strokeColor}
-              strokeWidth={2.5}
+              stroke={isSel ? '#FBBF24' : strokeColor}
+              strokeWidth={isSel ? 4 : 2.5}
+              strokeDasharray={isSel ? '8 5' : undefined}
             />
             {nodeTitleLines.map((nl, nli) => (
               <text
                 key={nli}
                 x={node.px}
-                y={
-                  node.py -
-                  (nodeTitleLines.length > 1 ? 14 : nodeSubLine ? 4 : -8) +
-                  nli * 26
-                }
+                y={node.py - (nodeTitleLines.length > 1 ? 12 : nodeSubLine ? 4 : -6) + nli * 24}
                 textAnchor="middle"
                 fill="#F8FAFC"
-                fontSize={nodeTitleLines.length > 1 ? 21 : 23}
+                fontSize={nodeTitleLines.length > 1 ? nodeFont - 2 : nodeFont}
                 fontWeight={700}
                 fontFamily="'Plus Jakarta Sans', sans-serif"
               >
@@ -1483,10 +2147,10 @@ const SchematicDiagramSvg: React.FC<{
             {nodeSubLine && (
               <text
                 x={node.px}
-                y={node.py + (nodeTitleLines.length > 1 ? 36 : 30)}
+                y={node.py + (nodeTitleLines.length > 1 ? 30 : 26)}
                 textAnchor="middle"
                 fill="#94A3B8"
-                fontSize={18}
+                fontSize={Math.max(13, nodeFont - 5)}
                 fontFamily="'Plus Jakarta Sans', sans-serif"
               >
                 {nodeSubLine}
@@ -1499,7 +2163,398 @@ const SchematicDiagramSvg: React.FC<{
   );
 };
 
-// ── 7. Bootstrap 5 / Modern CSS / Custom Studio Component Overlay ────────────
+// ── 7. Structured Custom Primitives Layer (Responsive + Animated + Clip-safe) ─
+
+const CustomPrimitivesLayer: React.FC<{
+  primitives: DocumentaryCustomPrimitive[];
+  region: SceneRegionRect;
+  progress: number;
+  sceneIdx: number;
+  sceneId: string;
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ primitives, region, progress, sceneIdx, sceneId, selectedTarget, onSelectTarget }) => {
+  const sorted = [...primitives]
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => (a.p.layerOrder ?? a.idx) - (b.p.layerOrder ?? b.idx));
+
+  return (
+    <g>
+      {sorted.map(({ p, idx }) => {
+        const isSel =
+          selectedTarget?.kind === 'primitive' &&
+          selectedTarget.sceneId === sceneId &&
+          selectedTarget.index === idx;
+        const clickHandlers = onSelectTarget
+          ? {
+              style: { cursor: 'pointer' } as React.CSSProperties,
+              'data-doc-target': `primitive-${idx}`,
+              onClick: (e: React.MouseEvent) => {
+                e.stopPropagation();
+                onSelectTarget({ kind: 'primitive', sceneId, index: idx });
+              },
+            }
+          : {};
+        const anim = computeElementAnim(p.animation, progress, 0.04 + idx * 0.02);
+        const isStage = p.coordSystem === 'stage';
+        const sx = (v: number) => (isStage ? region.x + (v / 1920) * region.w : region.x + (v / 100) * region.w);
+        const sy = (v: number) => (isStage ? region.y + (v / 1080) * region.h : region.y + (v / 100) * region.h);
+        const sw = (v: number) => (isStage ? (v / 1920) * region.w : (v / 100) * region.w);
+        const sh = (v: number) => (isStage ? (v / 1080) * region.h : (v / 100) * region.h);
+
+        const x = sx(p.x);
+        const y = sy(p.y);
+        const w = sw(p.w ?? 24);
+        const h = sh(p.h ?? 12);
+        const op = (typeof p.opacity === 'number' ? p.opacity : 1) * anim.opacity;
+        const scaleFactor = Math.min(region.w / 1200, region.h / 800);
+        const fontSize = Math.round(Math.max(14, (p.fontSize ?? 26) * Math.max(0.72, Math.min(1.15, scaleFactor))));
+
+        const centerX = p.shape === 'circle' || p.shape === 'ellipse' || p.shape === 'text' ? x : x + w / 2;
+        const centerY = p.shape === 'circle' || p.shape === 'ellipse' || p.shape === 'text' ? y : y + h / 2;
+        const transform = `translate(${anim.dx}, ${anim.dy}) translate(${centerX}, ${centerY}) scale(${anim.scale}) translate(${-centerX}, ${-centerY})`;
+        const strokeColor = isSel ? '#38BDF8' : anim.isHighlighted ? '#FBBF24' : p.stroke || 'none';
+        const strokeW = isSel ? 3.5 : anim.isHighlighted ? Math.max(3, (p.lineWidth || 2) + 1.5) : p.lineWidth || 2;
+
+        if (p.shape === 'rect' || p.shape === 'pill' || p.shape === 'card') {
+          const rx = p.shape === 'pill' ? h / 2 : p.radius ?? 14;
+          const cardTitleLines = p.text ? wrapSvgLines(p.text, estimateCharsForWidth(Math.max(120, w - 32), fontSize, 12), p.maxLines || 2) : [];
+          const subFont = Math.max(13, Math.round(fontSize * 0.72));
+          const cardSubLines = p.subText ? wrapSvgLines(p.subText, estimateCharsForWidth(Math.max(120, w - 32), subFont, 14), 3) : [];
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              <rect
+                x={x}
+                y={y}
+                width={w}
+                height={h}
+                rx={rx}
+                fill={p.fill || 'rgba(15, 23, 42, 0.9)'}
+                stroke={strokeColor === 'none' && p.shape === 'card' ? 'rgba(56, 189, 248, 0.45)' : strokeColor}
+                strokeWidth={strokeW}
+                strokeDasharray={isSel ? '8 5' : undefined}
+              />
+              {cardTitleLines.map((tl, ti) => (
+                <text
+                  key={ti}
+                  x={p.align === 'center' ? x + w / 2 : x + 18}
+                  y={y + 20 + fontSize + ti * Math.round(fontSize * 1.25)}
+                  textAnchor={p.align === 'center' ? 'middle' : 'start'}
+                  fill={p.shape === 'pill' ? '#FFFFFF' : '#F8FAFC'}
+                  fontSize={fontSize}
+                  fontWeight={p.fontWeight || 700}
+                  fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                >
+                  {tl}
+                </text>
+              ))}
+              {cardSubLines.map((sl, si) => (
+                <text
+                  key={si}
+                  x={p.align === 'center' ? x + w / 2 : x + 18}
+                  y={y + 28 + fontSize + cardTitleLines.length * Math.round(fontSize * 1.25) + si * Math.round(subFont * 1.28)}
+                  textAnchor={p.align === 'center' ? 'middle' : 'start'}
+                  fill="#CBD5E1"
+                  fontSize={subFont}
+                  fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                >
+                  {sl}
+                </text>
+              ))}
+            </g>
+          );
+        }
+
+        if (p.shape === 'badge') {
+          const badgeText = wrapSvgLines(p.text || 'DATA', 24, 1)[0] || 'DATA';
+          const badgeW = p.w ? w : Math.max(96, Math.round(measureVisualWidth(badgeText) * fontSize * 0.62 + 28));
+          const badgeH = p.h ? h : Math.max(32, fontSize + 14);
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              <rect x={x} y={y} width={badgeW} height={badgeH} rx={badgeH / 2} fill={p.fill || '#2563EB'} stroke={strokeColor} strokeWidth={strokeW} />
+              <text
+                x={x + badgeW / 2}
+                y={y + badgeH / 2 + fontSize * 0.34}
+                textAnchor="middle"
+                fill="#FFFFFF"
+                fontSize={fontSize}
+                fontWeight={p.fontWeight || 700}
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {badgeText}
+              </text>
+            </g>
+          );
+        }
+
+        if (p.shape === 'progress') {
+          const pct = Math.max(0, Math.min(100, p.progressPercent ?? 70)) * anim.drawFactor;
+          const barH = Math.max(14, h);
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              {p.text && (
+                <text x={x} y={y - 8} fill="#E2E8F0" fontSize={Math.max(14, fontSize * 0.78)} fontWeight={600}>
+                  {p.text}
+                </text>
+              )}
+              <rect x={x} y={y} width={w} height={barH} rx={barH / 2} fill="rgba(148,163,184,0.22)" />
+              <rect x={x} y={y} width={Math.max(barH, (w * pct) / 100)} height={barH} rx={barH / 2} fill={p.fill || '#38BDF8'} />
+            </g>
+          );
+        }
+
+        if (p.shape === 'circle') {
+          const r = sw(p.r ?? 6);
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              <circle cx={x} cy={y} r={r} fill={p.fill || 'rgba(56,189,248,0.18)'} stroke={strokeColor} strokeWidth={strokeW} />
+              {p.text && (
+                <text x={x} y={y + fontSize * 0.34} textAnchor="middle" fill="#F8FAFC" fontSize={fontSize} fontWeight={700}>
+                  {wrapSvgLines(p.text, Math.max(8, Math.floor((r * 1.7) / (fontSize * 0.6))), 1)[0]}
+                </text>
+              )}
+            </g>
+          );
+        }
+
+        if (p.shape === 'ellipse') {
+          return (
+            <ellipse
+              key={p.id || idx}
+              cx={x}
+              cy={y}
+              rx={sw(p.rx ?? 10)}
+              ry={sh(p.ry ?? 6)}
+              fill={p.fill || 'rgba(56,189,248,0.16)'}
+              stroke={strokeColor}
+              strokeWidth={strokeW}
+              opacity={op}
+              transform={transform}
+              {...clickHandlers}
+            />
+          );
+        }
+
+        if (p.shape === 'line' || p.shape === 'arrow') {
+          const x2 = sx(p.x2 ?? p.x + 12);
+          const y2 = sy(p.y2 ?? p.y);
+          const curX2 = x + (x2 - x) * anim.drawFactor;
+          const curY2 = y + (y2 - y) * anim.drawFactor;
+          const markerId = `prim-arrow-${sceneIdx}-${idx}`;
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              {p.shape === 'arrow' && (
+                <defs>
+                  <marker id={markerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill={p.stroke || '#F59E0B'} />
+                  </marker>
+                </defs>
+              )}
+              <line
+                x1={x}
+                y1={y}
+                x2={curX2}
+                y2={curY2}
+                stroke={p.stroke || '#F59E0B'}
+                strokeWidth={strokeW || 3.5}
+                strokeLinecap="round"
+                markerEnd={p.shape === 'arrow' ? `url(#${markerId})` : undefined}
+              />
+            </g>
+          );
+        }
+
+        if (p.shape === 'polygon' && Array.isArray(p.points) && p.points.length >= 3) {
+          const pts = p.points.map(([px, py]) => `${sx(px)},${sy(py)}`).join(' ');
+          return (
+            <polygon
+              key={p.id || idx}
+              points={pts}
+              fill={p.fill || '#F59E0B'}
+              stroke={strokeColor}
+              strokeWidth={strokeW}
+              opacity={op}
+              transform={transform}
+              {...clickHandlers}
+            />
+          );
+        }
+
+        if (p.shape === 'text' && p.text) {
+          const anchor = p.align === 'left' ? 'start' : p.align === 'right' ? 'end' : 'middle';
+          const textW = p.w ? w : region.w * 0.72;
+          const lines = wrapSvgLines(p.text, estimateCharsForWidth(textW, fontSize, 10), p.maxLines || 3);
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              {isSel && (
+                <rect
+                  x={anchor === 'middle' ? x - textW / 2 : anchor === 'end' ? x - textW : x - 6}
+                  y={y - fontSize}
+                  width={textW}
+                  height={lines.length * Math.round(fontSize * 1.28) + 12}
+                  rx={6}
+                  fill="rgba(56,189,248,0.08)"
+                  stroke="#38BDF8"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                />
+              )}
+              {lines.map((ln, li) => (
+                <text
+                  key={li}
+                  x={x}
+                  y={y + li * Math.round(fontSize * 1.28)}
+                  textAnchor={anchor}
+                  fill={p.fill || '#F8FAFC'}
+                  fontSize={fontSize}
+                  fontWeight={p.fontWeight || 700}
+                  fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                >
+                  {ln}
+                </text>
+              ))}
+            </g>
+          );
+        }
+        return null;
+      })}
+    </g>
+  );
+};
+
+// ── 8. Custom Composition Scene Background & Header ──────────────────────────
+
+const CustomCompositionSvg: React.FC<{
+  scene: DocumentaryScene;
+  progress: number;
+  width: number;
+  height: number;
+  region: SceneRegionRect;
+  resolvedImageUrl?: string;
+  hasVideoBackdrop?: boolean;
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ scene, progress, width, height, region, resolvedImageUrl, hasVideoBackdrop, selectedTarget, onSelectTarget }) => {
+  const data = scene.customCompositionData || {};
+  const accent = data.accentColor || '#38BDF8';
+  const imgSrc = resolvedImageUrl || data.imageUrl || scene.imageUrl;
+  const heading = data.heading || scene.title;
+  const hasPrimitives = Array.isArray(scene.customPrimitives) && scene.customPrimitives.length > 0;
+  const callouts = getSceneFocusCallouts(scene);
+  const isDense = isDenseDetailScene(scene);
+  const primitivesHasOwnHeading =
+    hasPrimitives &&
+    Boolean(
+      scene.customPrimitives?.some(
+        (p) =>
+          p.shape === 'text' &&
+          ((p.coordSystem === 'stage' ? p.y <= region.y + 120 : p.y <= 18) ||
+            (heading && (p.text || '').toLowerCase().includes(heading.toLowerCase()))),
+      ),
+    );
+  const showDefaultHeader = !isDense && Boolean(heading) && !primitivesHasOwnHeading;
+  const headerReserveH = showDefaultHeader ? (data.subheading ? 104 : 68) : 0;
+  const primitivesRegion: SceneRegionRect =
+    headerReserveH > 0
+      ? {
+          x: region.x,
+          y: region.y + headerReserveH,
+          w: region.w,
+          h: Math.max(160, region.h - headerReserveH),
+        }
+      : region;
+
+  return (
+    <g>
+      <defs>
+        <linearGradient id={`custom-comp-bg-${scene.index}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor={data.backgroundColor || '#0D1322'} stopOpacity={hasVideoBackdrop ? 0.55 : 1} />
+          <stop offset="100%" stopColor="#090D16" stopOpacity={hasVideoBackdrop ? 0.78 : 1} />
+        </linearGradient>
+      </defs>
+      <rect width={width} height={height} fill={`url(#custom-comp-bg-${scene.index})`} />
+
+      {imgSrc && !hasVideoBackdrop && (
+        <image
+          href={imgSrc}
+          x={region.x}
+          y={region.y}
+          width={region.w}
+          height={region.h}
+          preserveAspectRatio={isDense || data.imageFit === 'contain' || scene.imageFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice'}
+          opacity={isDense ? 1 : hasPrimitives ? 0.16 : 0.34}
+        />
+      )}
+
+      {/* Subtle architectural frame around custom primary region */}
+      <rect
+        x={region.x}
+        y={region.y}
+        width={region.w}
+        height={region.h}
+        rx={14}
+        fill={isDense ? 'none' : imgSrc ? 'rgba(9, 13, 22, 0.48)' : 'rgba(15, 23, 42, 0.36)'}
+        stroke="rgba(148, 163, 184, 0.18)"
+        strokeWidth={1.5}
+      />
+
+      {showDefaultHeader && heading && (
+        <g opacity={easeOutCubic(progress / 0.25)}>
+          <text
+            x={region.x + 28}
+            y={region.y + 46}
+            fill={accent}
+            fontSize={Math.max(22, Math.round(region.w * 0.028))}
+            fontWeight={700}
+            fontFamily="Georgia, serif"
+          >
+            {wrapSvgLines(heading, estimateCharsForWidth(region.w - 56, 28, 16), 2)[0]}
+          </text>
+          {data.subheading && (
+            <text
+              x={region.x + 28}
+              y={region.y + 82}
+              fill="#CBD5E1"
+              fontSize={19}
+              fontFamily="'Plus Jakarta Sans', sans-serif"
+            >
+              {wrapSvgLines(data.subheading, estimateCharsForWidth(region.w - 56, 19, 20), 1)[0]}
+            </text>
+          )}
+        </g>
+      )}
+
+      {callouts.length > 0 && (
+        <FocusCalloutsLayer
+          callouts={callouts}
+          frameX={region.x}
+          frameY={region.y}
+          frameW={region.w}
+          frameH={region.h}
+          progress={progress}
+          sceneIdx={scene.index}
+          sceneId={scene.id}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
+        />
+      )}
+
+      {!isDense && hasPrimitives && scene.customPrimitives && (
+        <CustomPrimitivesLayer
+          primitives={scene.customPrimitives}
+          region={primitivesRegion}
+          progress={progress}
+          sceneIdx={scene.index}
+          sceneId={scene.id}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
+        />
+      )}
+    </g>
+  );
+};
+
+// ── 9. Bootstrap 5 / Modern CSS / Custom Studio Component Overlay ────────────
 
 function renderCustomPrimitivesGroup(
   primitives: VectorPrimitive[],
@@ -1614,77 +2669,142 @@ function renderCustomPrimitivesGroup(
 
 const ComponentOverlaySvg: React.FC<{
   overlay: DocumentaryComponentOverlay;
+  slot: SceneRegionRect;
   progress: number;
-  width: number;
-  height: number;
-  isVertical: boolean;
-}> = ({ overlay, progress, width, height, isVertical }) => {
+  slotIdx: number;
+  sceneIdx: number;
+  sceneId: string;
+  origIndex: number;
+  isSelected?: boolean;
+  onSelect?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ overlay, slot, progress, slotIdx, sceneIdx, sceneId, origIndex, isSelected, onSelect }) => {
   const variant = String(overlay.variant || 'bs-card-header').trim();
-  const accent = overlay.accentColor || (variant.startsWith('bs-alert') ? '#F59E0B' : variant.startsWith('css-') ? '#38BDF8' : '#2563EB');
-  const op = interpolate(progress, [0.06, 0.24], [0, 1], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  });
-  const slideY = interpolate(progress, [0.06, 0.26], [14, 0], {
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-    easing: Easing.out(Easing.cubic),
-  });
+  const accent =
+    overlay.accentColor ||
+    (variant.startsWith('bs-alert')
+      ? '#F59E0B'
+      : variant.startsWith('bs-pricing') || variant.startsWith('bs-progress')
+        ? '#10B981'
+        : variant.startsWith('css-')
+          ? '#38BDF8'
+          : '#2563EB');
 
+  const anim = computeElementAnim(overlay.animation, progress, 0.06 + slotIdx * 0.05);
   const items = Array.isArray(overlay.items) ? overlay.items.slice(0, 4) : [];
   const customDef = getCustomComponentByVariant(variant);
-  const sidePad = isVertical ? 64 : 84;
-  const ceilingY = getCaptionSafeCeilingY(height, isVertical);
-  const cardW = isVertical ? width - sidePad * 2 : Math.min(540, Math.round(width * 0.31));
-  const hasBento = variant === 'css-bento-stats' && items.length >= 2;
-  const cardH = customDef?.primitives?.length
-    ? 230
-    : hasBento
-      ? 250
-      : 132 + (overlay.subtitle ? 36 : 0) + (items.length > 0 ? Math.min(items.length, 3) * 34 + 12 : 0) + (typeof overlay.progressPercent === 'number' || variant === 'bs-progress-meter' ? 32 : 0);
 
-  const placement = overlay.placement || 'bottom-right';
-  const cardX =
-    placement === 'center-low' || isVertical
-      ? (width - cardW) / 2
-      : width - cardW - sidePad;
-  const cardY =
-    placement === 'top-right'
-      ? isVertical
-        ? 86
-        : 54
-      : Math.max(80, ceilingY - cardH - 12);
+  const cardX = slot.x;
+  const cardY = slot.y;
+  const cardW = slot.w;
+  const cardH = slot.h;
+  const cx = cardX + cardW / 2;
+  const cy = cardY + cardH / 2;
+  const transform = `translate(${anim.dx}, ${anim.dy}) translate(${cx}, ${cy}) scale(${anim.scale}) translate(${-cx}, ${-cy})`;
+  const clipId = `ov-clip-${sceneIdx}-${slotIdx}`;
+  const interactiveProps = onSelect
+    ? {
+        style: { cursor: 'pointer' } as React.CSSProperties,
+        'data-doc-target': `overlay-${origIndex}`,
+        onClick: (e: React.MouseEvent) => {
+          e.stopPropagation();
+          onSelect({ kind: 'overlay', sceneId, index: origIndex });
+        },
+      }
+    : {};
 
   if (customDef && customDef.primitives.length > 0) {
     return (
-      <g opacity={op} transform={`translate(0, ${slideY})`}>
+      <g opacity={anim.opacity} transform={transform} {...interactiveProps}>
+        {isSelected && (
+          <rect
+            x={cardX - 6}
+            y={cardY - 6}
+            width={cardW + 12}
+            height={cardH + 12}
+            rx={18}
+            fill="none"
+            stroke="#38BDF8"
+            strokeWidth={4}
+            strokeDasharray="10 6"
+          />
+        )}
         <rect
           x={cardX}
           y={cardY}
           width={cardW}
           height={cardH}
-          rx={16}
-          fill="rgba(15, 23, 42, 0.88)"
-          stroke={accent}
-          strokeWidth={2}
+          rx={14}
+          fill="rgba(15, 23, 42, 0.92)"
+          stroke={isSelected ? '#38BDF8' : anim.isHighlighted ? '#FBBF24' : accent}
+          strokeWidth={isSelected || anim.isHighlighted ? 3 : 2}
         />
         {renderCustomPrimitivesGroup(customDef.primitives, cardX + 12, cardY + 12, cardW - 24, cardH - 24)}
       </g>
     );
   }
 
-  const badgeText = overlay.badge || (variant.startsWith('bs-') ? 'BOOTSTRAP UI' : variant.startsWith('css-') ? 'CSS CARD' : 'STUDIO CARD');
-  const titleLines = wrapSvgLines(overlay.title, isVertical ? 32 : 28, 2);
-  const subLines = overlay.subtitle ? wrapSvgLines(overlay.subtitle, isVertical ? 40 : 34, 2) : [];
+  const badgeText =
+    overlay.badge ||
+    (variant.startsWith('bs-') ? 'BOOTSTRAP 5' : variant.startsWith('css-') ? 'MODERN CSS' : 'STUDIO UI');
+
+  const compact = cardH < 200 || cardW < 420;
+  const titleFont = compact ? 18 : 22;
+  const subFont = compact ? 14 : 16;
+  const itemFont = compact ? 14 : 16;
+
+  const titleLines = wrapSvgLines(overlay.title, estimateCharsForWidth(cardW - 44, titleFont, 14), 2);
+  const subLines = overlay.subtitle
+    ? wrapSvgLines(overlay.subtitle, estimateCharsForWidth(cardW - 44, subFont, 16), compact ? 1 : 2)
+    : [];
+
   const pct = Math.max(0, Math.min(100, overlay.progressPercent ?? 76));
   const animatedPct = pct * clamp01(progress * 2.2);
 
-  const isHeaderBar = variant === 'bs-card-header' || variant === 'bs-modal-quiz' || variant === 'css-browser-mockup';
+  const isHeaderBar =
+    variant === 'bs-card-header' ||
+    variant === 'bs-modal-quiz' ||
+    variant === 'css-browser-mockup' ||
+    variant === 'bs-pricing-tier';
   const isAlertStripe = variant === 'bs-alert-tip' || variant === 'css-sticky-note';
-  const isBadgeCluster = variant === 'bs-badge-cluster' || variant === 'bs-breadcrumb-path';
+  const isSticky = variant === 'css-sticky-note';
+  const isGlass = variant === 'css-glass-quote';
+  const isChat = variant === 'css-chat-thread';
+  const isRoadmap = variant === 'css-roadmap-steps';
+  const isToggle = variant === 'css-toggle-switch';
+  const isEquation = variant === 'css-grammar-equation';
+  const isFlashcard = variant === 'css-flashcard-flip';
+  const isMagnify = variant === 'css-magnifying-word';
+  const isBreadcrumb = variant === 'bs-breadcrumb-path';
+  const isBadgeCluster = variant === 'bs-badge-cluster';
+  const isAccordion = variant === 'bs-accordion-faq';
+  const isListGroup = variant === 'bs-list-group';
+  const isToast = variant === 'bs-toast-notify';
+  const isBento = variant === 'css-bento-stats' && items.length >= 2;
+  const showProgress = variant === 'bs-progress-meter' || typeof overlay.progressPercent === 'number';
+
+  const bodyStartY = cardY + (isHeaderBar ? 68 : 60) + titleLines.length * (titleFont + 6) + subLines.length * (subFont + 5);
 
   return (
-    <g opacity={op} transform={`translate(0, ${slideY})`}>
+    <g opacity={anim.opacity} transform={transform} {...interactiveProps}>
+      {isSelected && (
+        <rect
+          x={cardX - 6}
+          y={cardY - 6}
+          width={cardW + 12}
+          height={cardH + 12}
+          rx={18}
+          fill="none"
+          stroke="#38BDF8"
+          strokeWidth={4}
+          strokeDasharray="10 6"
+        />
+      )}
+      <defs>
+        <clipPath id={clipId}>
+          <rect x={cardX} y={cardY} width={cardW} height={cardH} rx={14} />
+        </clipPath>
+      </defs>
+
       {/* Card Shell */}
       <rect
         x={cardX}
@@ -1692,169 +2812,299 @@ const ComponentOverlaySvg: React.FC<{
         width={cardW}
         height={cardH}
         rx={14}
-        fill={variant === 'css-sticky-note' ? '#FEF3C7' : 'rgba(15, 23, 42, 0.92)'}
-        stroke={accent}
-        strokeOpacity={0.65}
-        strokeWidth={2}
+        fill={
+          isSticky
+            ? '#FEF3C7'
+            : isGlass
+              ? 'rgba(30, 41, 59, 0.72)'
+              : isFlashcard
+                ? '#111827'
+                : 'rgba(15, 23, 42, 0.94)'
+        }
+        stroke={anim.isHighlighted ? '#FBBF24' : accent}
+        strokeOpacity={anim.isHighlighted ? 0.95 : 0.65}
+        strokeWidth={anim.isHighlighted ? 3 : 2}
       />
 
-      {/* Alert Left Stripe or Header Bar */}
-      {isAlertStripe && (
-        <rect x={cardX} y={cardY} width={10} height={cardH} rx={4} fill={accent} />
-      )}
-      {isHeaderBar && (
-        <g>
-          <rect x={cardX} y={cardY} width={cardW} height={46} rx={12} fill={accent} />
-          <rect x={cardX} y={cardY + 26} width={cardW} height={20} fill={accent} />
-          {variant === 'css-browser-mockup' && (
+      <g clipPath={`url(#${clipId})`}>
+        {isAlertStripe && <rect x={cardX} y={cardY} width={9} height={cardH} fill={accent} />}
+
+        {isHeaderBar && (
+          <g>
+            <rect x={cardX} y={cardY} width={cardW} height={42} fill={accent} />
+            {variant === 'css-browser-mockup' && (
+              <g>
+                <circle cx={cardX + 20} cy={cardY + 21} r={5} fill="#FCA5A5" />
+                <circle cx={cardX + 36} cy={cardY + 21} r={5} fill="#FDE047" />
+                <circle cx={cardX + 52} cy={cardY + 21} r={5} fill="#86EFAC" />
+              </g>
+            )}
+          </g>
+        )}
+
+        {isToast && (
+          <circle cx={cardX + 22} cy={cardY + 26} r={6} fill="#10B981" />
+        )}
+
+        {isSticky && (
+          <polygon
+            points={`${cardX + cardW - 26},${cardY} ${cardX + cardW},${cardY + 26} ${cardX + cardW - 26},${cardY + 26}`}
+            fill="#FDE68A"
+          />
+        )}
+
+        {isMagnify && (
+          <circle
+            cx={cardX + cardW - 42}
+            cy={cardY + 42}
+            r={24}
+            fill="rgba(56, 189, 248, 0.14)"
+            stroke="#38BDF8"
+            strokeWidth={2}
+          />
+        )}
+
+        {/* Badge / Header Label */}
+        <text
+          x={cardX + (variant === 'css-browser-mockup' ? 70 : isToast ? 38 : 22)}
+          y={cardY + (isHeaderBar ? 27 : 31)}
+          fill={isHeaderBar ? '#FFFFFF' : isSticky ? '#92400E' : accent}
+          fontSize={13}
+          fontWeight={800}
+          letterSpacing={1.4}
+          fontFamily="'JetBrains Mono', monospace"
+        >
+          {wrapSvgLines(badgeText.toUpperCase(), 26, 1)[0]}
+        </text>
+
+        {/* Headline */}
+        {titleLines.map((tl, ti) => (
+          <text
+            key={ti}
+            x={cardX + 22}
+            y={cardY + (isHeaderBar ? 68 : 60) + ti * (titleFont + 6)}
+            fill={isSticky ? '#1C1917' : '#F8FAFC'}
+            fontSize={titleFont}
+            fontWeight={700}
+            fontFamily="'Plus Jakarta Sans', sans-serif"
+          >
+            {tl}
+          </text>
+        ))}
+
+        {/* Subtitle */}
+        {subLines.map((sl, si) => (
+          <text
+            key={si}
+            x={cardX + 22}
+            y={cardY + (isHeaderBar ? 70 : 62) + titleLines.length * (titleFont + 6) + si * (subFont + 5)}
+            fill={isSticky ? '#451A03' : '#CBD5E1'}
+            fontSize={subFont}
+            fontFamily="'Plus Jakarta Sans', sans-serif"
+          >
+            {sl}
+          </text>
+        ))}
+
+        {/* Variant-specific Body Visualizations */}
+        {isBento && (
+          <g>
+            {items.slice(0, 4).map((it, ii) => {
+              const col = ii % 2;
+              const row = Math.floor(ii / 2);
+              const cellW = (cardW - 56) / 2;
+              const cellH = compact ? 36 : 44;
+              const cellX = cardX + 22 + col * (cellW + 12);
+              const cellY = bodyStartY + row * (cellH + 10);
+              return (
+                <g key={ii}>
+                  <rect
+                    x={cellX}
+                    y={cellY}
+                    width={cellW}
+                    height={cellH}
+                    rx={8}
+                    fill="rgba(30, 41, 59, 0.85)"
+                    stroke="rgba(148, 163, 184, 0.25)"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={cellX + 12}
+                    y={cellY + Math.round(cellH * 0.63)}
+                    fill="#E2E8F0"
+                    fontSize={itemFont - 1}
+                    fontWeight={600}
+                  >
+                    {wrapSvgLines(it, estimateCharsForWidth(cellW - 22, itemFont, 8), 1)[0]}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {isChat && items.length > 0 && (
+          <g>
+            {items.slice(0, 3).map((it, ii) => {
+              const isRight = ii % 2 === 1;
+              const bubbleW = Math.min(cardW - 68, cardW * 0.78);
+              const bx = isRight ? cardX + cardW - bubbleW - 22 : cardX + 22;
+              const by = bodyStartY + ii * 40;
+              return (
+                <g key={ii}>
+                  <rect
+                    x={bx}
+                    y={by}
+                    width={bubbleW}
+                    height={32}
+                    rx={12}
+                    fill={isRight ? accent : 'rgba(51, 65, 85, 0.9)'}
+                  />
+                  <text x={bx + 14} y={by + 21} fill="#F8FAFC" fontSize={itemFont - 1} fontWeight={500}>
+                    {wrapSvgLines(it, estimateCharsForWidth(bubbleW - 26, itemFont, 10), 1)[0]}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {(isBreadcrumb || isBadgeCluster) && items.length > 0 && (
+          <g>
+            {items.slice(0, 3).map((it, ii) => {
+              const pillW = Math.floor((cardW - 44 - (Math.min(items.length, 3) - 1) * 8) / Math.min(items.length, 3));
+              const px = cardX + 22 + ii * (pillW + 8);
+              const py = bodyStartY + 4;
+              return (
+                <g key={ii}>
+                  <rect
+                    x={px}
+                    y={py}
+                    width={pillW}
+                    height={34}
+                    rx={isBadgeCluster ? 17 : 8}
+                    fill="rgba(56, 189, 248, 0.16)"
+                    stroke={accent}
+                    strokeOpacity={0.55}
+                    strokeWidth={1}
+                  />
+                  <text x={px + pillW / 2} y={py + 22} textAnchor="middle" fill="#E0F2FE" fontSize={14} fontWeight={600}>
+                    {wrapSvgLines(isBreadcrumb && ii < items.length - 1 ? `${it} ›` : it, estimateCharsForWidth(pillW - 14, 14, 6), 1)[0]}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {isEquation && items.length >= 2 && (
+          <g>
+            {items.slice(0, 3).map((it, ii) => {
+              const segW = Math.floor((cardW - 76) / Math.min(items.length, 3));
+              const px = cardX + 22 + ii * (segW + 16);
+              const py = bodyStartY + 4;
+              return (
+                <g key={ii}>
+                  <rect x={px} y={py} width={segW} height={40} rx={8} fill="rgba(30,41,59,0.9)" stroke={accent} strokeWidth={1.2} />
+                  <text x={px + segW / 2} y={py + 25} textAnchor="middle" fill="#F8FAFC" fontSize={14} fontWeight={700}>
+                    {wrapSvgLines(it, estimateCharsForWidth(segW - 12, 14, 6), 1)[0]}
+                  </text>
+                  {ii < Math.min(items.length, 3) - 1 && (
+                    <text x={px + segW + 8} y={py + 26} textAnchor="middle" fill="#FBBF24" fontSize={18} fontWeight={800}>
+                      {ii === Math.min(items.length, 3) - 2 ? '=' : '+'}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {isToggle && (
+          <g>
+            <rect x={cardX + 22} y={bodyStartY + 2} width={cardW - 44} height={42} rx={21} fill="rgba(30,41,59,0.9)" stroke={accent} strokeWidth={1.2} />
+            <rect
+              x={progress > 0.45 ? cardX + cardW / 2 : cardX + 26}
+              y={bodyStartY + 6}
+              width={(cardW - 52) / 2}
+              height={34}
+              rx={17}
+              fill={accent}
+            />
+            <text x={cardX + 22 + (cardW - 44) * 0.25} y={bodyStartY + 28} textAnchor="middle" fill="#F8FAFC" fontSize={14} fontWeight={700}>
+              {wrapSvgLines(items[0] || 'BEFORE', 14, 1)[0]}
+            </text>
+            <text x={cardX + 22 + (cardW - 44) * 0.75} y={bodyStartY + 28} textAnchor="middle" fill="#F8FAFC" fontSize={14} fontWeight={700}>
+              {wrapSvgLines(items[1] || 'AFTER', 14, 1)[0]}
+            </text>
+          </g>
+        )}
+
+        {(isRoadmap || isListGroup || isAccordion || (!isBento && !isChat && !isBreadcrumb && !isBadgeCluster && !isEquation && !isToggle)) &&
+          items.length > 0 && (
             <g>
-              <circle cx={cardX + 24} cy={cardY + 23} r={5.5} fill="#FCA5A5" />
-              <circle cx={cardX + 42} cy={cardY + 23} r={5.5} fill="#FDE047" />
-              <circle cx={cardX + 60} cy={cardY + 23} r={5.5} fill="#86EFAC" />
+              {items.slice(0, compact ? 2 : 3).map((it, ii) => {
+                const rowStep = compact ? 30 : 36;
+                const yRow = bodyStartY + ii * rowStep;
+                if (yRow > cardY + cardH - (showProgress ? 48 : 16)) return null;
+                return (
+                  <g key={ii}>
+                    {(isListGroup || isAccordion) && (
+                      <rect
+                        x={cardX + 20}
+                        y={yRow - 19}
+                        width={cardW - 40}
+                        height={rowStep - 6}
+                        rx={6}
+                        fill="rgba(30, 41, 59, 0.72)"
+                        stroke="rgba(148,163,184,0.2)"
+                        strokeWidth={1}
+                      />
+                    )}
+                    {isRoadmap && (
+                      <circle cx={cardX + 30} cy={yRow - 5} r={5} fill={accent} />
+                    )}
+                    <text
+                      x={cardX + (isRoadmap ? 44 : 26)}
+                      y={yRow}
+                      fill={isSticky ? '#78350F' : '#E2E8F0'}
+                      fontSize={itemFont}
+                      fontWeight={500}
+                    >
+                      {isAccordion ? (ii === 0 ? '▾ ' : '▸ ') : isRoadmap ? '' : `${ii + 1}. `}
+                      {wrapSvgLines(it, estimateCharsForWidth(cardW - 60, itemFont, 14), 1)[0]}
+                    </text>
+                  </g>
+                );
+              })}
             </g>
           )}
-        </g>
-      )}
 
-      {/* Badge / Top Pill */}
-      <text
-        x={cardX + (variant === 'css-browser-mockup' ? 82 : 24)}
-        y={cardY + (isHeaderBar ? 30 : 34)}
-        fill={isHeaderBar ? '#FFFFFF' : variant === 'css-sticky-note' ? '#92400E' : accent}
-        fontSize={16}
-        fontWeight={800}
-        letterSpacing={1.5}
-        fontFamily="'JetBrains Mono', monospace"
-      >
-        {wrapSvgLines(badgeText.toUpperCase(), 26, 1)[0]}
-      </text>
-
-      {/* Card Headline */}
-      {titleLines.map((tl, ti) => (
-        <text
-          key={ti}
-          x={cardX + 24}
-          y={cardY + (isHeaderBar ? 80 : 72) + ti * 30}
-          fill={variant === 'css-sticky-note' ? '#1C1917' : '#F8FAFC'}
-          fontSize={23}
-          fontWeight={700}
-          fontFamily="'Plus Jakarta Sans', sans-serif"
-        >
-          {tl}
-        </text>
-      ))}
-
-      {/* Subtitle */}
-      {subLines.map((sl, si) => (
-        <text
-          key={si}
-          x={cardX + 24}
-          y={cardY + (isHeaderBar ? 82 : 74) + titleLines.length * 30 + si * 24}
-          fill={variant === 'css-sticky-note' ? '#451A03' : '#CBD5E1'}
-          fontSize={18}
-          fontFamily="'Plus Jakarta Sans', sans-serif"
-        >
-          {sl}
-        </text>
-      ))}
-
-      {/* Progress Meter (Bootstrap Progress Bar) */}
-      {(variant === 'bs-progress-meter' || typeof overlay.progressPercent === 'number') && (
-        <g>
-          <rect
-            x={cardX + 24}
-            y={cardY + cardH - 42}
-            width={cardW - 108}
-            height={16}
-            rx={8}
-            fill="rgba(148, 163, 184, 0.25)"
-          />
-          <rect
-            x={cardX + 24}
-            y={cardY + cardH - 42}
-            width={Math.max(12, ((cardW - 108) * animatedPct) / 100)}
-            height={16}
-            rx={8}
-            fill={accent}
-          />
-          <text
-            x={cardX + cardW - 24}
-            y={cardY + cardH - 28}
-            textAnchor="end"
-            fill="#FBBF24"
-            fontSize={18}
-            fontWeight={700}
-            fontFamily="'JetBrains Mono', monospace"
-          >
-            {Math.round(pct)}%
-          </text>
-        </g>
-      )}
-
-      {/* Bento 2x2 Grid */}
-      {hasBento && (
-        <g>
-          {items.slice(0, 4).map((it, ii) => {
-            const col = ii % 2;
-            const row = Math.floor(ii / 2);
-            const cellW = (cardW - 60) / 2;
-            const cellX = cardX + 24 + col * (cellW + 12);
-            const cellY = cardY + cardH - 122 + row * 54;
-            return (
-              <g key={ii}>
-                <rect
-                  x={cellX}
-                  y={cellY}
-                  width={cellW}
-                  height={44}
-                  rx={8}
-                  fill="rgba(30, 41, 59, 0.85)"
-                  stroke="rgba(148, 163, 184, 0.25)"
-                  strokeWidth={1}
-                />
-                <text
-                  x={cellX + 12}
-                  y={cellY + 28}
-                  fill="#E2E8F0"
-                  fontSize={16}
-                  fontWeight={600}
-                  fontFamily="'Plus Jakarta Sans', sans-serif"
-                >
-                  {wrapSvgLines(it, 18, 1)[0]}
-                </text>
-              </g>
-            );
-          })}
-        </g>
-      )}
-
-      {/* Standard List / Badge Cluster */}
-      {!hasBento && items.length > 0 && (
-        <g>
-          {items.slice(0, 3).map((it, ii) => {
-            const baseListY =
-              cardY +
-              (isHeaderBar ? 88 : 80) +
-              titleLines.length * 30 +
-              subLines.length * 24 +
-              ii * 30;
-            const prefix = isBadgeCluster ? '◆' : `${ii + 1}.`;
-            return (
-              <text
-                key={ii}
-                x={cardX + 24}
-                y={baseListY}
-                fill={variant === 'css-sticky-note' ? '#78350F' : '#E2E8F0'}
-                fontSize={18}
-                fontWeight={500}
-                fontFamily="'Plus Jakarta Sans', sans-serif"
-              >
-                {prefix} {wrapSvgLines(it, isVertical ? 36 : 32, 1)[0]}
-              </text>
-            );
-          })}
-        </g>
-      )}
+        {showProgress && (
+          <g>
+            <rect x={cardX + 22} y={cardY + cardH - 34} width={cardW - 96} height={14} rx={7} fill="rgba(148, 163, 184, 0.25)" />
+            <rect
+              x={cardX + 22}
+              y={cardY + cardH - 34}
+              width={Math.max(10, ((cardW - 96) * animatedPct) / 100)}
+              height={14}
+              rx={7}
+              fill={accent}
+            />
+            <text
+              x={cardX + cardW - 22}
+              y={cardY + cardH - 22}
+              textAnchor="end"
+              fill="#FBBF24"
+              fontSize={16}
+              fontWeight={700}
+              fontFamily="'JetBrains Mono', monospace"
+            >
+              {Math.round(pct)}%
+            </text>
+          </g>
+        )}
+      </g>
     </g>
   );
 };
@@ -1866,18 +3116,23 @@ const NarrationCaptionOverlay: React.FC<{
   progress: number;
   width: number;
   height: number;
-  isVertical: boolean;
-}> = ({ narration, progress, width, height, isVertical }) => {
+  aspectRatio: DocumentaryAspectRatio;
+  sceneId: string;
+  isSelected?: boolean;
+  onSelect?: (target: DocumentaryPreviewTarget) => void;
+}> = ({ narration, progress, width, height, aspectRatio, sceneId, isSelected, onSelect }) => {
   const clean = String(narration || '').replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
+  const isPortrait = aspectRatio === '9:16' || aspectRatio === '4:5';
+  const isCompact = aspectRatio !== '16:9';
   const hasWideChars = RE_WIDE_CHAR.test(clean);
   const spaceCount = (clean.match(/ /g) || []).length;
 
   let lineText = '';
   if (hasWideChars || (spaceCount === 0 && clean.length > 24)) {
     const chars = Array.from(clean);
-    const pageBudgetChars = isVertical ? 26 : 44;
+    const pageBudgetChars = isCompact ? 26 : 44;
     const totalPages = Math.max(1, Math.ceil(chars.length / pageBudgetChars));
     const pageIdx = Math.min(totalPages - 1, Math.floor(progress * totalPages));
     const start = pageIdx * pageBudgetChars;
@@ -1885,21 +3140,32 @@ const NarrationCaptionOverlay: React.FC<{
   } else {
     const words = clean.split(' ').filter(Boolean);
     const activeIdx = Math.min(words.length - 1, Math.floor(progress * words.length));
-    const windowSize = isVertical ? 10 : 16;
+    const windowSize = isCompact ? 9 : 16;
     const pageIdx = Math.floor(activeIdx / windowSize);
     lineText = words.slice(pageIdx * windowSize, (pageIdx + 1) * windowSize).join(' ');
   }
 
-  const lines = wrapSvgLines(lineText, isVertical ? 34 : 72, 2);
+  const lines = wrapSvgLines(lineText, isCompact ? 32 : 72, 2);
   if (lines.length === 0) return null;
 
-  const boxW = isVertical ? width - 96 : width - 320;
-  const boxH = lines.length > 1 ? 106 : 74;
+  const boxW = isCompact ? width - 84 : width - 320;
+  const boxH = lines.length > 1 ? 104 : 72;
   const boxX = (width - boxW) / 2;
-  const boxY = height - boxH - (isVertical ? 84 : 42);
+  const boxY = height - boxH - (isPortrait ? 72 : 40);
 
   return (
-    <g>
+    <g
+      style={onSelect ? { cursor: 'pointer' } : undefined}
+      data-doc-target={onSelect ? 'caption' : undefined}
+      onClick={
+        onSelect
+          ? (e) => {
+              e.stopPropagation();
+              onSelect({ kind: 'caption', sceneId });
+            }
+          : undefined
+      }
+    >
       <rect
         x={boxX}
         y={boxY}
@@ -1907,17 +3173,18 @@ const NarrationCaptionOverlay: React.FC<{
         height={boxH}
         rx={12}
         fill="rgba(9, 11, 16, 0.86)"
-        stroke="rgba(255, 255, 255, 0.14)"
-        strokeWidth={1.5}
+        stroke={isSelected ? '#38BDF8' : 'rgba(255, 255, 255, 0.14)'}
+        strokeWidth={isSelected ? 3 : 1.5}
+        strokeDasharray={isSelected ? '8 5' : undefined}
       />
       {lines.map((l, i) => (
         <text
           key={i}
           x={width / 2}
-          y={boxY + (lines.length > 1 ? 42 : 46) + i * 38}
+          y={boxY + (lines.length > 1 ? 41 : 45) + i * 36}
           textAnchor="middle"
           fill="#F8FAFC"
-          fontSize={isVertical ? 28 : 27}
+          fontSize={isCompact ? 26 : 27}
           fontWeight={500}
           fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', 'Yu Gothic', sans-serif"
         >
@@ -1935,14 +3202,31 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
   localFrame,
   durationFrames,
   aspectRatio,
+  language,
   resolvedImageUrl,
   hasVideoBackdrop = false,
   showNarrationCaption = true,
+  selectedTarget,
+  onSelectTarget,
 }) => {
   const { width, height } = getDocumentaryDimensions(aspectRatio);
-  const isVertical = aspectRatio === '9:16';
   const safeDurFrames = Math.max(1, durationFrames);
   const progress = clamp01(localFrame / safeDurFrames);
+  const effectiveLang = inferSceneLanguage(scene, language);
+  const isDense = isDenseDetailScene(scene);
+
+  const overlays = isDense ? [] : getSceneOverlays(scene);
+  const layoutMode: DocumentarySceneLayoutMode = scene.layoutMode || 'auto';
+  const { primaryRect, overlayRects } = computeSceneLayoutRegions(
+    aspectRatio,
+    overlays.length,
+    layoutMode,
+  );
+
+  const sortedOverlays = overlays
+    .map((overlay, idx) => ({ overlay, slot: overlayRects[idx] || overlayRects[0], idx }))
+    .filter((x) => Boolean(x.slot))
+    .sort((a, b) => (a.overlay.layerOrder ?? a.idx) - (b.overlay.layerOrder ?? b.idx));
 
   return (
     <svg
@@ -1950,10 +3234,17 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
       viewBox={`0 0 ${width} ${height}`}
       width="100%"
       height="100%"
+      data-doc-scene-id={onSelectTarget ? scene.id : undefined}
+      onClick={
+        onSelectTarget
+          ? () => onSelectTarget({ kind: 'main', sceneId: scene.id })
+          : undefined
+      }
       style={{
         display: 'block',
         position: 'relative',
         zIndex: 2,
+        cursor: onSelectTarget ? 'pointer' : undefined,
         background: hasVideoBackdrop ? 'transparent' : '#0B0E14',
       }}
     >
@@ -1963,7 +3254,8 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          region={primaryRect}
+          language={effectiveLang}
           hasVideoBackdrop={hasVideoBackdrop}
         />
       )}
@@ -1973,9 +3265,12 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          region={primaryRect}
+          language={effectiveLang}
           resolvedImageUrl={resolvedImageUrl}
           hasVideoBackdrop={hasVideoBackdrop}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
         />
       )}
       {scene.templateId === 'document-zoom' && (
@@ -1984,7 +3279,12 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          aspectRatio={aspectRatio}
+          overlayCount={overlays.length}
+          layoutMode={layoutMode}
+          region={primaryRect}
+          language={effectiveLang}
+          resolvedImageUrl={resolvedImageUrl}
           hasVideoBackdrop={hasVideoBackdrop}
         />
       )}
@@ -1994,7 +3294,8 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          region={primaryRect}
+          language={effectiveLang}
           hasVideoBackdrop={hasVideoBackdrop}
         />
       )}
@@ -2004,8 +3305,11 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          region={primaryRect}
+          language={effectiveLang}
           hasVideoBackdrop={hasVideoBackdrop}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
         />
       )}
       {scene.templateId === 'schematic-diagram' && (
@@ -2014,20 +3318,62 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          region={primaryRect}
+          language={effectiveLang}
           hasVideoBackdrop={hasVideoBackdrop}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
         />
       )}
-
-      {scene.componentOverlay && (
-        <ComponentOverlaySvg
-          overlay={scene.componentOverlay}
+      {scene.templateId === 'custom-composition' && (
+        <CustomCompositionSvg
+          scene={scene}
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          region={primaryRect}
+          resolvedImageUrl={resolvedImageUrl}
+          hasVideoBackdrop={hasVideoBackdrop}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
         />
       )}
+
+      {/* Optional customPrimitives layer on standard templates too (suppressed on dense-detail images) */}
+      {!isDense &&
+        scene.templateId !== 'custom-composition' &&
+        Array.isArray(scene.customPrimitives) &&
+        scene.customPrimitives.length > 0 && (
+          <CustomPrimitivesLayer
+            primitives={scene.customPrimitives}
+            region={primaryRect}
+            progress={progress}
+            sceneIdx={scene.index}
+            sceneId={scene.id}
+            selectedTarget={selectedTarget}
+            onSelectTarget={onSelectTarget}
+          />
+        )}
+
+      {/* Non-overlapping Bootstrap 5 / Modern CSS / Custom Overlays (never drawn over dense-detail images) */}
+      {sortedOverlays.map(({ overlay, slot, idx }) => (
+        <ComponentOverlaySvg
+          key={`${scene.id}-ov-${idx}`}
+          overlay={overlay}
+          slot={slot}
+          progress={progress}
+          slotIdx={idx}
+          sceneIdx={scene.index}
+          sceneId={scene.id}
+          origIndex={idx}
+          isSelected={
+            selectedTarget?.kind === 'overlay' &&
+            selectedTarget.sceneId === scene.id &&
+            selectedTarget.index === idx
+          }
+          onSelect={onSelectTarget}
+        />
+      ))}
 
       {showNarrationCaption && (
         <NarrationCaptionOverlay
@@ -2035,11 +3381,32 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           progress={progress}
           width={width}
           height={height}
-          isVertical={isVertical}
+          aspectRatio={aspectRatio}
+          sceneId={scene.id}
+          isSelected={
+            selectedTarget?.kind === 'caption' && selectedTarget.sceneId === scene.id
+          }
+          onSelect={onSelectTarget}
         />
       )}
 
-      {/* Subtle Documentary Top Progress Line */}
+      {onSelectTarget &&
+        selectedTarget?.kind === 'main' &&
+        selectedTarget.sceneId === scene.id && (
+          <rect
+            x={primaryRect.x - 4}
+            y={primaryRect.y - 4}
+            width={primaryRect.w + 8}
+            height={primaryRect.h + 8}
+            rx={14}
+            fill="none"
+            stroke="#38BDF8"
+            strokeWidth={3}
+            strokeDasharray="10 6"
+            pointerEvents="none"
+          />
+        )}
+
       <rect x={0} y={0} width={width * progress} height={4} fill="#F59E0B" opacity={0.85} />
     </svg>
   );

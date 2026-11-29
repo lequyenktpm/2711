@@ -10,13 +10,17 @@ import {
 } from 'remotion';
 import {
   DocumentaryAspectRatio,
+  DocumentaryLanguage,
   DocumentaryScene,
   DocumentaryStoryboard,
+  getSceneOverlays,
 } from '../../engine/documentarySchema';
 import {
+  DocumentaryPreviewTarget,
   DocumentarySceneSvg,
   getArchivalPhotoFrameRect,
   getDocumentaryDimensions,
+  isDenseDetailScene,
 } from './DocumentarySvgTemplates';
 
 export interface DocumentaryCompositionProps {
@@ -25,27 +29,37 @@ export interface DocumentaryCompositionProps {
   resolvedAssetsBySceneId: Record<string, string>;
   audioUrl?: string | null;
   showNarrationCaption?: boolean;
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
 }
 
 const SceneTransitionWrapper: React.FC<{
   scene: DocumentaryScene;
   durationInFrames: number;
   aspectRatio: DocumentaryAspectRatio;
+  language?: DocumentaryLanguage;
   resolvedImageUrl?: string;
   showNarrationCaption: boolean;
+  selectedTarget?: DocumentaryPreviewTarget | null;
+  onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
 }> = ({
   scene,
   durationInFrames,
   aspectRatio,
+  language,
   resolvedImageUrl,
   showNarrationCaption,
+  selectedTarget,
+  onSelectTarget,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const fadeFrames = Math.min(10, Math.floor(durationInFrames / 5));
   const hasVideo = Boolean(scene.videoUrl);
   const { width, height } = getDocumentaryDimensions(aspectRatio);
-  const frameRect = getArchivalPhotoFrameRect(aspectRatio);
+  const isDense = isDenseDetailScene(scene);
+  const overlayCount = isDense ? 0 : getSceneOverlays(scene).length;
+  const frameRect = getArchivalPhotoFrameRect(aspectRatio, overlayCount, scene.layoutMode);
 
   const opacity =
     fadeFrames > 1
@@ -79,7 +93,7 @@ const SceneTransitionWrapper: React.FC<{
               style={{
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
+                objectFit: isDense ? 'contain' : 'cover',
               }}
             />
           </div>
@@ -93,21 +107,24 @@ const SceneTransitionWrapper: React.FC<{
               inset: 0,
               width: '100%',
               height: '100%',
-              objectFit: 'cover',
+              objectFit: isDense ? 'contain' : 'cover',
             }}
           />
         )
       ) : null}
-      <AbsoluteFill style={{ zIndex: 2, pointerEvents: 'none' }}>
+      <AbsoluteFill style={{ zIndex: 2, pointerEvents: onSelectTarget ? 'auto' : 'none' }}>
         <DocumentarySceneSvg
           scene={scene}
           localFrame={frame}
           durationFrames={durationInFrames}
           fps={fps}
           aspectRatio={aspectRatio}
+          language={language}
           resolvedImageUrl={resolvedImageUrl}
           hasVideoBackdrop={hasVideo}
           showNarrationCaption={showNarrationCaption}
+          selectedTarget={selectedTarget}
+          onSelectTarget={onSelectTarget}
         />
       </AbsoluteFill>
     </AbsoluteFill>
@@ -120,6 +137,8 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
   resolvedAssetsBySceneId,
   audioUrl,
   showNarrationCaption = true,
+  selectedTarget,
+  onSelectTarget,
 }) => {
   const { fps } = useVideoConfig();
 
@@ -138,21 +157,42 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
   return (
     <AbsoluteFill style={{ backgroundColor: '#0B0E14' }}>
       {audioUrl ? <Audio src={audioUrl} /> : null}
-      {timedSequences.map(({ scene, from, durationInFrames }) => (
-        <Sequence key={scene.id} from={from} durationInFrames={durationInFrames}>
-          <SceneTransitionWrapper
-            scene={scene}
-            durationInFrames={durationInFrames}
-            aspectRatio={aspectRatio}
-            resolvedImageUrl={
-              resolvedAssetsBySceneId[scene.id] ||
-              scene.archivalPhotoData?.imageUrl ||
-              scene.documentZoomData?.imageUrl
-            }
-            showNarrationCaption={showNarrationCaption}
-          />
-        </Sequence>
-      ))}
+      {timedSequences.map(({ scene, from, durationInFrames }) => {
+        const linkedAssetId =
+          scene.assetId ||
+          scene.archivalPhotoData?.assetId ||
+          scene.documentZoomData?.assetId ||
+          scene.customCompositionData?.assetId;
+        const linkedAsset =
+          linkedAssetId && Array.isArray(storyboard.assets)
+            ? storyboard.assets.find((a) => a.id === linkedAssetId)
+            : undefined;
+        const resolvedSceneForRender =
+          !scene.videoUrl && linkedAsset?.kind === 'video'
+            ? { ...scene, videoUrl: linkedAsset.url }
+            : scene;
+        const resolvedImageUrl =
+          resolvedAssetsBySceneId[scene.id] ||
+          (linkedAsset && linkedAsset.kind !== 'video' ? linkedAsset.url : undefined) ||
+          scene.archivalPhotoData?.imageUrl ||
+          scene.documentZoomData?.imageUrl ||
+          scene.customCompositionData?.imageUrl ||
+          scene.imageUrl;
+        return (
+          <Sequence key={scene.id} from={from} durationInFrames={durationInFrames}>
+            <SceneTransitionWrapper
+              scene={resolvedSceneForRender}
+              durationInFrames={durationInFrames}
+              aspectRatio={aspectRatio}
+              language={storyboard.language}
+              resolvedImageUrl={resolvedImageUrl}
+              showNarrationCaption={showNarrationCaption}
+              selectedTarget={selectedTarget}
+              onSelectTarget={onSelectTarget}
+            />
+          </Sequence>
+        );
+      })}
     </AbsoluteFill>
   );
 };

@@ -9,6 +9,7 @@ import {
   Code2,
   Copy,
   Download,
+  ExternalLink,
   FileJson,
   FileText,
   Film,
@@ -19,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Sparkles,
   Square,
   Trash2,
@@ -30,7 +32,11 @@ import {
   computeDocumentaryTotalFrames,
   DocumentaryComposition,
 } from './documentary/DocumentaryComposition';
-import { getDocumentaryDimensions } from './documentary/DocumentarySvgTemplates';
+import { DocumentaryInlinePreviewEditor } from './documentary/DocumentaryInlinePreviewEditor';
+import {
+  DocumentaryPreviewTarget,
+  getDocumentaryDimensions,
+} from './documentary/DocumentarySvgTemplates';
 import { emitOutputUpdated } from './GlobalOutputPanel';
 import { PasteButton } from './PasteButton';
 import {
@@ -58,14 +64,22 @@ import {
   DOCUMENTARY_TEMPLATE_META,
   DocumentaryAspectRatio,
   DocumentaryAsset,
+  DocumentaryAssetResolveItem,
   DocumentaryLanguage,
+  DocumentaryOverlayPlacement,
   DocumentaryScene,
   DocumentaryStoryboard,
   DocumentaryTemplateId,
   ensureTemplatePayloadDefaults,
+  getDocumentaryTemplateFallbackLabels,
+  getSceneOverlays,
   normalizeDocumentaryLanguage,
   recalculateDocumentaryTiming,
 } from '../engine/documentarySchema';
+import {
+  ExportResolutionId,
+  RESOLUTION_OPTIONS,
+} from '../engine/mp4Config';
 import {
   checkRenderConcurrencyConflict,
   finishRenderTaskSlot,
@@ -78,10 +92,19 @@ import { getEffectiveVectorCatalog } from '../engine/vectorComponentDb';
 import {
   fetchDesktopVoicevoxSpeakers,
   getSamplePreviewText,
+  groupVoicesByGender,
+  isHttpsToHttpLoopbackBlocked,
+  sortVoicesByGender,
   VOICEVOX_DEFAULT_VOICES,
 } from '../engine/voicevoxHelper';
+import {
+  findMissingMediaScenes,
+  importDocumentaryZipEntries,
+  resolveExistingAssetsForStoryboard,
+} from '../engine/documentaryZipImporter';
 import { downloadTextAsPlainFile } from '../utils/safeFileDownload';
 import { playExportCompleteSound } from '../utils/soundEffects';
+import { extractFilesFromZipArchive } from '../utils/zipBuilder';
 
 const STAGE_ORDER: Array<{ id: DocumentaryPipelineStage; label: string }> = [
   { id: 'scripting', label: '1. Kiểm tra Storyboard JSON' },
@@ -104,7 +127,7 @@ const DEFAULT_EDGE_VOICE_BY_DOC_LANG: Record<DocumentaryLanguage, string> = {
 
 export const DocumentaryStudioTab: React.FC = () => {
   const [aspectRatio, setAspectRatio] = useState<DocumentaryAspectRatio>('16:9');
-  const [resolution, setResolution] = useState<'720p' | '1080p'>('720p');
+  const [resolution, setResolution] = useState<ExportResolutionId>('720p');
   const [fps, setFps] = useState<24 | 30>(30);
   const [language, setLanguage] = useState<DocumentaryLanguage>('ja');
   const [targetDurationMinutes, setTargetDurationMinutes] = useState<number>(1.0);
@@ -124,6 +147,14 @@ export const DocumentaryStudioTab: React.FC = () => {
 
   const [assets, setAssets] = useState<DocumentaryAsset[]>([]);
   const [resolvedAssetsBySceneId, setResolvedAssetsBySceneId] = useState<Record<string, string>>({});
+  const [isDownloadingMedia, setIsDownloadingMedia] = useState<boolean>(false);
+  const [isImportingZip, setIsImportingZip] = useState<boolean>(false);
+  const [isFindingSceneMedia, setIsFindingSceneMedia] = useState<boolean>(false);
+  const [mediaReportItems, setMediaReportItems] = useState<DocumentaryAssetResolveItem[]>([]);
+  const [mediaActionNotice, setMediaActionNotice] = useState<string | null>(null);
+  const [assetTargetSceneById, setAssetTargetSceneById] = useState<Record<string, string>>({});
+  const [previewSelectedTarget, setPreviewSelectedTarget] = useState<DocumentaryPreviewTarget | null>(null);
+  const uploadTargetSceneIdRef = useRef<string | null>(null);
 
   // TTS configuration (VOICEVOX for Japanese + Edge / Google / Polly / ElevenLabs / Gemini TTS)
   const [ttsProviders, setTtsProviders] = useState<TtsProviderItem[]>([]);
@@ -153,6 +184,9 @@ export const DocumentaryStudioTab: React.FC = () => {
   // Web AI Strict Prompt + JSON output state
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
   const [copiedRepairPrompt, setCopiedRepairPrompt] = useState<boolean>(false);
+  const [copiedSceneImagePrompt, setCopiedSceneImagePrompt] = useState<boolean>(false);
+  const [copiedSceneQuery, setCopiedSceneQuery] = useState<boolean>(false);
+  const [copiedMissingKey, setCopiedMissingKey] = useState<string | null>(null);
   const [jsonDraft, setJsonDraft] = useState<string>(() =>
     JSON.stringify(createStarterDocumentaryStoryboard('16:9'), null, 2),
   );
@@ -340,20 +374,25 @@ export const DocumentaryStudioTab: React.FC = () => {
 
   const activeProviderVoices = useMemo(() => {
     if (ttsProvider === 'voicevox' && desktopVoicevoxVoices.length > 0) {
-      return desktopVoicevoxVoices;
+      return sortVoicesByGender(desktopVoicevoxVoices);
     }
     const found = ttsProviders.find((p) => p.id === ttsProvider);
-    if (found && found.voices.length > 0) return found.voices;
+    if (found && found.voices.length > 0) return sortVoicesByGender(found.voices);
     if (ttsProvider === 'voicevox') {
-      return VOICEVOX_DEFAULT_VOICES;
+      return sortVoicesByGender(VOICEVOX_DEFAULT_VOICES);
     }
-    return [
+    return sortVoicesByGender([
       { id: 'ja-JP-NanamiNeural', label: '[Nữ] Nanami (日本語 · Tự nhiên)', lang: 'ja-JP' },
       { id: 'ja-JP-KeitaNeural', label: '[Nam] Keita (日本語 · Trầm ổn)', lang: 'ja-JP' },
       { id: 'en-US-AndrewMultilingualNeural', label: '[Nam] Andrew Multilingual (Edge)', lang: 'multi' },
       { id: 'vi-VN-NamMinhNeural', label: '[Nam] Nam Minh (Tiếng Việt)', lang: 'vi-VN' },
-    ];
+    ]);
   }, [desktopVoicevoxVoices, ttsProviders, ttsProvider]);
+
+  const groupedProviderVoices = useMemo(
+    () => groupVoicesByGender(activeProviderVoices),
+    [activeProviderVoices],
+  );
 
   const selectedScene = useMemo(() => {
     return (
@@ -380,6 +419,60 @@ export const DocumentaryStudioTab: React.FC = () => {
     });
     return file;
   }, []);
+
+  const mergeAssetsIntoStoryboard = useCallback(
+    (
+      board: DocumentaryStoryboard,
+      newAssets: DocumentaryAsset[],
+      urlsBySceneId: Record<string, string>,
+      idsBySceneId: Record<string, string>,
+    ): DocumentaryStoryboard => {
+      const existingAssets = Array.isArray(board.assets) ? board.assets : [];
+      const assetMap = new Map<string, DocumentaryAsset>();
+      for (const a of existingAssets) assetMap.set(a.id, a);
+      for (const a of newAssets) assetMap.set(a.id, a);
+      const mergedAssets = Array.from(assetMap.values());
+
+      return {
+        ...board,
+        ...(mergedAssets.length > 0 ? { assets: mergedAssets } : {}),
+        scenes: board.scenes.map((s) => {
+          const url = urlsBySceneId[s.id];
+          const assetId = idsBySceneId[s.id] || s.assetId;
+          if (!url && !assetId) return s;
+          return {
+            ...s,
+            ...(assetId ? { assetId } : {}),
+            ...(url && !s.imageUrl ? { imageUrl: url } : {}),
+            archivalPhotoData:
+              s.templateId === 'archival-photo' || s.archivalPhotoData
+                ? {
+                    ...(s.archivalPhotoData || { title: s.title, caption: s.visualBrief }),
+                    ...(url && !s.archivalPhotoData?.imageUrl ? { imageUrl: url } : {}),
+                    ...(assetId ? { assetId } : {}),
+                  }
+                : undefined,
+            documentZoomData: s.documentZoomData
+              ? {
+                  ...s.documentZoomData,
+                  ...(url && !s.documentZoomData.imageUrl ? { imageUrl: url } : {}),
+                  ...(assetId ? { assetId } : {}),
+                }
+              : undefined,
+            customCompositionData:
+              s.templateId === 'custom-composition' || s.customCompositionData
+                ? {
+                    ...(s.customCompositionData || {}),
+                    ...(url && !s.customCompositionData?.imageUrl ? { imageUrl: url } : {}),
+                    ...(assetId ? { assetId } : {}),
+                  }
+                : undefined,
+          };
+        }),
+      };
+    },
+    [],
+  );
 
   const updateStoryboardTimed = useCallback(
     (updater: (prev: DocumentaryStoryboard) => DocumentaryStoryboard) => {
@@ -439,6 +532,11 @@ export const DocumentaryStudioTab: React.FC = () => {
   const handleUploadMedia = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setPipelineError(null);
+    const targetSceneId = uploadTargetSceneIdRef.current || selectedScene?.id || null;
+    uploadTargetSceneIdRef.current = null;
+    const targetScene =
+      storyboard.scenes.find((s) => s.id === targetSceneId) || selectedScene;
+
     const uploaded: DocumentaryAsset[] = [];
     for (const file of Array.from(files)) {
       try {
@@ -450,111 +548,178 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
     if (uploaded.length > 0) {
       setAssets((prev) => [...uploaded, ...prev]);
-      if (selectedScene) {
+      if (targetScene) {
         const first = uploaded[0];
         if (first.kind === 'video') {
-          updateStoryboardTimed((prev) => ({
-            ...prev,
-            scenes: prev.scenes.map((s) =>
-              s.id === selectedScene.id ? { ...s, videoUrl: first.url } : s,
+          updateStoryboardTimed((prev) => {
+            const withAssets = mergeAssetsIntoStoryboard(prev, uploaded, {}, { [targetScene.id]: first.id });
+            return {
+              ...withAssets,
+              scenes: withAssets.scenes.map((s) =>
+                s.id === targetScene.id ? { ...s, videoUrl: first.url, assetId: first.id } : s,
+              ),
+            };
+          });
+          setMediaReportItems((prev) =>
+            prev.map((it) =>
+              it.sceneId === targetScene.id
+                ? { ...it, status: 'downloaded', source: 'upload', assetId: first.id, url: first.url, error: undefined }
+                : it,
             ),
-          }));
-          setSceneStatusMsg(`Đã gắn video "${first.name}" vào Cảnh ${selectedScene.index + 1}.`);
+          );
+          setSceneStatusMsg(`Đã lưu asset (${first.id}) & gắn video "${first.name}" vào Cảnh ${targetScene.index + 1}.`);
         } else {
-          setResolvedAssetsBySceneId((prev) => ({ ...prev, [selectedScene.id]: first.url }));
-          updateStoryboardTimed((prev) => ({
-            ...prev,
-            scenes: prev.scenes.map((s) => {
-              if (s.id !== selectedScene.id) return s;
-              if (s.templateId === 'archival-photo') {
+          setResolvedAssetsBySceneId((prev) => ({ ...prev, [targetScene.id]: first.url }));
+          updateStoryboardTimed((prev) => {
+            const withAssets = mergeAssetsIntoStoryboard(prev, uploaded, {}, {});
+            return {
+              ...withAssets,
+              scenes: withAssets.scenes.map((s) => {
+                if (s.id !== targetScene.id) return s;
+                if (s.templateId === 'archival-photo') {
+                  return {
+                    ...s,
+                    assetId: first.id,
+                    imageUrl: first.url,
+                    archivalPhotoData: {
+                      ...(s.archivalPhotoData || { title: s.title, caption: s.visualBrief }),
+                      assetId: first.id,
+                      imageUrl: first.url,
+                      sourceCredit: first.name,
+                    },
+                  };
+                }
+                if (s.templateId === 'custom-composition') {
+                  return {
+                    ...s,
+                    assetId: first.id,
+                    imageUrl: first.url,
+                    customCompositionData: {
+                      ...(s.customCompositionData || {}),
+                      assetId: first.id,
+                      imageUrl: first.url,
+                    },
+                  };
+                }
                 return {
                   ...s,
-                  archivalPhotoData: {
-                    ...(s.archivalPhotoData || { title: s.title, caption: s.visualBrief }),
-                    imageUrl: first.url,
-                    sourceCredit: first.name,
-                  },
-                };
-              }
-              return {
-                ...s,
-                documentZoomData: {
-                  ...(s.documentZoomData || {
-                    documentTitle: s.title,
-                    archiveRef: 'UPLOAD',
-                    dateLabel: '',
-                    excerptLines: [s.narration],
-                    highlightText: s.narration.slice(0, 40),
-                  }),
+                  assetId: first.id,
                   imageUrl: first.url,
-                },
-              };
-            }),
-          }));
-          setSceneStatusMsg(`Đã gắn ảnh "${first.name}" vào Cảnh ${selectedScene.index + 1}.`);
+                  documentZoomData: s.documentZoomData
+                    ? { ...s.documentZoomData, assetId: first.id, imageUrl: first.url }
+                    : undefined,
+                };
+              }),
+            };
+          });
+          setMediaReportItems((prev) =>
+            prev.map((it) =>
+              it.sceneId === targetScene.id
+                ? { ...it, status: 'downloaded', source: 'upload', assetId: first.id, url: first.url, error: undefined }
+                : it,
+            ),
+          );
+          setSceneStatusMsg(`Đã lưu asset (${first.id}) & gắn ảnh "${first.name}" vào Cảnh ${targetScene.index + 1}.`);
         }
+      } else {
+        updateStoryboardTimed((prev) => mergeAssetsIntoStoryboard(prev, uploaded, {}, {}));
       }
     }
   };
 
-  const assignAssetToSelectedScene = (asset: DocumentaryAsset) => {
-    if (!selectedScene) return;
+  const assignAssetToScene = (asset: DocumentaryAsset, explicitSceneId?: string) => {
+    const targetScene =
+      (explicitSceneId ? storyboard.scenes.find((s) => s.id === explicitSceneId) : undefined) ||
+      selectedScene;
+    if (!targetScene) return;
     if (asset.kind === 'video') {
-      updateStoryboardTimed((prev) => ({
-        ...prev,
-        scenes: prev.scenes.map((s) =>
-          s.id === selectedScene.id ? { ...s, videoUrl: asset.url } : s,
-        ),
-      }));
-      setSceneStatusMsg(`Đã gắn video "${asset.name}" vào Cảnh ${selectedScene.index + 1}.`);
+      updateStoryboardTimed((prev) => {
+        const withAssets = mergeAssetsIntoStoryboard(prev, [asset], {}, { [targetScene.id]: asset.id });
+        return {
+          ...withAssets,
+          scenes: withAssets.scenes.map((s) =>
+            s.id === targetScene.id ? { ...s, videoUrl: asset.url, assetId: asset.id } : s,
+          ),
+        };
+      });
+      setSelectedSceneId(targetScene.id);
+      setSceneStatusMsg(`Đã gắn assetId "${asset.id}" (video "${asset.name}") vào Cảnh ${targetScene.index + 1}.`);
       return;
     }
-    setResolvedAssetsBySceneId((prev) => ({ ...prev, [selectedScene.id]: asset.url }));
-    updateStoryboardTimed((prev) => ({
-      ...prev,
-      scenes: prev.scenes.map((s) => {
-        if (s.id !== selectedScene.id) return s;
-        if (s.templateId === 'archival-photo') {
+    setResolvedAssetsBySceneId((prev) => ({ ...prev, [targetScene.id]: asset.url }));
+    updateStoryboardTimed((prev) => {
+      const L = getDocumentaryTemplateFallbackLabels(prev.language);
+      const withAssets = mergeAssetsIntoStoryboard(prev, [asset], {}, {});
+      return {
+        ...withAssets,
+        scenes: withAssets.scenes.map((s) => {
+          if (s.id !== targetScene.id) return s;
+          if (s.templateId === 'archival-photo') {
+            return {
+              ...s,
+              assetId: asset.id,
+              imageUrl: asset.url,
+              archivalPhotoData: {
+                ...(s.archivalPhotoData || { title: s.title, caption: s.visualBrief }),
+                assetId: asset.id,
+                imageUrl: asset.url,
+                sourceCredit: asset.credit || asset.name,
+              },
+            };
+          }
+          if (s.templateId === 'document-zoom') {
+            return {
+              ...s,
+              assetId: asset.id,
+              imageUrl: asset.url,
+              documentZoomData: {
+                ...(s.documentZoomData || {
+                  documentTitle: s.title,
+                  archiveRef: L.eraLabel,
+                  dateLabel: '',
+                  excerptLines: [s.narration],
+                  highlightText: s.narration.slice(0, 40),
+                }),
+                assetId: asset.id,
+                imageUrl: asset.url,
+              },
+            };
+          }
+          if (s.templateId === 'custom-composition') {
+            return {
+              ...s,
+              assetId: asset.id,
+              imageUrl: asset.url,
+              customCompositionData: {
+                ...(s.customCompositionData || {}),
+                assetId: asset.id,
+                imageUrl: asset.url,
+              },
+            };
+          }
           return {
             ...s,
-            archivalPhotoData: {
-              ...(s.archivalPhotoData || { title: s.title, caption: s.visualBrief }),
-              imageUrl: asset.url,
-              sourceCredit: asset.credit || asset.name,
-            },
-          };
-        }
-        if (s.templateId === 'document-zoom') {
-          return {
-            ...s,
-            documentZoomData: {
-              ...(s.documentZoomData || {
-                documentTitle: s.title,
-                archiveRef: 'ARCHIVE',
-                dateLabel: '',
-                excerptLines: [s.narration],
-                highlightText: s.narration.slice(0, 40),
-              }),
-              imageUrl: asset.url,
-            },
-          };
-        }
-        return {
-          ...s,
-          templateId: 'archival-photo',
-          archivalPhotoData: {
-            title: s.title,
-            caption: s.narration.slice(0, 120),
-            yearLabel: 'Tư liệu đính kèm',
-            sourceCredit: asset.credit || asset.name,
+            assetId: asset.id,
             imageUrl: asset.url,
-            kenBurnsDirection: 'zoom-in',
-            sepiaTone: true,
-          },
-        };
-      }),
-    }));
-    setSceneStatusMsg(`Đã gắn ảnh "${asset.name}" vào cảnh ${selectedScene.index + 1}.`);
+            templateId: 'archival-photo',
+            archivalPhotoData: {
+              title: s.title,
+              caption: s.narration.slice(0, 120),
+              yearLabel: L.attachedMediaLabel,
+              sourceCredit: asset.credit || asset.name,
+              assetId: asset.id,
+              imagePrompt: s.imagePrompt,
+              imageQuery: s.imageQuery,
+              imageUrl: asset.url,
+              kenBurnsDirection: 'zoom-in',
+              sepiaTone: true,
+            },
+          };
+        }),
+      };
+    });
+    setSelectedSceneId(targetScene.id);
+    setSceneStatusMsg(`Đã gắn assetId "${asset.id}" ("${asset.name}") vào Cảnh ${targetScene.index + 1}.`);
   };
 
   const handleCancelPipeline = () => {
@@ -620,26 +785,18 @@ export const DocumentaryStudioTab: React.FC = () => {
         if (assetRes.assets.length > 0) {
           setAssets((prev) => [...assetRes.assets, ...prev]);
         }
+        if (assetRes.items.length > 0) {
+          setMediaReportItems(assetRes.items);
+        }
         workingAssetMap = { ...workingAssetMap, ...assetRes.assetsBySceneId };
         setResolvedAssetsBySceneId(workingAssetMap);
 
-        workingStoryboard = {
-          ...workingStoryboard,
-          scenes: workingStoryboard.scenes.map((s) => {
-            const url = workingAssetMap[s.id];
-            if (!url) return s;
-            if (s.templateId === 'archival-photo' && !s.archivalPhotoData?.imageUrl) {
-              return {
-                ...s,
-                archivalPhotoData: {
-                  ...(s.archivalPhotoData || { title: s.title, caption: s.visualBrief }),
-                  imageUrl: url,
-                },
-              };
-            }
-            return s;
-          }),
-        };
+        workingStoryboard = mergeAssetsIntoStoryboard(
+          workingStoryboard,
+          assetRes.assets,
+          workingAssetMap,
+          assetRes.assetIdsBySceneId,
+        );
         setStoryboard(workingStoryboard);
       }
 
@@ -988,17 +1145,25 @@ export const DocumentaryStudioTab: React.FC = () => {
       ) {
         const assetRes = await resolveDocumentaryAssetsApi([{ ...nextScene, archivalPhotoData: { ...(nextScene.archivalPhotoData || { title: nextScene.title, caption: nextScene.visualBrief }), imageUrl: undefined } }]);
         const url = assetRes.assetsBySceneId[nextScene.id];
+        const aid = assetRes.assetIdsBySceneId[nextScene.id];
+        if (assetRes.assets.length > 0) {
+          setAssets((prev) => [...assetRes.assets, ...prev]);
+        }
         if (url) {
           setResolvedAssetsBySceneId((prev) => ({ ...prev, [nextScene.id]: url }));
-          if (nextScene.templateId === 'archival-photo') {
-            nextScene = {
-              ...nextScene,
-              archivalPhotoData: {
-                ...(nextScene.archivalPhotoData || { title: nextScene.title, caption: nextScene.visualBrief }),
-                imageUrl: url,
-              },
-            };
-          }
+          nextScene = {
+            ...nextScene,
+            ...(aid ? { assetId: aid } : {}),
+            imageUrl: url,
+            archivalPhotoData:
+              nextScene.templateId === 'archival-photo'
+                ? {
+                    ...(nextScene.archivalPhotoData || { title: nextScene.title, caption: nextScene.visualBrief }),
+                    ...(aid ? { assetId: aid } : {}),
+                    imageUrl: url,
+                  }
+                : nextScene.archivalPhotoData,
+          };
         }
       }
 
@@ -1118,23 +1283,88 @@ export const DocumentaryStudioTab: React.FC = () => {
       ...prev,
       scenes: prev.scenes.map((s, idx) =>
         s.id === selectedScene.id
-          ? ensureTemplatePayloadDefaults({ ...s, ...patch }, idx)
+          ? ensureTemplatePayloadDefaults({ ...s, ...patch }, idx, prev.language)
           : s,
       ),
     }));
   };
 
+  const handlePreviewSelectTarget = useCallback((target: DocumentaryPreviewTarget) => {
+    setPreviewSelectedTarget(target);
+    setSelectedSceneId(target.sceneId);
+  }, []);
+
+  const handleInlineUpdateScene = useCallback(
+    (sceneId: string, patch: Partial<DocumentaryScene>) => {
+      updateStoryboardTimed((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((s, idx) =>
+          s.id === sceneId
+            ? ensureTemplatePayloadDefaults({ ...s, ...patch }, idx, prev.language)
+            : s,
+        ),
+      }));
+    },
+    [updateStoryboardTimed],
+  );
+
+  const handleClearSceneMedia = useCallback(
+    (sceneId: string) => {
+      setResolvedAssetsBySceneId((prev) => {
+        const next = { ...prev };
+        delete next[sceneId];
+        return next;
+      });
+      updateStoryboardTimed((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((s) =>
+          s.id === sceneId
+            ? {
+                ...s,
+                videoUrl: undefined,
+                imageUrl: undefined,
+                assetId: undefined,
+                assetPath: undefined,
+                archivalPhotoData: s.archivalPhotoData
+                  ? { ...s.archivalPhotoData, imageUrl: undefined, assetId: undefined }
+                  : undefined,
+                documentZoomData: s.documentZoomData
+                  ? { ...s.documentZoomData, imageUrl: undefined, assetId: undefined }
+                  : undefined,
+                customCompositionData: s.customCompositionData
+                  ? { ...s.customCompositionData, imageUrl: undefined, assetId: undefined }
+                  : undefined,
+              }
+            : s,
+        ),
+      }));
+    },
+    [updateStoryboardTimed],
+  );
+
   const handleAddScene = () => {
     const newId = `scene-${Date.now().toString(36)}`;
+    const L = getDocumentaryTemplateFallbackLabels(storyboard.language);
+    const defaultTitle =
+      storyboard.language === 'vi'
+        ? `Cảnh mới ${storyboard.scenes.length + 1}`
+        : `${L.scenePrefix} ${storyboard.scenes.length + 1}`;
+    const defaultNarration =
+      storyboard.language === 'vi'
+        ? 'Nội dung lời bình cho cảnh mới trong video tài liệu.'
+        : storyboard.language === 'ja'
+          ? '新しいシーンの解説ナレーションです。'
+          : 'Narration script for the new documentary scene.';
     const newScene = ensureTemplatePayloadDefaults(
       {
         id: newId,
         templateId: 'chapter-card',
-        title: `Cảnh mới ${storyboard.scenes.length + 1}`,
-        narration: 'Nội dung lời bình cho cảnh mới trong video tài liệu.',
+        title: defaultTitle,
+        narration: defaultNarration,
         estimatedDurationSec: 6,
       },
       storyboard.scenes.length,
+      storyboard.language,
     );
     updateStoryboardTimed((prev) => ({
       ...prev,
@@ -1166,7 +1396,87 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
   };
 
-  const applyJsonTextToStoryboard = (rawText: string, switchToScenes = false): boolean => {
+  const applyLoadedStoryboardState = useCallback(
+    (
+      nextBoard: DocumentaryStoryboard,
+      nextResolvedUrls: Record<string, string>,
+      newAssets: DocumentaryAsset[] = [],
+    ) => {
+      setStoryboard(nextBoard);
+      if (newAssets.length > 0) {
+        setAssets((prev) => {
+          const byId = new Map<string, DocumentaryAsset>();
+          for (const a of newAssets) byId.set(a.id, a);
+          for (const a of prev) if (!byId.has(a.id)) byId.set(a.id, a);
+          return Array.from(byId.values());
+        });
+      }
+      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...nextResolvedUrls }));
+      setSelectedSceneId(nextBoard.scenes[0]?.id || '');
+      setAspectRatio(nextBoard.aspectRatio);
+      setLanguage(nextBoard.language);
+      if (nextBoard.language !== 'ja' && ttsProvider === 'voicevox') {
+        setTtsProvider('edge');
+        setTtsVoice(DEFAULT_EDGE_VOICE_BY_DOC_LANG[nextBoard.language]);
+      }
+      setMasterAudioFile(null);
+      setMasterAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setExportResult(null);
+    },
+    [ttsProvider],
+  );
+
+  const autoDownloadMissingMediaForBoard = async (
+    targetBoard: DocumentaryStoryboard,
+    initialResolvedUrls: Record<string, string>,
+  ) => {
+    const missing = findMissingMediaScenes(targetBoard, initialResolvedUrls);
+    if (missing.length === 0) return;
+    setIsDownloadingMedia(true);
+    try {
+      const assetRes = await resolveDocumentaryAssetsApi(targetBoard.scenes);
+      if (assetRes.assets.length > 0) {
+        setAssets((prev) => {
+          const byId = new Map<string, DocumentaryAsset>();
+          for (const a of assetRes.assets) byId.set(a.id, a);
+          for (const a of prev) if (!byId.has(a.id)) byId.set(a.id, a);
+          return Array.from(byId.values());
+        });
+      }
+      const nextMap = { ...initialResolvedUrls, ...assetRes.assetsBySceneId };
+      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...nextMap }));
+      setMediaReportItems(assetRes.items);
+      setStoryboard((prev) =>
+        mergeAssetsIntoStoryboard(prev, assetRes.assets, nextMap, assetRes.assetIdsBySceneId),
+      );
+      if (assetRes.items.length > 0) {
+        const downloadedCount = assetRes.items.filter((i) => i.status === 'downloaded').length;
+        const fallbackCount = assetRes.items.filter((i) => i.status !== 'downloaded').length;
+        setMediaActionNotice(
+          fallbackCount === 0
+            ? `Đã tự động tải thành công ${downloadedCount}/${assetRes.items.length} media từ nguồn mở.`
+            : `Đã tự động tải ${downloadedCount}/${assetRes.items.length} media thật. Còn ${fallbackCount} cảnh không tải được media — xem chi tiết bên dưới để upload thay thế hoặc giữ minh họa SVG tự động.`,
+        );
+      }
+    } catch (err) {
+      setMediaActionNotice(
+        err instanceof Error
+          ? `Đã nhập Storyboard nhưng tự tải media gặp lỗi: ${err.message}`
+          : 'Đã nhập Storyboard nhưng tự tải media gặp lỗi.',
+      );
+    } finally {
+      setIsDownloadingMedia(false);
+    }
+  };
+
+  const applyJsonTextToStoryboard = (
+    rawText: string,
+    switchToScenes = false,
+    autoDownload = true,
+  ): boolean => {
     setJsonDraft(rawText);
     const res = parseAndValidateDocumentaryJson(rawText, {
       fallbackAspectRatio: aspectRatio,
@@ -1180,22 +1490,37 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
     setJsonValidationOk(true);
     setJsonValidationErrors([]);
-    setStoryboard(res.storyboard);
-    setSelectedSceneId(res.storyboard.scenes[0]?.id || '');
-    setAspectRatio(res.storyboard.aspectRatio);
-    setLanguage(res.storyboard.language);
-    if (res.storyboard.language !== 'ja' && ttsProvider === 'voicevox') {
-      setTtsProvider('edge');
-      setTtsVoice(DEFAULT_EDGE_VOICE_BY_DOC_LANG[res.storyboard.language]);
+
+    // Automatically resolve assetId / assetPath against storyboard.assets and existing Studio assets
+    const resolved = resolveExistingAssetsForStoryboard(res.storyboard, assets);
+    applyLoadedStoryboardState(
+      resolved.storyboard,
+      resolved.resolvedUrlsBySceneId,
+      resolved.storyboard.assets || [],
+    );
+
+    const missingItems = findMissingMediaScenes(
+      resolved.storyboard,
+      resolved.resolvedUrlsBySceneId,
+    );
+    setMediaReportItems(missingItems);
+    if (missingItems.length > 0) {
+      setMediaActionNotice(
+        autoDownload
+          ? `Đã tự khớp ${resolved.matchedCount} media từ JSON. Đang tự động tìm & tải media cho ${missingItems.length} cảnh còn thiếu...`
+          : `Đã tự khớp ${resolved.matchedCount} media từ JSON. Còn ${missingItems.length} cảnh chưa có ảnh — bấm "Download Media từ JSON" hoặc upload ảnh vào cảnh.`,
+      );
+      if (autoDownload) {
+        void autoDownloadMissingMediaForBoard(resolved.storyboard, resolved.resolvedUrlsBySceneId);
+      }
+    } else if (resolved.matchedCount > 0) {
+      setMediaActionNotice(`Đã tự đọc & khớp sẵn ${resolved.matchedCount} ảnh/video từ JSON.`);
+    } else {
+      setMediaActionNotice(null);
     }
-    setMasterAudioFile(null);
-    setMasterAudioUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-    setExportResult(null);
+
     setJsonApplyNotice(
-      `Đã xác thực & nạp ${res.storyboard.scenes.length} cảnh (${res.storyboard.totalDurationSec.toFixed(1)}s)${res.extractedFromFences ? ' · đã tự trích lọc JSON từ markdown' : ''}.`,
+      `Đã xác thực & nạp ${resolved.storyboard.scenes.length} cảnh (${resolved.storyboard.totalDurationSec.toFixed(1)}s)${res.extractedFromFences ? ' · đã tự trích lọc JSON từ markdown' : ''}${resolved.matchedCount > 0 ? ` · tự khớp ${resolved.matchedCount} asset` : ''}.`,
     );
     if (switchToScenes) {
       setEditorSubTab('scenes');
@@ -1204,7 +1529,7 @@ export const DocumentaryStudioTab: React.FC = () => {
   };
 
   const handleApplyJsonDraft = () => {
-    applyJsonTextToStoryboard(jsonDraft, false);
+    applyJsonTextToStoryboard(jsonDraft, false, true);
   };
 
   const handleCopyStrictPrompt = async () => {
@@ -1214,6 +1539,62 @@ export const DocumentaryStudioTab: React.FC = () => {
       setTimeout(() => setCopiedPrompt(false), 2000);
     } catch {
       setCopiedPrompt(false);
+    }
+  };
+
+  const handleQuickPasteJson = async () => {
+    setPipelineError(null);
+    setMediaActionNotice(null);
+    try {
+      const clipText = await navigator.clipboard.readText();
+      if (clipText && clipText.trim()) {
+        const ok = applyJsonTextToStoryboard(clipText, true);
+        if (!ok) {
+          setEditorSubTab('json');
+        }
+        return;
+      }
+    } catch {
+      // Clipboard read denied inside iframe; fall back to opening JSON input editor
+    }
+    setEditorSubTab('json');
+    setJsonApplyNotice('Trình duyệt chưa cấp quyền đọc Clipboard tự động — hãy bấm Ctrl+V vào ô JSON bên dưới.');
+    setTimeout(() => jsonTextareaRef.current?.focus(), 60);
+  };
+
+  const handleDownloadMediaFromJson = async () => {
+    if (!storyboard || storyboard.scenes.length === 0) return;
+    setIsDownloadingMedia(true);
+    setPipelineError(null);
+    setMediaActionNotice(null);
+    try {
+      const assetRes = await resolveDocumentaryAssetsApi(storyboard.scenes);
+      if (assetRes.assets.length > 0) {
+        setAssets((prev) => [...assetRes.assets, ...prev]);
+      }
+      const nextMap = { ...resolvedAssetsBySceneId, ...assetRes.assetsBySceneId };
+      setResolvedAssetsBySceneId(nextMap);
+      setMediaReportItems(assetRes.items);
+
+      setStoryboard((prev) =>
+        mergeAssetsIntoStoryboard(prev, assetRes.assets, nextMap, assetRes.assetIdsBySceneId),
+      );
+
+      if (assetRes.items.length === 0) {
+        setMediaActionNotice('Storyboard hiện tại không có cảnh nào cần tải media từ ngoài (hoặc đã có sẵn media local).');
+      } else {
+        const downloadedCount = assetRes.items.filter((i) => i.status === 'downloaded').length;
+        const fallbackCount = assetRes.items.filter((i) => i.status !== 'downloaded').length;
+        setMediaActionNotice(
+          fallbackCount === 0
+            ? `Đã tải thành công ${downloadedCount}/${assetRes.items.length} media từ các nguồn mở (Wikimedia, Wikipedia, NASA, Openverse, LOC).`
+            : `Đã tải ${downloadedCount}/${assetRes.items.length} media thật. Có ${fallbackCount} cảnh không tải được media — xem chi tiết bên dưới để upload thay thế hoặc giữ minh họa SVG tự động.`,
+        );
+      }
+    } catch (err) {
+      setPipelineError(err instanceof Error ? err.message : 'Lỗi khi tải media từ JSON.');
+    } finally {
+      setIsDownloadingMedia(false);
     }
   };
 
@@ -1245,10 +1626,109 @@ export const DocumentaryStudioTab: React.FC = () => {
     );
   };
 
+  const handleSearchSingleSceneMedia = async () => {
+    if (!selectedScene) return;
+    setIsFindingSceneMedia(true);
+    setSceneStatusMsg(null);
+    setPipelineError(null);
+    try {
+      const strippedScene: DocumentaryScene = {
+        ...selectedScene,
+        imageUrl: undefined,
+        archivalPhotoData: selectedScene.archivalPhotoData
+          ? { ...selectedScene.archivalPhotoData, imageUrl: undefined }
+          : undefined,
+        documentZoomData: selectedScene.documentZoomData
+          ? { ...selectedScene.documentZoomData, imageUrl: undefined }
+          : undefined,
+        customCompositionData: selectedScene.customCompositionData
+          ? { ...selectedScene.customCompositionData, imageUrl: undefined }
+          : undefined,
+      };
+      const assetRes = await resolveDocumentaryAssetsApi([strippedScene]);
+      const url = assetRes.assetsBySceneId[selectedScene.id];
+      const aid = assetRes.assetIdsBySceneId[selectedScene.id];
+      const item = assetRes.items[0];
+      if (assetRes.assets.length > 0) {
+        setAssets((prev) => [...assetRes.assets, ...prev]);
+      }
+      if (url && item?.status === 'downloaded') {
+        const nextMap = { ...resolvedAssetsBySceneId, [selectedScene.id]: url };
+        setResolvedAssetsBySceneId(nextMap);
+        setStoryboard((prev) =>
+          mergeAssetsIntoStoryboard(prev, assetRes.assets, nextMap, { [selectedScene.id]: aid || '' }),
+        );
+        setMediaReportItems((prev) =>
+          prev.filter((it) => it.sceneId !== selectedScene.id),
+        );
+        setSceneStatusMsg(
+          `Đã tìm & lưu ảnh thật (${item.source}) cho Cảnh ${selectedScene.index + 1}.`,
+        );
+      } else {
+        setSceneStatusMsg(
+          item?.error ||
+            'Không tìm thấy ảnh phù hợp từ nguồn mở — hãy copy ImagePrompt để tạo ảnh hoặc tự upload ảnh vào cảnh.',
+        );
+      }
+    } catch (err) {
+      setPipelineError(err instanceof Error ? err.message : 'Lỗi tìm ảnh cho cảnh.');
+    } finally {
+      setIsFindingSceneMedia(false);
+    }
+  };
+
   const handleImportJsonFile = async (file: File | null) => {
     if (!file) return;
+    setPipelineError(null);
+    setMediaActionNotice(null);
+    const isZip =
+      file.name.toLowerCase().endsWith('.zip') ||
+      file.type.toLowerCase().includes('zip');
+
+    if (isZip) {
+      setIsImportingZip(true);
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const entries = await extractFilesFromZipArchive(bytes);
+        const imported = await importDocumentaryZipEntries(entries, {
+          fallbackAspectRatio: aspectRatio,
+          uploadMediaFile: uploadDocumentaryAssetApi,
+        });
+
+        setJsonValidationOk(true);
+        setJsonValidationErrors([]);
+        applyLoadedStoryboardState(
+          imported.storyboard,
+          imported.resolvedUrlsBySceneId,
+          imported.uploadedAssets,
+        );
+        setMediaReportItems(imported.missingMediaItems);
+
+        const summary = `Đã nhập gói ZIP (${imported.storyboardEntryName}): ${imported.storyboard.scenes.length} cảnh · giải nén ${imported.uploadedAssets.length} tệp & tự khớp ${imported.matchedCount} cảnh.`;
+        setJsonApplyNotice(summary);
+        setMediaActionNotice(
+          imported.missingMediaItems.length > 0
+            ? `${summary} Đang tự động tải media cho ${imported.missingMediaItems.length} cảnh còn thiếu...`
+            : summary,
+        );
+        setEditorSubTab('scenes');
+        if (imported.missingMediaItems.length > 0) {
+          void autoDownloadMissingMediaForBoard(imported.storyboard, imported.resolvedUrlsBySceneId);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Lỗi giải nén gói .zip storyboard.';
+        setJsonValidationOk(false);
+        setJsonValidationErrors([msg]);
+        setPipelineError(msg);
+        setEditorSubTab('json');
+      } finally {
+        setIsImportingZip(false);
+      }
+      return;
+    }
+
     const text = await file.text();
-    const ok = applyJsonTextToStoryboard(text, false);
+    const ok = applyJsonTextToStoryboard(text, true);
     if (!ok) {
       setEditorSubTab('json');
     }
@@ -1316,35 +1796,31 @@ export const DocumentaryStudioTab: React.FC = () => {
               <h2 className="text-sm font-semibold text-slate-900">
                 Nguồn nội dung &amp; Cấu hình sản xuất
               </h2>
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAspectRatio('16:9');
-                    setStoryboard((p) => ({ ...p, aspectRatio: '16:9' }));
-                  }}
-                  className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                    aspectRatio === '16:9'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  16:9 Ngang
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAspectRatio('9:16');
-                    setStoryboard((p) => ({ ...p, aspectRatio: '9:16' }));
-                  }}
-                  className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                    aspectRatio === '9:16'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  9:16 Dọc
-                </button>
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: '16:9', label: '16:9 Ngang' },
+                    { id: '9:16', label: '9:16 Dọc' },
+                    { id: '1:1', label: '1:1 Vuông' },
+                    { id: '4:5', label: '4:5 Feed' },
+                  ] as const
+                ).map((ar) => (
+                  <button
+                    key={ar.id}
+                    type="button"
+                    onClick={() => {
+                      setAspectRatio(ar.id);
+                      setStoryboard((p) => ({ ...p, aspectRatio: ar.id }));
+                    }}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                      aspectRatio === ar.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {ar.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1387,8 +1863,8 @@ export const DocumentaryStudioTab: React.FC = () => {
               />
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              <div className="min-w-0">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
                   Ngôn ngữ
                 </label>
@@ -1405,7 +1881,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   ))}
                 </select>
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
                   Thời lượng mục tiêu
                 </label>
@@ -1426,23 +1902,27 @@ export const DocumentaryStudioTab: React.FC = () => {
                   <option value="60">~60 phút (1 giờ)</option>
                 </select>
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
                   Độ phân giải &amp; FPS
                 </label>
-                <div className="flex gap-1.5">
+                <div className="flex gap-1.5 min-w-0">
                   <select
                     value={resolution}
-                    onChange={(e) => setResolution(e.target.value === '1080p' ? '1080p' : '720p')}
-                    className="flex-1 px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg tabular-nums"
+                    onChange={(e) => setResolution(e.target.value as ExportResolutionId)}
+                    data-testid="doc-resolution-select"
+                    className="flex-1 min-w-0 px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg tabular-nums"
                   >
-                    <option value="720p">720p</option>
-                    <option value="1080p">1080p</option>
+                    {RESOLUTION_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                   <select
                     value={String(fps)}
                     onChange={(e) => setFps(Number(e.target.value) === 24 ? 24 : 30)}
-                    className="w-18 px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg tabular-nums"
+                    className="w-[68px] shrink-0 px-1.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg tabular-nums"
                   >
                     <option value="30">30fps</option>
                     <option value="24">24fps</option>
@@ -1521,11 +2001,33 @@ export const DocumentaryStudioTab: React.FC = () => {
                     onChange={(e) => setTtsVoice(e.target.value)}
                     className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
                   >
-                    {activeProviderVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                      </option>
-                    ))}
+                    {groupedProviderVoices.female.length > 0 && (
+                      <optgroup label="Giọng Nữ ([Nữ])">
+                        {groupedProviderVoices.female.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {groupedProviderVoices.male.length > 0 && (
+                      <optgroup label="Giọng Nam ([Nam])">
+                        {groupedProviderVoices.male.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {groupedProviderVoices.other.length > 0 && (
+                      <optgroup label="Giọng khác">
+                        {groupedProviderVoices.other.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                   <button
                     type="button"
@@ -1606,16 +2108,27 @@ export const DocumentaryStudioTab: React.FC = () => {
                 </div>
                 {!hasVoicevoxLocal && (
                   <p className="text-[10px] text-slate-500">
-                    Đang mở <strong>VOICEVOX Desktop</strong> trên máy? Hãy vào{' '}
-                    <span className="font-mono text-slate-700">設定 → オプション → CORS Policy Mode = all</span>{' '}
-                    rồi bấm <strong>Kết nối lại</strong> (hoặc hệ thống sẽ tự fallback sang Web API).
-                    {desktopVoicevoxCorsBlocked ? ' (Trình duyệt chưa kết nối được tới 127.0.0.1:50021.)' : ''}
+                    {isHttpsToHttpLoopbackBlocked(voicevoxUrl) ? (
+                      <>
+                        Trang đang chạy qua <strong>HTTPS</strong> nên Chrome chặn kết nối trực tiếp tới{' '}
+                        <span className="font-mono text-slate-700">http://127.0.0.1:50021</span> (Private Network Access) dù bạn đã đặt{' '}
+                        <span className="font-mono text-slate-700">CORS = all</span>. Hệ thống sẽ tự chuyển sang{' '}
+                        <strong>VOICEVOX Web API</strong> trên server (hoặc bạn có thể nhập URL HTTPS tunnel tới 50021 / chọn Edge Neural).
+                      </>
+                    ) : (
+                      <>
+                        Đang mở <strong>VOICEVOX Desktop</strong> trên máy? Hãy vào{' '}
+                        <span className="font-mono text-slate-700">設定 → オプション → CORS Policy Mode = all</span>{' '}
+                        rồi bấm <strong>Kết nối lại</strong> (hoặc hệ thống sẽ tự fallback sang Web API).
+                        {desktopVoicevoxCorsBlocked ? ' (Trình duyệt chưa kết nối được tới 127.0.0.1:50021.)' : ''}
+                      </>
+                    )}
                   </p>
                 )}
               </div>
             )}
 
-            <div className="pt-3 border-t border-slate-100 space-y-2">
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -1624,17 +2137,74 @@ export const DocumentaryStudioTab: React.FC = () => {
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   {copiedPrompt ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedPrompt ? 'Đã copy Prompt Web AI' : 'Copy Prompt Web AI'}</span>
+                  <span>{copiedPrompt ? 'Đã copy Prompt' : 'Copy Prompt'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleQuickPasteJson()}
+                  data-testid="doc-paste-json-quick-btn"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FileJson className="w-3.5 h-3.5" />
+                  <span>Dán JSON</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isImportingZip || isRunningPipeline}
+                  onClick={() => jsonFileInputRef.current?.click()}
+                  data-testid="doc-import-zip-json-btn"
+                  title="Nhập gói .zip (storyboard.json + thư mục assets/) hoặc file .json từ Web AI"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isImportingZip ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isImportingZip ? 'Đang giải nén ZIP...' : 'Nhập .zip / .json'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isRunningPipeline}
+                  onClick={() => {
+                    if (!applyJsonTextToStoryboard(jsonDraft, true, true)) {
+                      setEditorSubTab('json');
+                    }
+                  }}
+                  data-testid="doc-quick-apply-json-btn"
+                  title="Kiểm tra JSON Schema hiện tại, nạp vào storyboard và tự tải media còn thiếu"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Kiểm tra &amp; Áp dụng JSON</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isDownloadingMedia || isRunningPipeline}
+                  onClick={() => void handleDownloadMediaFromJson()}
+                  data-testid="doc-download-media-json-btn"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isDownloadingMedia ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isDownloadingMedia ? 'Đang tải media...' : 'Download Media từ JSON'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setEditorSubTab('prompt')}
                   data-testid="doc-open-prompt-tab-btn"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
-                  <FileJson className="w-3.5 h-3.5" />
-                  <span>Xem Prompt &amp; Nhập JSON</span>
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Xem Prompt &amp; Schema</span>
                 </button>
 
                 {isRunningPipeline ? (
@@ -1659,9 +2229,143 @@ export const DocumentaryStudioTab: React.FC = () => {
                   </button>
                 )}
               </div>
+
+              {mediaActionNotice && (
+                <div
+                  className={`text-xs rounded-lg px-3 py-2 border ${
+                    mediaReportItems.some((it) => it.status !== 'downloaded')
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  {mediaActionNotice}
+                </div>
+              )}
+
+              {mediaReportItems.some((it) => it.status !== 'downloaded') && (
+                <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 space-y-2 text-xs text-rose-900">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 font-semibold">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <span>
+                        Các cảnh bên dưới chưa có ảnh/media. Hãy copy <strong>Prompt tạo ảnh</strong> hoặc{' '}
+                        <strong>Từ khóa tìm ảnh</strong> mà AI viết sẵn để tạo/tìm rồi bấm{' '}
+                        <strong>“Upload ảnh vào cảnh”</strong> (hoặc tạm giữ minh họa SVG tự động):
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMediaReportItems([])}
+                      className="text-[11px] font-medium text-rose-700 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Dùng minh họa tự động
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {mediaReportItems
+                      .filter((it) => it.status !== 'downloaded')
+                      .map((it) => (
+                        <div
+                          key={it.sceneId}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-rose-200 rounded-md px-2.5 py-2"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="font-semibold text-slate-900 truncate">{it.title}</div>
+                            <div className="text-[11px] text-rose-700 truncate">
+                              {it.error || 'Chưa có ảnh — đang tạm dùng SVG minh họa thay thế'}
+                            </div>
+                            {it.imagePrompt && (
+                              <div className="text-[11px] text-slate-600 line-clamp-1">
+                                <span className="font-semibold text-slate-700">Prompt:</span> {it.imagePrompt}
+                              </div>
+                            )}
+                            {it.query && (
+                              <div className="text-[11px] text-slate-500 truncate">
+                                <span className="font-semibold text-slate-600">Search:</span> {it.query}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {it.imagePrompt && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(it.imagePrompt!);
+                                    setCopiedMissingKey(`${it.sceneId}:prompt`);
+                                    setTimeout(() => setCopiedMissingKey(null), 1600);
+                                  } catch {
+                                    // ignore
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded whitespace-nowrap"
+                              >
+                                {copiedMissingKey === `${it.sceneId}:prompt` ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                <span>Copy Prompt</span>
+                              </button>
+                            )}
+                            {it.query && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      await navigator.clipboard.writeText(it.query);
+                                      setCopiedMissingKey(`${it.sceneId}:query`);
+                                      setTimeout(() => setCopiedMissingKey(null), 1600);
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded whitespace-nowrap"
+                                >
+                                  {copiedMissingKey === `${it.sceneId}:query` ? (
+                                    <Check className="w-3 h-3" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  <span>Copy Query</span>
+                                </button>
+                                <a
+                                  href={`https://www.google.com/search?tbm=isch&q=${encodeURIComponent(it.query)}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded whitespace-nowrap"
+                                >
+                                  <Search className="w-3 h-3" />
+                                  <span>Mở Google Ảnh</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                uploadTargetSceneIdRef.current = it.sceneId;
+                                setSelectedSceneId(it.sceneId);
+                                fileInputRef.current?.click();
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded whitespace-nowrap"
+                            >
+                              <Upload className="w-3 h-3" />
+                              <span>Upload ảnh vào cảnh</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+
               <p className="text-[11px] text-slate-500">
-                1. Copy Prompt gửi Web AI → 2. Dán JSON kết quả → 3. Bấm{' '}
-                <strong className="text-slate-700">“Tạo video tự động”</strong> để tự tìm ảnh tư liệu, tạo TTS, khớp thời lượng &amp; xuất MP4 (hoặc dùng từng nút Render dưới khung video).
+                1. <strong className="text-slate-700">Copy Prompt</strong> (AI viết storyboard + tạo ảnh lưu <span className="font-mono">assets/</span> hoặc xuất prompt/từ khóa) → 2.{' '}
+                <strong className="text-slate-700">Nhập .zip / .json</strong> hoặc <strong className="text-slate-700">Dán JSON</strong> (hệ thống tự đọc <span className="font-mono">assetId</span>/<span className="font-mono">assetPath</span> &amp; tự khớp ảnh) → 3.{' '}
+                <strong className="text-slate-700">Download Media / Upload bổ sung</strong> nếu còn thiếu → 4.{' '}
+                <strong className="text-slate-700">Tạo video tự động</strong> (Remotion render).
               </p>
             </div>
           </section>
@@ -1959,6 +2663,206 @@ export const DocumentaryStudioTab: React.FC = () => {
                       />
                     </div>
 
+                    {/* Per-scene Auto-linked Asset Status + ImageGen Prompt & Archival Search Query */}
+                    {(() => {
+                      const sceneImg =
+                        resolvedAssetsBySceneId[selectedScene.id] ||
+                        selectedScene.archivalPhotoData?.imageUrl ||
+                        selectedScene.documentZoomData?.imageUrl ||
+                        selectedScene.customCompositionData?.imageUrl ||
+                        selectedScene.imageUrl;
+                      const sceneImgPrompt =
+                        selectedScene.imagePrompt ||
+                        selectedScene.archivalPhotoData?.imagePrompt ||
+                        selectedScene.documentZoomData?.imagePrompt ||
+                        selectedScene.customCompositionData?.imagePrompt ||
+                        '';
+                      const sceneImgQuery =
+                        selectedScene.imageQuery ||
+                        selectedScene.archivalPhotoData?.imageQuery ||
+                        selectedScene.documentZoomData?.imageQuery ||
+                        selectedScene.customCompositionData?.imageQuery ||
+                        '';
+                      const hasLinkedMedia = Boolean(selectedScene.videoUrl || sceneImg);
+
+                      return (
+                        <div className="bg-amber-50/50 border border-amber-200/80 rounded-lg p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="text-[11px] font-semibold text-slate-800">
+                                Ảnh minh họa, Prompt tạo ảnh &amp; Từ khóa tìm kiếm
+                              </div>
+                              <span
+                                className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                                  hasLinkedMedia
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-amber-100/80 border-amber-300 text-amber-900'
+                                }`}
+                              >
+                                {hasLinkedMedia
+                                  ? 'Đã tự khớp ảnh/video'
+                                  : 'Chưa có ảnh — copy Prompt/Query để tạo/tìm & upload'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {sceneImgPrompt && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      await navigator.clipboard.writeText(sceneImgPrompt);
+                                      setCopiedSceneImagePrompt(true);
+                                      setTimeout(() => setCopiedSceneImagePrompt(false), 1800);
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded whitespace-nowrap"
+                                >
+                                  {copiedSceneImagePrompt ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                  <span>{copiedSceneImagePrompt ? 'Đã copy Prompt' : 'Copy ImagePrompt'}</span>
+                                </button>
+                              )}
+                              {sceneImgQuery && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await navigator.clipboard.writeText(sceneImgQuery);
+                                        setCopiedSceneQuery(true);
+                                        setTimeout(() => setCopiedSceneQuery(false), 1800);
+                                      } catch {
+                                        // ignore
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded whitespace-nowrap"
+                                  >
+                                    {copiedSceneQuery ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                    <span>{copiedSceneQuery ? 'Đã copy Từ khóa' : 'Copy Từ khóa'}</span>
+                                  </button>
+                                  <a
+                                    href={`https://www.google.com/search?tbm=isch&q=${encodeURIComponent(sceneImgQuery)}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-sky-800 bg-white hover:bg-sky-50 border border-sky-200 rounded whitespace-nowrap"
+                                  >
+                                    <Search className="w-3 h-3" />
+                                    <span>Tìm Google Ảnh</span>
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                  </a>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isFindingSceneMedia}
+                                onClick={() => void handleSearchSingleSceneMedia()}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 disabled:opacity-50 rounded whitespace-nowrap"
+                              >
+                                {isFindingSceneMedia ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
+                                <span>Tìm ảnh cảnh này</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  uploadTargetSceneIdRef.current = selectedScene.id;
+                                  fileInputRef.current?.click();
+                                }}
+                                data-testid="doc-scene-card-upload-btn"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded whitespace-nowrap"
+                              >
+                                <Upload className="w-3 h-3" />
+                                <span>Upload ảnh vào cảnh</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {sceneImg && !selectedScene.videoUrl && (
+                            <div className="flex items-center gap-2.5 bg-white border border-slate-200 rounded-md p-2">
+                              <img
+                                src={sceneImg}
+                                alt={selectedScene.title}
+                                referrerPolicy="no-referrer"
+                                className="w-20 h-12 object-cover rounded border border-slate-200 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1 text-[11px] text-slate-600 space-y-0.5">
+                                <div className="font-semibold text-slate-800 truncate">
+                                  Đã gắn vào cảnh{selectedScene.assetPath ? ` · ${selectedScene.assetPath}` : ''}
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-400 truncate">
+                                  {sceneImg}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          {selectedScene.visualDescription && (
+                            <div className="text-[11px] text-slate-600 bg-white/80 border border-amber-200/70 rounded px-2.5 py-1.5">
+                              <span className="font-semibold text-slate-700">Mô tả bố cục (visualDescription):</span>{' '}
+                              {selectedScene.visualDescription}
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="block text-[10px] text-slate-600 mb-1">
+                              Prompt tạo ảnh AI cho cảnh (ImagePrompt — dùng tạo ảnh ngoài nếu AI web chưa tạo sẵn)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={sceneImgPrompt}
+                              onChange={(e) => {
+                                const nextPrompt = e.target.value;
+                                handleUpdateSelectedScene({
+                                  imagePrompt: nextPrompt,
+                                  ...(selectedScene.archivalPhotoData
+                                    ? { archivalPhotoData: { ...selectedScene.archivalPhotoData, imagePrompt: nextPrompt } }
+                                    : {}),
+                                  ...(selectedScene.documentZoomData
+                                    ? { documentZoomData: { ...selectedScene.documentZoomData, imagePrompt: nextPrompt } }
+                                    : {}),
+                                  ...(selectedScene.customCompositionData
+                                    ? { customCompositionData: { ...selectedScene.customCompositionData, imagePrompt: nextPrompt } }
+                                    : {}),
+                                });
+                              }}
+                              placeholder="Prompt tiếng Anh chi tiết để tạo ảnh riêng cho cảnh này bằng ImageGen..."
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-600 mb-1">
+                              Từ khóa tìm ảnh tư liệu (ImageQuery — Wikimedia / Wikipedia / NASA / Openverse / LOC)
+                            </label>
+                            <input
+                              type="text"
+                              value={sceneImgQuery}
+                              onChange={(e) => {
+                                const nextQuery = e.target.value;
+                                handleUpdateSelectedScene({
+                                  imageQuery: nextQuery,
+                                  ...(selectedScene.archivalPhotoData
+                                    ? { archivalPhotoData: { ...selectedScene.archivalPhotoData, imageQuery: nextQuery } }
+                                    : {}),
+                                  ...(selectedScene.documentZoomData
+                                    ? { documentZoomData: { ...selectedScene.documentZoomData, imageQuery: nextQuery } }
+                                    : {}),
+                                  ...(selectedScene.customCompositionData
+                                    ? { customCompositionData: { ...selectedScene.customCompositionData, imageQuery: nextQuery } }
+                                    : {}),
+                                });
+                              }}
+                              placeholder="Từ khóa tiếng Anh tìm ảnh tư liệu thật..."
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* Template-specific field editors */}
                     {selectedScene.templateId === 'chapter-card' && selectedScene.chapterData && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-3 rounded-lg border border-slate-200">
@@ -2040,24 +2944,29 @@ export const DocumentaryStudioTab: React.FC = () => {
                             </label>
                             <select
                               value={selectedScene.archivalPhotoData.kenBurnsDirection || 'zoom-in'}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const dir = e.target.value as
+                                  | 'zoom-in'
+                                  | 'zoom-out'
+                                  | 'pan-left'
+                                  | 'pan-right'
+                                  | 'none';
                                 handleUpdateSelectedScene({
+                                  imageFit: dir === 'none' ? 'contain' : 'cover',
                                   archivalPhotoData: {
                                     ...selectedScene.archivalPhotoData!,
-                                    kenBurnsDirection: e.target.value as
-                                      | 'zoom-in'
-                                      | 'zoom-out'
-                                      | 'pan-left'
-                                      | 'pan-right',
+                                    kenBurnsDirection: dir,
+                                    imageFit: dir === 'none' ? 'contain' : 'cover',
                                   },
-                                })
-                              }
+                                });
+                              }}
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
                             >
                               <option value="zoom-in">Zoom In chậm</option>
                               <option value="zoom-out">Zoom Out chậm</option>
                               <option value="pan-left">Pan Trái</option>
                               <option value="pan-right">Pan Phải</option>
+                              <option value="none">Không zoom / Giữ nguyên toàn ảnh (contain)</option>
                             </select>
                           </div>
                           <div>
@@ -2095,6 +3004,35 @@ export const DocumentaryStudioTab: React.FC = () => {
                               }
                               className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
                             />
+                          </div>
+                          <div className="sm:col-span-2 pt-1">
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(
+                                  selectedScene.denseVisualContent ??
+                                    selectedScene.archivalPhotoData.denseVisualContent,
+                                )}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  handleUpdateSelectedScene({
+                                    denseVisualContent: checked,
+                                    imageFit: checked ? 'contain' : 'cover',
+                                    archivalPhotoData: {
+                                      ...selectedScene.archivalPhotoData!,
+                                      denseVisualContent: checked,
+                                      kenBurnsDirection: checked ? 'none' : 'zoom-in',
+                                      imageFit: checked ? 'contain' : 'cover',
+                                      sepiaTone: checked ? false : selectedScene.archivalPhotoData!.sepiaTone,
+                                    },
+                                  });
+                                }}
+                                className="rounded border-slate-300"
+                              />
+                              <span>
+                                Ảnh chứa nhiều chữ / chi tiết (Không zoom, không cắt, chỉ khoanh/chỉ focusCallouts — không đè card)
+                              </span>
+                            </label>
                           </div>
                         </div>
                       )}
@@ -2354,21 +3292,25 @@ export const DocumentaryStudioTab: React.FC = () => {
                               handleUpdateSelectedScene({
                                 componentOverlay: {
                                   ...selectedScene.componentOverlay!,
-                                  placement: e.target.value as
-                                    | 'bottom-right'
-                                    | 'top-right'
-                                    | 'center-low',
+                                  placement: e.target.value as DocumentaryOverlayPlacement,
                                 },
                               })
                             }
                             className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
                           >
-                            <option value="bottom-right">Góc dưới phải</option>
+                            <option value="auto">Tự động (Không chèn đè)</option>
+                            <option value="bottom-right">Góc dưới phải / Bố cục chia cột</option>
                             <option value="top-right">Góc trên phải</option>
-                            <option value="center-low">Giữa phía dưới</option>
+                            <option value="center-low">Phía dưới</option>
                           </select>
                         )}
                       </div>
+                      {getSceneOverlays(selectedScene).length > 1 && (
+                        <div className="text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded px-2.5 py-1.5">
+                          Cảnh này đang dùng {getSceneOverlays(selectedScene).length} thẻ Bootstrap/CSS trong{' '}
+                          <span className="font-mono">componentOverlays</span> — bộ chia vùng tự động xếp không chèn đè nhau.
+                        </div>
+                      )}
 
                       {selectedScene.componentOverlay && (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -2464,7 +3406,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                       Prompt chuẩn hóa ép xuất đúng file JSON Storyboard
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      Tự động đồng bộ theo chủ đề, ngôn ngữ ({language}), tỉ lệ ({aspectRatio}) và thời lượng mục tiêu ({targetDurationMinutes} phút). Copy sang ChatGPT / Gemini Web / Claude rồi dán JSON kết quả vào bên dưới.
+                      Tự động đồng bộ theo chủ đề, ngôn ngữ ({language}), tỉ lệ ({aspectRatio}) và thời lượng tham khảo ({targetDurationMinutes} phút). Copy sang ChatGPT / Gemini Web / Claude rồi nhập file <span className="font-mono">.json</span> / <span className="font-mono">.zip</span> hoặc dán JSON kết quả vào bên dưới.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -2515,7 +3457,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-md whitespace-nowrap shrink-0"
                       >
                         <Upload className="w-3.5 h-3.5" />
-                        <span>Nhập file .json</span>
+                        <span>Nhập .zip / .json</span>
                       </button>
                       <button
                         type="button"
@@ -2597,7 +3539,15 @@ export const DocumentaryStudioTab: React.FC = () => {
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded whitespace-nowrap"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      <span>Nhập .json</span>
+                      <span>Nhập .zip / .json</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleApplyJsonDraft}
+                      data-testid="doc-apply-json-btn"
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg whitespace-nowrap"
+                    >
+                      Kiểm tra &amp; Áp dụng JSON
                     </button>
                     <button
                       type="button"
@@ -2613,14 +3563,6 @@ export const DocumentaryStudioTab: React.FC = () => {
                       className="px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded whitespace-nowrap"
                     >
                       {showSchemaModal ? 'Ẩn JSON Schema' : 'Xem JSON Schema'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleApplyJsonDraft}
-                      data-testid="doc-apply-json-btn"
-                      className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg whitespace-nowrap"
-                    >
-                      Kiểm tra &amp; Áp dụng JSON
                     </button>
                   </div>
                 </div>
@@ -2698,49 +3640,77 @@ export const DocumentaryStudioTab: React.FC = () => {
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {assets.map((asset) => (
-                      <div
-                        key={asset.id}
-                        className="border border-slate-200 rounded-lg overflow-hidden bg-white flex flex-col"
-                      >
-                        <div className="aspect-video bg-slate-100 overflow-hidden">
-                          {asset.kind === 'video' ? (
-                            <video
-                              controls
-                              muted
-                              preload="metadata"
-                              src={asset.url}
-                              className="w-full h-full object-cover bg-black"
-                            />
-                          ) : (
-                            <img
-                              src={asset.url}
-                              alt={asset.name}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          )}
-                        </div>
-                        <div className="p-2.5 flex items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-slate-900 truncate">
-                              {asset.name}
+                    {assets.map((asset) => {
+                      const chosenSceneId =
+                        assetTargetSceneById[asset.id] &&
+                        storyboard.scenes.some((sc) => sc.id === assetTargetSceneById[asset.id])
+                          ? assetTargetSceneById[asset.id]
+                          : selectedScene?.id || storyboard.scenes[0]?.id || '';
+                      return (
+                        <div
+                          key={asset.id}
+                          data-testid={`doc-asset-card-${asset.id}`}
+                          className="border border-slate-200 rounded-lg overflow-hidden bg-white flex flex-col"
+                        >
+                          <div className="aspect-video bg-slate-100 overflow-hidden">
+                            {asset.kind === 'video' ? (
+                              <video
+                                controls
+                                muted
+                                preload="metadata"
+                                src={asset.url}
+                                className="w-full h-full object-cover bg-black"
+                              />
+                            ) : (
+                              <img
+                                src={asset.url}
+                                alt={asset.name}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            )}
+                          </div>
+                          <div className="p-2.5 space-y-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-900 truncate">
+                                {asset.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {asset.credit || asset.source}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-slate-500 truncate">
-                              {asset.credit || asset.source}
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                value={chosenSceneId}
+                                data-testid={`doc-asset-scene-select-${asset.id}`}
+                                onChange={(e) =>
+                                  setAssetTargetSceneById((prev) => ({
+                                    ...prev,
+                                    [asset.id]: e.target.value,
+                                  }))
+                                }
+                                className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded"
+                              >
+                                {storyboard.scenes.map((sc) => (
+                                  <option key={sc.id} value={sc.id}>
+                                    Cảnh {sc.index + 1}: {sc.title}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={!chosenSceneId}
+                                data-testid={`doc-asset-assign-btn-${asset.id}`}
+                                onClick={() => assignAssetToScene(asset, chosenSceneId)}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded whitespace-nowrap shrink-0"
+                              >
+                                Gán vào cảnh
+                              </button>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            disabled={!selectedScene}
-                            onClick={() => assignAssetToSelectedScene(asset)}
-                            className="px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded whitespace-nowrap shrink-0"
-                          >
-                            Gán cảnh {selectedScene ? selectedScene.index + 1 : ''}
-                          </button>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2757,7 +3727,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   Xem trước Remotion Studio
                 </h2>
                 <p className="text-[11px] text-slate-500 tabular-nums">
-                  {stageDims.width}×{stageDims.height} · {fps}fps · {totalFrames} frames
+                  {stageDims.width}×{stageDims.height} · {fps}fps · {totalFrames} frames · Click vào thành phần để sửa/xóa
                 </p>
               </div>
               <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
@@ -2772,13 +3742,21 @@ export const DocumentaryStudioTab: React.FC = () => {
             </div>
 
             <div
+              data-testid="doc-preview-player-wrap"
               className={`w-full bg-slate-950 rounded-lg overflow-hidden border border-slate-800 mx-auto ${
-                aspectRatio === '9:16' ? 'max-w-[340px]' : ''
+                aspectRatio === '9:16'
+                  ? 'max-w-[340px]'
+                  : aspectRatio === '4:5'
+                    ? 'max-w-[400px]'
+                    : aspectRatio === '1:1'
+                      ? 'max-w-[440px]'
+                      : ''
               }`}
             >
               <Player
                 ref={playerRef}
                 acknowledgeRemotionLicense
+                clickToPlay={false}
                 component={DocumentaryComposition}
                 inputProps={{
                   storyboard,
@@ -2786,6 +3764,8 @@ export const DocumentaryStudioTab: React.FC = () => {
                   resolvedAssetsBySceneId,
                   audioUrl: masterAudioUrl,
                   showNarrationCaption,
+                  selectedTarget: previewSelectedTarget,
+                  onSelectTarget: handlePreviewSelectTarget,
                 }}
                 durationInFrames={totalFrames}
                 compositionWidth={stageDims.width}
@@ -2794,10 +3774,35 @@ export const DocumentaryStudioTab: React.FC = () => {
                 controls
                 style={{
                   width: '100%',
-                  aspectRatio: aspectRatio === '9:16' ? '9 / 16' : '16 / 9',
+                  aspectRatio:
+                    aspectRatio === '9:16'
+                      ? '9 / 16'
+                      : aspectRatio === '4:5'
+                        ? '4 / 5'
+                        : aspectRatio === '1:1'
+                          ? '1 / 1'
+                          : '16 / 9',
                 }}
               />
             </div>
+
+            {previewSelectedTarget &&
+              (() => {
+                const targetScene = storyboard.scenes.find(
+                  (s) => s.id === previewSelectedTarget.sceneId,
+                );
+                if (!targetScene) return null;
+                return (
+                  <DocumentaryInlinePreviewEditor
+                    scene={targetScene}
+                    target={previewSelectedTarget}
+                    onUpdateScene={handleInlineUpdateScene}
+                    onClearSceneMedia={handleClearSceneMedia}
+                    onToggleCaption={setShowNarrationCaption}
+                    onSelectTarget={setPreviewSelectedTarget}
+                  />
+                );
+              })()}
 
             {/* Scene Quick Jump Rail */}
             <div className="flex flex-wrap gap-1">
@@ -3051,11 +4056,12 @@ export const DocumentaryStudioTab: React.FC = () => {
         }}
       />
 
-      {/* Hidden file input for JSON storyboard imports */}
+      {/* Hidden file input for .zip bundle (storyboard.json + assets/) or .json storyboard imports */}
       <input
         ref={jsonFileInputRef}
         type="file"
-        accept=".json,application/json,text/plain"
+        accept=".json,.zip,application/json,application/zip,application/x-zip-compressed,text/plain"
+        data-testid="doc-zip-json-file-input"
         className="hidden"
         onChange={(e) => {
           void handleImportJsonFile(e.target.files?.[0] || null);

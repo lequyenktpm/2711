@@ -4,18 +4,28 @@ import { buildApiKeyHeaders, loadClientApiKeys } from '../utils/apiKeysStore';
 import {
   DocumentaryAspectRatio,
   DocumentaryAsset,
+  DocumentaryAssetResolveItem,
   DocumentaryScene,
   DocumentaryStoryboard,
+  getSceneOverlays,
   recalculateDocumentaryTiming,
-  validateDocumentaryStoryboard,
 } from './documentarySchema';
 import {
   DocumentarySceneSvg,
   getArchivalPhotoFrameRect,
   getDocumentaryDimensions,
+  isDenseDetailScene,
 } from '../components/documentary/DocumentarySvgTemplates';
+import {
+  ExportResolutionId,
+  RESOLUTION_OPTIONS,
+  resolveDimensionsForAspect,
+} from './mp4Config';
 import { cleanOutputTitleStem } from './outputNaming';
-import { synthesizeDesktopVoicevoxWav } from './voicevoxHelper';
+import {
+  isHttpsToHttpLoopbackBlocked,
+  synthesizeDesktopVoicevoxWav,
+} from './voicevoxHelper';
 
 export type DocumentaryPipelineStage =
   | 'idle'
@@ -200,21 +210,69 @@ export async function resolveDocumentaryAssetsApi(
   signal?: AbortSignal,
 ): Promise<{
   assetsBySceneId: Record<string, string>;
+  assetIdsBySceneId: Record<string, string>;
   assets: DocumentaryAsset[];
+  items: DocumentaryAssetResolveItem[];
 }> {
   checkAborted(signal);
   const queries = scenes
-    .filter((s) => s.templateId === 'archival-photo' || s.templateId === 'document-zoom')
-    .filter((s) => !s.archivalPhotoData?.imageUrl && !s.documentZoomData?.imageUrl)
+    .filter((s) => {
+      const existingUrl =
+        s.archivalPhotoData?.imageUrl ||
+        s.documentZoomData?.imageUrl ||
+        s.customCompositionData?.imageUrl ||
+        s.imageUrl;
+      const alreadyLocal = Boolean(existingUrl && existingUrl.startsWith('/api/documentary/asset/'));
+      if (alreadyLocal) return false;
+      const hasExplicitMediaField = Boolean(
+        s.imagePrompt ||
+          s.imageQuery ||
+          s.imageUrl ||
+          s.archivalPhotoData?.imagePrompt ||
+          s.archivalPhotoData?.imageQuery ||
+          s.archivalPhotoData?.imageUrl ||
+          s.documentZoomData?.imagePrompt ||
+          s.documentZoomData?.imageQuery ||
+          s.documentZoomData?.imageUrl ||
+          s.customCompositionData?.imagePrompt ||
+          s.customCompositionData?.imageQuery ||
+          s.customCompositionData?.imageUrl,
+      );
+      return (
+        hasExplicitMediaField ||
+        s.templateId === 'archival-photo' ||
+        s.templateId === 'document-zoom'
+      );
+    })
     .map((s) => ({
       sceneId: s.id,
-      query: s.archivalPhotoData?.imageQuery || s.visualBrief || s.title,
+      assetId:
+        s.assetId ||
+        s.archivalPhotoData?.assetId ||
+        s.documentZoomData?.assetId ||
+        s.customCompositionData?.assetId,
+      imagePrompt:
+        s.archivalPhotoData?.imagePrompt ||
+        s.documentZoomData?.imagePrompt ||
+        s.customCompositionData?.imagePrompt ||
+        s.imagePrompt,
+      query:
+        s.archivalPhotoData?.imageQuery ||
+        s.documentZoomData?.imageQuery ||
+        s.customCompositionData?.imageQuery ||
+        s.imageQuery ||
+        '',
       title: s.title,
       yearLabel: s.archivalPhotoData?.yearLabel || s.documentZoomData?.dateLabel || '',
+      imageUrl:
+        s.archivalPhotoData?.imageUrl ||
+        s.documentZoomData?.imageUrl ||
+        s.customCompositionData?.imageUrl ||
+        s.imageUrl,
     }));
 
   if (queries.length === 0) {
-    return { assetsBySceneId: {}, assets: [] };
+    return { assetsBySceneId: {}, assetIdsBySceneId: {}, assets: [], items: [] };
   }
 
   const res = await fetch('/api/documentary/resolve-assets', {
@@ -226,15 +284,19 @@ export async function resolveDocumentaryAssetsApi(
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     assetsBySceneId?: Record<string, string>;
+    assetIdsBySceneId?: Record<string, string>;
     assets?: DocumentaryAsset[];
+    items?: DocumentaryAssetResolveItem[];
     error?: string;
   };
   if (!res.ok) {
-    throw new Error(data.error || `Lỗi tìm kiếm tài nguyên ảnh (HTTP ${res.status}).`);
+    throw new Error(data.error || `Lỗi tìm kiếm tài nguyên media (HTTP ${res.status}).`);
   }
   return {
     assetsBySceneId: data.assetsBySceneId || {},
+    assetIdsBySceneId: data.assetIdsBySceneId || {},
     assets: Array.isArray(data.assets) ? data.assets : [],
+    items: Array.isArray(data.items) ? data.items : [],
   };
 }
 
@@ -243,24 +305,40 @@ export async function uploadDocumentaryAssetApi(
   signal?: AbortSignal,
 ): Promise<DocumentaryAsset> {
   checkAborted(signal);
-  const res = await fetch('/api/documentary/upload-asset', {
-    method: 'POST',
-    signal,
-    headers: {
-      'Content-Type': file.type || 'application/octet-stream',
-      'x-file-name': encodeURIComponent(file.name),
-    },
-    body: file,
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    asset?: DocumentaryAsset;
-    error?: string;
-  };
-  if (!res.ok || !data.asset) {
-    throw new Error(data.error || `Lỗi tải ảnh/video lên (HTTP ${res.status}).`);
+  const timeoutCtrl = new AbortController();
+  const onCallerAbort = () => timeoutCtrl.abort(signal?.reason);
+  if (signal) {
+    signal.addEventListener('abort', onCallerAbort, { once: true });
   }
-  return data.asset;
+  const timer = setTimeout(() => {
+    timeoutCtrl.abort(new Error(`Tải tệp "${file.name}" lên server quá thời gian (30s).`));
+  }, 30000);
+
+  try {
+    const res = await fetch('/api/documentary/upload-asset', {
+      method: 'POST',
+      signal: timeoutCtrl.signal,
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'x-file-name': encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      asset?: DocumentaryAsset;
+      error?: string;
+    };
+    if (!res.ok || !data.asset) {
+      throw new Error(data.error || `Lỗi tải ảnh/video lên (HTTP ${res.status}).`);
+    }
+    return data.asset;
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', onCallerAbort);
+    }
+  }
 }
 
 export async function synthesizeSingleSceneTtsApi(
@@ -330,8 +408,11 @@ export async function synthesizeSingleSceneTtsApi(
   if (!res.ok || !data.audioBase64) {
     const serverErr = data.error || `Lỗi tạo giọng đọc TTS (HTTP ${res.status}).`;
     if (desktopErrMsg) {
+      const hint = isHttpsToHttpLoopbackBlocked(targetVoicevoxUrl)
+        ? 'Lưu ý: Trang đang chạy qua HTTPS nên Chrome chặn gọi trực tiếp http://127.0.0.1:50021 (Private Network Access) dù bạn đã đặt CORS = all. Bạn có thể dùng URL HTTPS tunnel (ngrok/cloudflared) trỏ vào cổng 50021, chạy bản local HTTP, hoặc chuyển sang giọng Edge Neural Tiếng Nhật.'
+        : 'Gợi ý: Mở VOICEVOX → 設定 → オプション → bật CORS Policy Mode = all.';
       throw new Error(
-        `VOICEVOX Desktop (${targetVoicevoxUrl}): ${desktopErrMsg}. Fallback Server cũng lỗi: ${serverErr}. Gợi ý: Mở VOICEVOX → 設定 → オプション → bật CORS Policy Mode = all.`,
+        `VOICEVOX Desktop (${targetVoicevoxUrl}): ${desktopErrMsg}. Fallback Server cũng lỗi: ${serverErr}. ${hint}`,
       );
     }
     throw new Error(serverErr);
@@ -492,24 +573,21 @@ function renderSvgMarkupToCanvas(
   });
 }
 
-function resolveExportSize(
+export function resolveDocumentaryExportSize(
   aspectRatio: DocumentaryAspectRatio,
-  resolution: '720p' | '1080p',
+  resolution: ExportResolutionId,
 ): { width: number; height: number } {
-  if (aspectRatio === '9:16') {
-    return resolution === '1080p'
-      ? { width: 1080, height: 1920 }
-      : { width: 720, height: 1280 };
-  }
-  return resolution === '1080p'
-    ? { width: 1920, height: 1080 }
-    : { width: 1280, height: 720 };
+  const resOpt =
+    RESOLUTION_OPTIONS.find((r) => r.id === resolution) ??
+    RESOLUTION_OPTIONS.find((r) => r.id === '720p') ??
+    RESOLUTION_OPTIONS[0];
+  return resolveDimensionsForAspect(resOpt.width, resOpt.height, aspectRatio);
 }
 
 export async function renderAndVerifyDocumentaryMp4(params: {
   storyboard: DocumentaryStoryboard;
   aspectRatio: DocumentaryAspectRatio;
-  resolution: '720p' | '1080p';
+  resolution: ExportResolutionId;
   fps: number;
   resolvedAssetsBySceneId: Record<string, string>;
   audioFile: File | null;
@@ -530,7 +608,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
   } = params;
 
   checkAborted(signal);
-  const { width, height } = resolveExportSize(aspectRatio, resolution);
+  const { width, height } = resolveDocumentaryExportSize(aspectRatio, resolution);
   const stageDims = getDocumentaryDimensions(aspectRatio);
 
   onProgress({
@@ -542,22 +620,36 @@ export async function renderAndVerifyDocumentaryMp4(params: {
   // Preload all scene images as inlined data: URLs and scene videos into seekable HTMLVideoElements
   const inlinedDataUrls: Record<string, string> = {};
   const videoHandles: Record<string, { video: HTMLVideoElement; objectUrl: string }> = {};
-  const archivalCutout = getArchivalPhotoFrameRect(aspectRatio);
   const scaleX = width / stageDims.width;
   const scaleY = height / stageDims.height;
 
   for (const sc of storyboard.scenes) {
     checkAborted(signal);
+    const linkedAssetId =
+      sc.assetId ||
+      sc.archivalPhotoData?.assetId ||
+      sc.documentZoomData?.assetId ||
+      sc.customCompositionData?.assetId;
+    const assetFromRegistry =
+      linkedAssetId && Array.isArray(storyboard.assets)
+        ? storyboard.assets.find((a) => a.id === linkedAssetId)
+        : undefined;
     const rawUrl =
       resolvedAssetsBySceneId[sc.id] ||
+      (assetFromRegistry && assetFromRegistry.kind !== 'video' ? assetFromRegistry.url : undefined) ||
       sc.archivalPhotoData?.imageUrl ||
-      sc.documentZoomData?.imageUrl;
+      sc.documentZoomData?.imageUrl ||
+      sc.customCompositionData?.imageUrl ||
+      sc.imageUrl;
     if (rawUrl) {
       const dataUrl = await preloadImageAsDataUrl(rawUrl, signal);
       if (dataUrl) inlinedDataUrls[sc.id] = dataUrl;
     }
-    if (sc.videoUrl) {
-      const handle = await preloadVideoHandle(sc.videoUrl, signal);
+    const rawVideoUrl =
+      sc.videoUrl ||
+      (assetFromRegistry && assetFromRegistry.kind === 'video' ? assetFromRegistry.url : undefined);
+    if (rawVideoUrl) {
+      const handle = await preloadVideoHandle(rawVideoUrl, signal);
       if (handle) videoHandles[sc.id] = handle;
     }
   }
@@ -675,6 +767,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
             durationFrames,
             fps,
             aspectRatio,
+            language: storyboard.language,
             resolvedImageUrl: inlinedDataUrls[scene.id],
             hasVideoBackdrop,
             showNarrationCaption,
@@ -694,6 +787,11 @@ export async function renderAndVerifyDocumentaryMp4(params: {
           ctx.fillRect(0, 0, width, height);
           ctx.globalAlpha = opacity;
           if (scene.templateId === 'archival-photo') {
+            const archivalCutout = getArchivalPhotoFrameRect(
+              aspectRatio,
+              isDenseDetailScene(scene) ? 0 : getSceneOverlays(scene).length,
+              scene.layoutMode,
+            );
             drawCoverVideoFrame(
               ctx,
               vHandle.video,

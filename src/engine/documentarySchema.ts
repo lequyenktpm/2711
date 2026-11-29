@@ -1,4 +1,4 @@
-export type DocumentaryAspectRatio = '16:9' | '9:16';
+export type DocumentaryAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 
 export type DocumentaryTemplateId =
   | 'chapter-card'
@@ -6,7 +6,99 @@ export type DocumentaryTemplateId =
   | 'document-zoom'
   | 'quote-card'
   | 'timeline-comparison'
-  | 'schematic-diagram';
+  | 'schematic-diagram'
+  | 'custom-composition';
+
+export interface DocumentaryElementAnimation {
+  entrance?:
+    | 'fade'
+    | 'slide-up'
+    | 'slide-down'
+    | 'slide-left'
+    | 'slide-right'
+    | 'scale-pop'
+    | 'draw'
+    | 'none';
+  exit?: 'fade' | 'slide-down' | 'slide-up' | 'scale-out' | 'none';
+  enterAt?: number; // 0..1 normalized scene progress
+  exitAt?: number; // 0..1 normalized scene progress
+  moveX?: number;
+  moveY?: number;
+  highlightAt?: number; // 0..1 normalized pulse/highlight moment
+}
+
+export interface DocumentaryCustomPrimitive {
+  id?: string;
+  shape:
+    | 'rect'
+    | 'pill'
+    | 'circle'
+    | 'ellipse'
+    | 'line'
+    | 'arrow'
+    | 'polygon'
+    | 'text'
+    | 'badge'
+    | 'progress'
+    | 'card';
+  coordSystem?: 'percent' | 'stage';
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  r?: number;
+  rx?: number;
+  ry?: number;
+  x2?: number;
+  y2?: number;
+  points?: Array<[number, number]>;
+  fill?: string;
+  stroke?: string;
+  lineWidth?: number;
+  radius?: number;
+  opacity?: number;
+  text?: string;
+  subText?: string;
+  fontSize?: number;
+  fontWeight?: number | string;
+  fontFamily?: string;
+  align?: 'left' | 'center' | 'right';
+  maxLines?: number;
+  progressPercent?: number;
+  layerOrder?: number;
+  animation?: DocumentaryElementAnimation;
+}
+
+export interface DocumentaryFocusCallout {
+  id?: string;
+  shape?: 'circle' | 'rect' | 'arrow';
+  x: number; // 0..100 (% inside image frame)
+  y: number; // 0..100 (% inside image frame)
+  w?: number;
+  h?: number;
+  r?: number;
+  fromX?: number;
+  fromY?: number;
+  label?: string;
+  color?: string;
+  enterAt?: number;
+  exitAt?: number;
+}
+
+export interface CustomCompositionPayload {
+  heading?: string;
+  subheading?: string;
+  backgroundColor?: string;
+  accentColor?: string;
+  imagePrompt?: string;
+  imageQuery?: string;
+  imageUrl?: string;
+  assetId?: string;
+  assetPath?: string;
+  imageFit?: 'cover' | 'contain';
+  denseVisualContent?: boolean;
+  focusCallouts?: DocumentaryFocusCallout[];
+}
 
 export interface ChapterCardPayload {
   chapterNumber: string;
@@ -21,9 +113,15 @@ export interface ArchivalPhotoPayload {
   caption: string;
   yearLabel?: string;
   sourceCredit?: string;
+  imagePrompt?: string;
   imageUrl?: string;
   imageQuery?: string;
-  kenBurnsDirection?: 'zoom-in' | 'zoom-out' | 'pan-left' | 'pan-right';
+  assetId?: string;
+  assetPath?: string;
+  kenBurnsDirection?: 'none' | 'zoom-in' | 'zoom-out' | 'pan-left' | 'pan-right';
+  imageFit?: 'cover' | 'contain';
+  denseVisualContent?: boolean;
+  focusCallouts?: DocumentaryFocusCallout[];
   sepiaTone?: boolean;
 }
 
@@ -34,7 +132,14 @@ export interface DocumentZoomPayload {
   excerptLines: string[];
   highlightText: string;
   annotation?: string;
+  imagePrompt?: string;
   imageUrl?: string;
+  imageQuery?: string;
+  assetId?: string;
+  assetPath?: string;
+  imageFit?: 'cover' | 'contain';
+  denseVisualContent?: boolean;
+  focusCallouts?: DocumentaryFocusCallout[];
 }
 
 export interface QuoteCardPayload {
@@ -82,6 +187,18 @@ export interface SchematicDiagramPayload {
   edges: SchematicEdge[];
 }
 
+export type DocumentaryOverlayPlacement =
+  | 'auto'
+  | 'bottom-right'
+  | 'top-right'
+  | 'bottom-left'
+  | 'top-left'
+  | 'center-low'
+  | 'left'
+  | 'right'
+  | 'top'
+  | 'bottom';
+
 export interface DocumentaryComponentOverlay {
   variant: string;
   title: string;
@@ -90,7 +207,9 @@ export interface DocumentaryComponentOverlay {
   items?: string[];
   accentColor?: string;
   progressPercent?: number;
-  placement?: 'bottom-right' | 'top-right' | 'center-low';
+  placement?: DocumentaryOverlayPlacement;
+  layerOrder?: number;
+  animation?: DocumentaryElementAnimation;
 }
 
 export type DocumentaryLanguage = 'ja' | 'en' | 'vi' | 'zh' | 'ko' | 'fr' | 'es' | 'de';
@@ -130,6 +249,25 @@ export function normalizeDocumentaryLanguage(raw?: unknown): DocumentaryLanguage
   return 'ja';
 }
 
+export function normalizeDocumentaryAspectRatio(
+  raw?: unknown,
+  fallback: DocumentaryAspectRatio = '16:9',
+): DocumentaryAspectRatio {
+  if (raw === '16:9' || raw === '9:16' || raw === '1:1' || raw === '4:5') {
+    return raw;
+  }
+  return fallback;
+}
+
+export type DocumentarySceneLayoutMode =
+  | 'auto'
+  | 'full'
+  | 'split-left'
+  | 'split-right'
+  | 'top-bottom'
+  | 'overlay-safe'
+  | 'grid';
+
 export interface DocumentaryScene {
   id: string;
   index: number;
@@ -137,12 +275,22 @@ export interface DocumentaryScene {
   title: string;
   narration: string;
   visualBrief: string;
+  visualDescription?: string;
   estimatedDurationSec: number;
   actualAudioDurationSec?: number;
   durationSec: number;
   startSec: number;
   endSec: number;
+  layoutMode?: DocumentarySceneLayoutMode;
   videoUrl?: string;
+  imagePrompt?: string;
+  imageQuery?: string;
+  imageUrl?: string;
+  assetId?: string;
+  assetPath?: string;
+  imageFit?: 'cover' | 'contain';
+  denseVisualContent?: boolean;
+  focusCallouts?: DocumentaryFocusCallout[];
   audioBase64?: string;
   audioMimeType?: string;
   chapterData?: ChapterCardPayload;
@@ -151,19 +299,46 @@ export interface DocumentaryScene {
   quoteCardData?: QuoteCardPayload;
   timelineComparisonData?: TimelineComparisonPayload;
   schematicDiagramData?: SchematicDiagramPayload;
+  customCompositionData?: CustomCompositionPayload;
   componentOverlay?: DocumentaryComponentOverlay;
+  componentOverlays?: DocumentaryComponentOverlay[];
+  customPrimitives?: DocumentaryCustomPrimitive[];
 }
 
 export interface DocumentaryAsset {
   id: string;
   name: string;
   url: string;
+  assetPath?: string;
   kind?: 'image' | 'video';
   mimeType?: string;
-  source: 'upload' | 'wikimedia' | 'generated-plate';
+  source:
+    | 'upload'
+    | 'imagegen'
+    | 'wikimedia'
+    | 'wikipedia'
+    | 'nasa'
+    | 'openverse'
+    | 'loc'
+    | 'external-url'
+    | 'generated-plate';
   credit?: string;
   query?: string;
+  imagePrompt?: string;
   createdAt: number;
+}
+
+export interface DocumentaryAssetResolveItem {
+  sceneId: string;
+  assetId?: string;
+  title: string;
+  query: string;
+  imagePrompt?: string;
+  status: 'downloaded' | 'fallback-plate' | 'error';
+  source: string;
+  url?: string;
+  credit?: string;
+  error?: string;
 }
 
 export interface DocumentaryStoryboard {
@@ -174,6 +349,7 @@ export interface DocumentaryStoryboard {
   language: DocumentaryLanguage;
   aspectRatio: DocumentaryAspectRatio;
   totalDurationSec: number;
+  assets?: DocumentaryAsset[];
   scenes: DocumentaryScene[];
 }
 
@@ -189,7 +365,7 @@ export const DOCUMENTARY_TEMPLATE_META: Record<
   'archival-photo': {
     label: 'Archival Photo (Ken Burns)',
     shortLabel: 'Ảnh tư liệu',
-    description: 'Ảnh tư liệu lịch sử kết hợp chuyển động zoom/pan Ken Burns và chú thích.',
+    description: 'Ảnh tư liệu kết hợp chuyển động zoom/pan Ken Burns và chú thích.',
   },
   'document-zoom': {
     label: 'Document Zoom & Highlight',
@@ -211,7 +387,82 @@ export const DOCUMENTARY_TEMPLATE_META: Record<
     shortLabel: 'Sơ đồ 2D',
     description: 'Sơ đồ nguyên lý / địa chính trị 2D với luồng kết nối chuyển động.',
   },
+  'custom-composition': {
+    label: 'Custom Creative Composition',
+    shortLabel: 'Bố cục tự do',
+    description: 'Bố cục sáng tạo tự do kết hợp Bootstrap 5, Modern CSS và customPrimitives.',
+  },
 };
+
+const ANIMATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    entrance: {
+      type: 'string',
+      enum: ['fade', 'slide-up', 'slide-down', 'slide-left', 'slide-right', 'scale-pop', 'draw', 'none'],
+    },
+    exit: {
+      type: 'string',
+      enum: ['fade', 'slide-down', 'slide-up', 'scale-out', 'none'],
+    },
+    enterAt: { type: 'number', minimum: 0, maximum: 0.95 },
+    exitAt: { type: 'number', minimum: 0.05, maximum: 1 },
+    moveX: { type: 'number' },
+    moveY: { type: 'number' },
+    highlightAt: { type: 'number', minimum: 0, maximum: 1 },
+  },
+} as const;
+
+const COMPONENT_OVERLAY_SCHEMA = {
+  type: 'object',
+  required: ['variant', 'title'],
+  properties: {
+    variant: { type: 'string' },
+    title: { type: 'string' },
+    subtitle: { type: 'string' },
+    badge: { type: 'string' },
+    items: { type: 'array', items: { type: 'string' } },
+    accentColor: { type: 'string' },
+    progressPercent: { type: 'number', minimum: 0, maximum: 100 },
+    placement: {
+      type: 'string',
+      enum: [
+        'auto',
+        'bottom-right',
+        'top-right',
+        'bottom-left',
+        'top-left',
+        'center-low',
+        'left',
+        'right',
+        'top',
+        'bottom',
+      ],
+    },
+    layerOrder: { type: 'number' },
+    animation: ANIMATION_SCHEMA,
+  },
+} as const;
+
+const FOCUS_CALLOUT_SCHEMA = {
+  type: 'object',
+  required: ['x', 'y'],
+  properties: {
+    id: { type: 'string' },
+    shape: { type: 'string', enum: ['circle', 'rect', 'arrow'] },
+    x: { type: 'number', minimum: 0, maximum: 100 },
+    y: { type: 'number', minimum: 0, maximum: 100 },
+    w: { type: 'number', minimum: 2, maximum: 100 },
+    h: { type: 'number', minimum: 2, maximum: 100 },
+    r: { type: 'number', minimum: 1, maximum: 50 },
+    fromX: { type: 'number', minimum: 0, maximum: 100 },
+    fromY: { type: 'number', minimum: 0, maximum: 100 },
+    label: { type: 'string' },
+    color: { type: 'string' },
+    enterAt: { type: 'number', minimum: 0, maximum: 0.95 },
+    exitAt: { type: 'number', minimum: 0.05, maximum: 1 },
+  },
+} as const;
 
 export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
   $schema: 'http://json-schema.org/draft-07/schema#',
@@ -224,7 +475,7 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
     subtitle: { type: 'string' },
     topic: { type: 'string' },
     language: { type: 'string', enum: ['ja', 'en', 'vi', 'zh', 'ko', 'fr', 'es', 'de'] },
-    aspectRatio: { type: 'string', enum: ['16:9', '9:16'] },
+    aspectRatio: { type: 'string', enum: ['16:9', '9:16', '1:1', '4:5'] },
     scenes: {
       type: 'array',
       minItems: 1,
@@ -243,13 +494,31 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
               'quote-card',
               'timeline-comparison',
               'schematic-diagram',
+              'custom-composition',
             ],
           },
           title: { type: 'string', minLength: 1 },
           narration: { type: 'string', minLength: 3 },
           visualBrief: { type: 'string' },
+          visualDescription: { type: 'string' },
+          layoutMode: {
+            type: 'string',
+            enum: ['auto', 'full', 'split-left', 'split-right', 'top-bottom', 'overlay-safe', 'grid'],
+          },
           estimatedDurationSec: { type: 'number', minimum: 2, maximum: 300 },
           videoUrl: { type: 'string' },
+          imagePrompt: { type: 'string' },
+          imageQuery: { type: 'string' },
+          imageUrl: { type: 'string' },
+          assetId: { type: 'string' },
+          assetPath: { type: 'string' },
+          imageFit: { type: 'string', enum: ['cover', 'contain'] },
+          denseVisualContent: { type: 'boolean' },
+          focusCallouts: {
+            type: 'array',
+            maxItems: 12,
+            items: FOCUS_CALLOUT_SCHEMA,
+          },
           chapterData: {
             type: 'object',
             required: ['chapterNumber', 'eraLabel', 'title', 'subtitle'],
@@ -269,11 +538,21 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
               caption: { type: 'string' },
               yearLabel: { type: 'string' },
               sourceCredit: { type: 'string' },
+              imagePrompt: { type: 'string' },
               imageUrl: { type: 'string' },
               imageQuery: { type: 'string' },
+              assetId: { type: 'string' },
+              assetPath: { type: 'string' },
               kenBurnsDirection: {
                 type: 'string',
-                enum: ['zoom-in', 'zoom-out', 'pan-left', 'pan-right'],
+                enum: ['none', 'zoom-in', 'zoom-out', 'pan-left', 'pan-right'],
+              },
+              imageFit: { type: 'string', enum: ['cover', 'contain'] },
+              denseVisualContent: { type: 'boolean' },
+              focusCallouts: {
+                type: 'array',
+                maxItems: 12,
+                items: FOCUS_CALLOUT_SCHEMA,
               },
               sepiaTone: { type: 'boolean' },
             },
@@ -288,7 +567,18 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
               excerptLines: { type: 'array', minItems: 1, items: { type: 'string' } },
               highlightText: { type: 'string' },
               annotation: { type: 'string' },
+              imagePrompt: { type: 'string' },
               imageUrl: { type: 'string' },
+              imageQuery: { type: 'string' },
+              assetId: { type: 'string' },
+              assetPath: { type: 'string' },
+              imageFit: { type: 'string', enum: ['cover', 'contain'] },
+              denseVisualContent: { type: 'boolean' },
+              focusCallouts: {
+                type: 'array',
+                maxItems: 12,
+                items: FOCUS_CALLOUT_SCHEMA,
+              },
             },
           },
           quoteCardData: {
@@ -362,18 +652,72 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
               },
             },
           },
-          componentOverlay: {
+          customCompositionData: {
             type: 'object',
-            required: ['variant', 'title'],
             properties: {
-              variant: { type: 'string' },
-              title: { type: 'string' },
-              subtitle: { type: 'string' },
-              badge: { type: 'string' },
-              items: { type: 'array', items: { type: 'string' } },
+              heading: { type: 'string' },
+              subheading: { type: 'string' },
+              backgroundColor: { type: 'string' },
               accentColor: { type: 'string' },
-              progressPercent: { type: 'number', minimum: 0, maximum: 100 },
-              placement: { type: 'string', enum: ['bottom-right', 'top-right', 'center-low'] },
+              imagePrompt: { type: 'string' },
+              imageQuery: { type: 'string' },
+              imageUrl: { type: 'string' },
+              assetId: { type: 'string' },
+              assetPath: { type: 'string' },
+              imageFit: { type: 'string', enum: ['cover', 'contain'] },
+              denseVisualContent: { type: 'boolean' },
+              focusCallouts: {
+                type: 'array',
+                maxItems: 12,
+                items: FOCUS_CALLOUT_SCHEMA,
+              },
+            },
+          },
+          componentOverlay: COMPONENT_OVERLAY_SCHEMA,
+          componentOverlays: {
+            type: 'array',
+            maxItems: 4,
+            items: COMPONENT_OVERLAY_SCHEMA,
+          },
+          customPrimitives: {
+            type: 'array',
+            maxItems: 48,
+            items: {
+              type: 'object',
+              required: ['shape', 'x', 'y'],
+              properties: {
+                id: { type: 'string' },
+                shape: {
+                  type: 'string',
+                  enum: ['rect', 'pill', 'circle', 'ellipse', 'line', 'arrow', 'polygon', 'text', 'badge', 'progress', 'card'],
+                },
+                coordSystem: { type: 'string', enum: ['percent', 'stage'] },
+                x: { type: 'number' },
+                y: { type: 'number' },
+                w: { type: 'number' },
+                h: { type: 'number' },
+                r: { type: 'number' },
+                rx: { type: 'number' },
+                ry: { type: 'number' },
+                x2: { type: 'number' },
+                y2: { type: 'number' },
+                points: { type: 'array' },
+                fill: { type: 'string' },
+                stroke: { type: 'string' },
+                lineWidth: { type: 'number' },
+                radius: { type: 'number' },
+                opacity: { type: 'number', minimum: 0, maximum: 1 },
+                text: { type: 'string' },
+                subText: { type: 'string' },
+                fontSize: { type: 'number', minimum: 10, maximum: 160 },
+                fontWeight: { type: ['number', 'string'] },
+                fontFamily: { type: 'string' },
+                align: { type: 'string', enum: ['left', 'center', 'right'] },
+                maxLines: { type: 'number', minimum: 1, maximum: 10 },
+                progressPercent: { type: 'number', minimum: 0, maximum: 100 },
+                layerOrder: { type: 'number' },
+                animation: ANIMATION_SCHEMA,
+              },
             },
           },
         },
@@ -389,6 +733,7 @@ const VALID_TEMPLATES = new Set<DocumentaryTemplateId>([
   'quote-card',
   'timeline-comparison',
   'schematic-diagram',
+  'custom-composition',
 ]);
 
 export function estimateNarrationDurationSec(
@@ -438,6 +783,57 @@ export function recalculateDocumentaryTiming(
   };
 }
 
+function normalizeElementAnimation(raw: unknown): DocumentaryElementAnimation | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const validEntrances = new Set([
+    'fade',
+    'slide-up',
+    'slide-down',
+    'slide-left',
+    'slide-right',
+    'scale-pop',
+    'draw',
+    'none',
+  ]);
+  const validExits = new Set(['fade', 'slide-down', 'slide-up', 'scale-out', 'none']);
+  const enterAt = Number(obj.enterAt);
+  const exitAt = Number(obj.exitAt);
+  const moveX = Number(obj.moveX);
+  const moveY = Number(obj.moveY);
+  const highlightAt = Number(obj.highlightAt);
+  return {
+    entrance:
+      typeof obj.entrance === 'string' && validEntrances.has(obj.entrance)
+        ? (obj.entrance as DocumentaryElementAnimation['entrance'])
+        : 'fade',
+    exit:
+      typeof obj.exit === 'string' && validExits.has(obj.exit)
+        ? (obj.exit as DocumentaryElementAnimation['exit'])
+        : 'none',
+    enterAt: Number.isFinite(enterAt) ? Math.max(0, Math.min(0.95, enterAt)) : undefined,
+    exitAt: Number.isFinite(exitAt) ? Math.max(0.05, Math.min(1, exitAt)) : undefined,
+    moveX: Number.isFinite(moveX) ? Math.max(-200, Math.min(200, moveX)) : undefined,
+    moveY: Number.isFinite(moveY) ? Math.max(-200, Math.min(200, moveY)) : undefined,
+    highlightAt: Number.isFinite(highlightAt)
+      ? Math.max(0, Math.min(1, highlightAt))
+      : undefined,
+  };
+}
+
+const VALID_PLACEMENTS = new Set<DocumentaryOverlayPlacement>([
+  'auto',
+  'bottom-right',
+  'top-right',
+  'bottom-left',
+  'top-left',
+  'center-low',
+  'left',
+  'right',
+  'top',
+  'bottom',
+]);
+
 function normalizeComponentOverlay(
   raw: unknown,
 ): DocumentaryComponentOverlay | undefined {
@@ -446,20 +842,19 @@ function normalizeComponentOverlay(
   const variant = typeof obj.variant === 'string' ? obj.variant.trim() : '';
   const title = typeof obj.title === 'string' ? obj.title.trim() : '';
   if (!variant || !title) return undefined;
-  const placement =
-    obj.placement === 'top-right' ||
-    obj.placement === 'center-low' ||
-    obj.placement === 'bottom-right'
-      ? obj.placement
-      : 'bottom-right';
+  const placement: DocumentaryOverlayPlacement =
+    typeof obj.placement === 'string' && VALID_PLACEMENTS.has(obj.placement as DocumentaryOverlayPlacement)
+      ? (obj.placement as DocumentaryOverlayPlacement)
+      : 'auto';
   const progressRaw = Number(obj.progressPercent);
+  const layerOrderRaw = Number(obj.layerOrder);
   return {
     variant,
     title,
     subtitle: typeof obj.subtitle === 'string' && obj.subtitle.trim() ? obj.subtitle.trim() : undefined,
     badge: typeof obj.badge === 'string' && obj.badge.trim() ? obj.badge.trim() : undefined,
     items: Array.isArray(obj.items)
-      ? obj.items.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 4)
+      ? obj.items.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
       : undefined,
     accentColor:
       typeof obj.accentColor === 'string' && /^#[0-9a-f]{3,8}$/i.test(obj.accentColor.trim())
@@ -469,31 +864,381 @@ function normalizeComponentOverlay(
       ? Math.max(0, Math.min(100, Math.round(progressRaw)))
       : undefined,
     placement,
+    layerOrder: Number.isFinite(layerOrderRaw) ? Math.round(layerOrderRaw) : undefined,
+    animation: normalizeElementAnimation(obj.animation),
   };
+}
+
+const VALID_PRIMITIVE_SHAPES = new Set<DocumentaryCustomPrimitive['shape']>([
+  'rect',
+  'pill',
+  'circle',
+  'ellipse',
+  'line',
+  'arrow',
+  'polygon',
+  'text',
+  'badge',
+  'progress',
+  'card',
+]);
+
+function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: DocumentaryCustomPrimitive[] = [];
+  for (let i = 0; i < Math.min(raw.length, 48); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const shape = typeof obj.shape === 'string' ? obj.shape.trim() : '';
+    if (!VALID_PRIMITIVE_SHAPES.has(shape as DocumentaryCustomPrimitive['shape'])) continue;
+    const x = Number(obj.x);
+    const y = Number(obj.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    out.push({
+      id: str(obj.id) || `prim-${i + 1}`,
+      shape: shape as DocumentaryCustomPrimitive['shape'],
+      coordSystem: obj.coordSystem === 'stage' ? 'stage' : 'percent',
+      x,
+      y,
+      w: num(obj.w),
+      h: num(obj.h),
+      r: num(obj.r),
+      rx: num(obj.rx),
+      ry: num(obj.ry),
+      x2: num(obj.x2),
+      y2: num(obj.y2),
+      points: Array.isArray(obj.points)
+        ? obj.points
+            .filter((pt): pt is [number, number] => Array.isArray(pt) && pt.length >= 2 && Number.isFinite(Number(pt[0])) && Number.isFinite(Number(pt[1])))
+            .map((pt) => [Number(pt[0]), Number(pt[1])] as [number, number])
+        : undefined,
+      fill: str(obj.fill),
+      stroke: str(obj.stroke),
+      lineWidth: num(obj.lineWidth),
+      radius: num(obj.radius),
+      opacity: typeof obj.opacity === 'number' && Number.isFinite(obj.opacity) ? Math.max(0, Math.min(1, obj.opacity)) : undefined,
+      text: typeof obj.text === 'string' ? obj.text : undefined,
+      subText: str(obj.subText),
+      fontSize: num(obj.fontSize),
+      fontWeight:
+        typeof obj.fontWeight === 'number' || typeof obj.fontWeight === 'string'
+          ? obj.fontWeight
+          : undefined,
+      fontFamily: str(obj.fontFamily),
+      align:
+        obj.align === 'left' || obj.align === 'right' || obj.align === 'center'
+          ? obj.align
+          : undefined,
+      maxLines: num(obj.maxLines),
+      progressPercent: num(obj.progressPercent),
+      layerOrder: num(obj.layerOrder),
+      animation: normalizeElementAnimation(obj.animation),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function getSceneOverlays(scene: DocumentaryScene): DocumentaryComponentOverlay[] {
+  const list: DocumentaryComponentOverlay[] = [];
+  if (scene.componentOverlay) {
+    list.push(scene.componentOverlay);
+  }
+  if (Array.isArray(scene.componentOverlays)) {
+    for (const ov of scene.componentOverlays) {
+      if (ov && ov.variant && ov.title) {
+        list.push(ov);
+      }
+    }
+  }
+  return list.slice(0, 4);
+}
+
+export function getDocumentaryTemplateFallbackLabels(
+  language: DocumentaryLanguage = 'ja',
+): {
+  scenePrefix: string;
+  chapterLabel: (numStr: string) => string;
+  eraLabel: string;
+  archivalYearLabel: string;
+  docDateLabel: string;
+  docAnnotation: string;
+  quoteAuthor: string;
+  timelineMilestones: Array<{ label: string; detail: string }>;
+  comparisonLeftHeader: string;
+  comparisonRightHeader: string;
+  comparisonMetricHeader: string;
+  schematicLegend: string;
+  schematicNodes: [string, string, string];
+  schematicEdges: [string, string];
+  attachedMediaLabel: string;
+} {
+  if (language === 'vi') {
+    return {
+      scenePrefix: 'Cảnh',
+      chapterLabel: (numStr) => `CHƯƠNG ${numStr}`,
+      eraLabel: 'TƯ LIỆU LỊCH SỬ',
+      archivalYearLabel: 'Tư liệu lưu trữ',
+      docDateLabel: 'Hồ sơ gốc',
+      docAnnotation: 'Điểm nhấn tư liệu',
+      quoteAuthor: 'Tư liệu lịch sử',
+      timelineMilestones: [
+        { label: 'Giai đoạn 1', detail: 'Khởi phát sự kiện' },
+        { label: 'Giai đoạn 2', detail: 'Bước ngoặt chuyển biến' },
+        { label: 'Giai đoạn 3', detail: 'Hệ quả dài hạn' },
+      ],
+      comparisonLeftHeader: 'TRƯỚC ĐÂY',
+      comparisonRightHeader: 'SAU BIẾN ĐỔI',
+      comparisonMetricHeader: 'TIÊU CHÍ',
+      schematicLegend: 'Sơ đồ cơ chế tương tác',
+      schematicNodes: ['Nguồn lực', 'Trung tâm', 'Tác động'],
+      schematicEdges: ['Thúc đẩy', 'Lan tỏa'],
+      attachedMediaLabel: 'Tư liệu đính kèm',
+    };
+  }
+  if (language === 'ja') {
+    return {
+      scenePrefix: 'シーン',
+      chapterLabel: (numStr) => `第${numStr}章`,
+      eraLabel: '歴史アーカイブ',
+      archivalYearLabel: '資料記録',
+      docDateLabel: '原資料',
+      docAnnotation: '資料の注目点',
+      quoteAuthor: '歴史資料',
+      timelineMilestones: [
+        { label: '第1段階', detail: '事象の発端' },
+        { label: '第2段階', detail: '重要な転換点' },
+        { label: '第3段階', detail: '長期的な影響' },
+      ],
+      comparisonLeftHeader: '従来',
+      comparisonRightHeader: '変化後',
+      comparisonMetricHeader: '比較項目',
+      schematicLegend: '相互作用メカニズム図',
+      schematicNodes: ['要因', '中核', '影響'],
+      schematicEdges: ['推進', '波及'],
+      attachedMediaLabel: '添付資料',
+    };
+  }
+  if (language === 'zh') {
+    return {
+      scenePrefix: '第',
+      chapterLabel: (numStr) => `第${numStr}章`,
+      eraLabel: '历史档案',
+      archivalYearLabel: '档案记录',
+      docDateLabel: '原始档案',
+      docAnnotation: '关键批注',
+      quoteAuthor: '历史文献',
+      timelineMilestones: [
+        { label: '阶段 1', detail: '事件开端' },
+        { label: '阶段 2', detail: '关键转折' },
+        { label: '阶段 3', detail: '深远影响' },
+      ],
+      comparisonLeftHeader: '此前',
+      comparisonRightHeader: '转变后',
+      comparisonMetricHeader: '对比项',
+      schematicLegend: '机制关联图',
+      schematicNodes: ['输入', '核心', '结果'],
+      schematicEdges: ['驱动', '影响'],
+      attachedMediaLabel: '附加素材',
+    };
+  }
+  if (language === 'ko') {
+    return {
+      scenePrefix: '장면',
+      chapterLabel: (numStr) => `제${numStr}장`,
+      eraLabel: '역사 기록',
+      archivalYearLabel: '기록 자료',
+      docDateLabel: '원본 기록',
+      docAnnotation: '핵심 주석',
+      quoteAuthor: '역사 문헌',
+      timelineMilestones: [
+        { label: '1단계', detail: '발단' },
+        { label: '2단계', detail: '전환점' },
+        { label: '3단계', detail: '장기적 영향' },
+      ],
+      comparisonLeftHeader: '이전',
+      comparisonRightHeader: '변화 후',
+      comparisonMetricHeader: '항목',
+      schematicLegend: '상호작용 도식',
+      schematicNodes: ['요인', '핵심', '결과'],
+      schematicEdges: ['촉진', '확산'],
+      attachedMediaLabel: '첨부 자료',
+    };
+  }
+  return {
+    scenePrefix: 'Scene',
+    chapterLabel: (numStr) => `CHAPTER ${numStr}`,
+    eraLabel: 'HISTORICAL ARCHIVE',
+    archivalYearLabel: 'Archival Record',
+    docDateLabel: 'Primary Record',
+    docAnnotation: 'Key Highlight',
+    quoteAuthor: 'Historical Record',
+    timelineMilestones: [
+      { label: 'Phase 1', detail: 'Origin' },
+      { label: 'Phase 2', detail: 'Turning Point' },
+      { label: 'Phase 3', detail: 'Long-Term Impact' },
+    ],
+    comparisonLeftHeader: 'BEFORE',
+    comparisonRightHeader: 'AFTER',
+    comparisonMetricHeader: 'CRITERIA',
+    schematicLegend: 'System Interaction Diagram',
+    schematicNodes: ['Input', 'Core Hub', 'Outcome'],
+    schematicEdges: ['Drives', 'Produces'],
+    attachedMediaLabel: 'Attached Media',
+  };
+}
+
+function normalizeFocusCallouts(raw: unknown): DocumentaryFocusCallout[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: DocumentaryFocusCallout[] = [];
+  for (let i = 0; i < Math.min(raw.length, 12); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const x = Number(obj.x);
+    const y = Number(obj.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const shape =
+      obj.shape === 'rect' || obj.shape === 'arrow' || obj.shape === 'circle'
+        ? obj.shape
+        : 'circle';
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    out.push({
+      id: str(obj.id) || `callout-${i + 1}`,
+      shape,
+      x: Math.max(0, Math.min(100, x)),
+      y: Math.max(0, Math.min(100, y)),
+      w: num(obj.w),
+      h: num(obj.h),
+      r: num(obj.r),
+      fromX: num(obj.fromX),
+      fromY: num(obj.fromY),
+      label: str(obj.label),
+      color: str(obj.color),
+      enterAt: num(obj.enterAt),
+      exitAt: num(obj.exitAt),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function ensureTemplatePayloadDefaults(
   scene: Partial<DocumentaryScene>,
   index: number,
+  language: DocumentaryLanguage = 'ja',
 ): DocumentaryScene {
+  const L = getDocumentaryTemplateFallbackLabels(language);
   const templateId: DocumentaryTemplateId = VALID_TEMPLATES.has(
     scene.templateId as DocumentaryTemplateId,
   )
     ? (scene.templateId as DocumentaryTemplateId)
     : 'chapter-card';
-  const title = String(scene.title || `Cảnh ${index + 1}`).trim();
+  const title = String(scene.title || `${L.scenePrefix} ${index + 1}`).trim();
   const narration = String(scene.narration || '').trim();
+  const singleOverlay = normalizeComponentOverlay(scene.componentOverlay);
+  const multiOverlays = Array.isArray(scene.componentOverlays)
+    ? scene.componentOverlays
+        .map((ov) => normalizeComponentOverlay(ov))
+        .filter((ov): ov is DocumentaryComponentOverlay => Boolean(ov))
+        .slice(0, 4)
+    : undefined;
+
+  const rawAny = scene as Record<string, unknown>;
+  const pickStr = (...vals: unknown[]): string | undefined => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const archRaw = scene.archivalPhotoData as (ArchivalPhotoPayload & Record<string, unknown>) | undefined;
+  const docRaw = scene.documentZoomData as (DocumentZoomPayload & Record<string, unknown>) | undefined;
+  const customRaw = scene.customCompositionData as (CustomCompositionPayload & Record<string, unknown>) | undefined;
+
+  const resolvedVisualDesc = pickStr(
+    scene.visualDescription,
+    rawAny.visual_description,
+    scene.visualBrief,
+  );
+  const resolvedImagePrompt = pickStr(
+    scene.imagePrompt,
+    rawAny.image_prompt,
+    archRaw?.imagePrompt,
+    archRaw?.image_prompt,
+    docRaw?.imagePrompt,
+    docRaw?.image_prompt,
+    customRaw?.imagePrompt,
+    customRaw?.image_prompt,
+  );
+  const resolvedImageQuery = pickStr(
+    scene.imageQuery,
+    rawAny.image_query,
+    rawAny.searchQuery,
+    archRaw?.imageQuery,
+    archRaw?.image_query,
+    docRaw?.imageQuery,
+    docRaw?.image_query,
+    customRaw?.imageQuery,
+    customRaw?.image_query,
+  );
+  const resolvedAssetId = pickStr(
+    scene.assetId,
+    rawAny.asset_id,
+    archRaw?.assetId,
+    archRaw?.asset_id,
+    docRaw?.assetId,
+    docRaw?.asset_id,
+    customRaw?.assetId,
+    customRaw?.asset_id,
+  );
+  const resolvedAssetPath = pickStr(
+    scene.assetPath,
+    rawAny.asset_path,
+    archRaw?.assetPath,
+    archRaw?.asset_path,
+    docRaw?.assetPath,
+    docRaw?.asset_path,
+    customRaw?.assetPath,
+    customRaw?.asset_path,
+  );
+
+  const resolvedCallouts =
+    normalizeFocusCallouts(scene.focusCallouts) ||
+    normalizeFocusCallouts(archRaw?.focusCallouts) ||
+    normalizeFocusCallouts(docRaw?.focusCallouts) ||
+    normalizeFocusCallouts(customRaw?.focusCallouts);
+  const resolvedDenseVisual = Boolean(
+    scene.denseVisualContent ||
+      archRaw?.denseVisualContent ||
+      docRaw?.denseVisualContent ||
+      customRaw?.denseVisualContent ||
+      (resolvedCallouts && resolvedCallouts.length > 0),
+  );
+  const resolvedImageFit: 'cover' | 'contain' | undefined =
+    scene.imageFit === 'contain' ||
+    archRaw?.imageFit === 'contain' ||
+    docRaw?.imageFit === 'contain' ||
+    customRaw?.imageFit === 'contain' ||
+    resolvedDenseVisual
+      ? 'contain'
+      : scene.imageFit === 'cover' || archRaw?.imageFit === 'cover'
+        ? 'cover'
+        : undefined;
+
   const base: DocumentaryScene = {
     id: String(scene.id || `doc-scene-${index + 1}`).trim(),
     index,
     templateId,
     title,
     narration,
-    visualBrief: String(scene.visualBrief || title).trim(),
+    visualBrief: pickStr(scene.visualBrief, resolvedVisualDesc) || title,
+    ...(resolvedVisualDesc ? { visualDescription: resolvedVisualDesc } : {}),
     estimatedDurationSec:
       typeof scene.estimatedDurationSec === 'number' && Number.isFinite(scene.estimatedDurationSec)
         ? scene.estimatedDurationSec
-        : estimateNarrationDurationSec(narration),
+        : estimateNarrationDurationSec(narration, language),
     actualAudioDurationSec:
       typeof scene.actualAudioDurationSec === 'number' && scene.actualAudioDurationSec > 0
         ? scene.actualAudioDurationSec
@@ -501,25 +1246,67 @@ export function ensureTemplatePayloadDefaults(
     durationSec:
       typeof scene.durationSec === 'number' && scene.durationSec > 0
         ? scene.durationSec
-        : estimateNarrationDurationSec(narration),
+        : estimateNarrationDurationSec(narration, language),
     startSec: typeof scene.startSec === 'number' ? scene.startSec : 0,
     endSec: typeof scene.endSec === 'number' ? scene.endSec : 5,
+    layoutMode: scene.layoutMode,
     videoUrl: typeof scene.videoUrl === 'string' && scene.videoUrl.trim() ? scene.videoUrl.trim() : undefined,
+    imagePrompt: resolvedImagePrompt,
+    imageQuery: resolvedImageQuery,
+    imageUrl: typeof scene.imageUrl === 'string' && scene.imageUrl.trim() ? scene.imageUrl.trim() : undefined,
+    assetId: resolvedAssetId,
+    assetPath: resolvedAssetPath,
+    ...(resolvedImageFit ? { imageFit: resolvedImageFit } : {}),
+    ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
+    ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
     audioBase64: typeof scene.audioBase64 === 'string' ? scene.audioBase64 : undefined,
     audioMimeType: typeof scene.audioMimeType === 'string' ? scene.audioMimeType : undefined,
     chapterData: scene.chapterData,
-    archivalPhotoData: scene.archivalPhotoData,
-    documentZoomData: scene.documentZoomData,
+    archivalPhotoData: scene.archivalPhotoData
+      ? {
+          ...scene.archivalPhotoData,
+          ...(resolvedImagePrompt && !scene.archivalPhotoData.imagePrompt ? { imagePrompt: resolvedImagePrompt } : {}),
+          ...(resolvedImageQuery && !scene.archivalPhotoData.imageQuery ? { imageQuery: resolvedImageQuery } : {}),
+          ...(resolvedAssetId && !scene.archivalPhotoData.assetId ? { assetId: resolvedAssetId } : {}),
+          ...(resolvedAssetPath && !scene.archivalPhotoData.assetPath ? { assetPath: resolvedAssetPath } : {}),
+          ...(resolvedDenseVisual ? { denseVisualContent: true, kenBurnsDirection: 'none' as const, imageFit: 'contain' as const } : {}),
+          ...(resolvedCallouts && !scene.archivalPhotoData.focusCallouts ? { focusCallouts: resolvedCallouts } : {}),
+        }
+      : undefined,
+    documentZoomData: scene.documentZoomData
+      ? {
+          ...scene.documentZoomData,
+          ...(resolvedImagePrompt && !scene.documentZoomData.imagePrompt ? { imagePrompt: resolvedImagePrompt } : {}),
+          ...(resolvedImageQuery && !scene.documentZoomData.imageQuery ? { imageQuery: resolvedImageQuery } : {}),
+          ...(resolvedAssetId && !scene.documentZoomData.assetId ? { assetId: resolvedAssetId } : {}),
+          ...(resolvedAssetPath && !scene.documentZoomData.assetPath ? { assetPath: resolvedAssetPath } : {}),
+          ...(resolvedDenseVisual ? { denseVisualContent: true, imageFit: 'contain' as const } : {}),
+          ...(resolvedCallouts && !scene.documentZoomData.focusCallouts ? { focusCallouts: resolvedCallouts } : {}),
+        }
+      : undefined,
     quoteCardData: scene.quoteCardData,
     timelineComparisonData: scene.timelineComparisonData,
     schematicDiagramData: scene.schematicDiagramData,
-    componentOverlay: normalizeComponentOverlay(scene.componentOverlay),
+    customCompositionData: scene.customCompositionData
+      ? {
+          ...scene.customCompositionData,
+          ...(resolvedImagePrompt && !scene.customCompositionData.imagePrompt ? { imagePrompt: resolvedImagePrompt } : {}),
+          ...(resolvedImageQuery && !scene.customCompositionData.imageQuery ? { imageQuery: resolvedImageQuery } : {}),
+          ...(resolvedAssetId && !scene.customCompositionData.assetId ? { assetId: resolvedAssetId } : {}),
+          ...(resolvedAssetPath && !scene.customCompositionData.assetPath ? { assetPath: resolvedAssetPath } : {}),
+          ...(resolvedDenseVisual ? { denseVisualContent: true, imageFit: 'contain' as const } : {}),
+          ...(resolvedCallouts && !scene.customCompositionData.focusCallouts ? { focusCallouts: resolvedCallouts } : {}),
+        }
+      : undefined,
+    componentOverlay: singleOverlay,
+    componentOverlays: multiOverlays && multiOverlays.length > 0 ? multiOverlays : undefined,
+    customPrimitives: normalizeCustomPrimitives(scene.customPrimitives),
   };
 
   if (templateId === 'chapter-card' && !base.chapterData) {
     base.chapterData = {
-      chapterNumber: `CHƯƠNG ${String(index + 1).padStart(2, '0')}`,
-      eraLabel: 'Bối cảnh lịch sử',
+      chapterNumber: L.chapterLabel(String(index + 1).padStart(2, '0')),
+      eraLabel: L.eraLabel,
       title,
       subtitle: narration.slice(0, 120),
     };
@@ -528,30 +1315,46 @@ export function ensureTemplatePayloadDefaults(
     base.archivalPhotoData = {
       title,
       caption: narration.slice(0, 140),
-      yearLabel: 'Tư liệu lưu trữ',
-      kenBurnsDirection: 'zoom-in',
-      sepiaTone: true,
+      yearLabel: L.archivalYearLabel,
+      imagePrompt: base.imagePrompt,
+      imageQuery: base.imageQuery,
+      imageUrl: base.imageUrl,
+      assetId: base.assetId,
+      assetPath: base.assetPath,
+      kenBurnsDirection: resolvedDenseVisual ? 'none' : 'zoom-in',
+      ...(resolvedImageFit ? { imageFit: resolvedImageFit } : {}),
+      ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
+      ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
+      sepiaTone: !resolvedDenseVisual,
     };
   }
   if (templateId === 'document-zoom' && !base.documentZoomData) {
     const sentences = narration
-      .split(/(?<=[.!?])\s+/)
+      .split(/(?<=[.!?。！？])\s*/)
       .map((s) => s.trim())
       .filter(Boolean);
     const lines = sentences.length > 0 ? sentences.slice(0, 4) : [narration];
     base.documentZoomData = {
       documentTitle: title,
       archiveRef: `ARC-${100 + index}`,
-      dateLabel: 'Hồ sơ gốc',
+      dateLabel: L.docDateLabel,
       excerptLines: lines,
       highlightText: lines[0] || title,
-      annotation: 'Điểm nhấn tư liệu',
+      annotation: L.docAnnotation,
+      imagePrompt: base.imagePrompt,
+      imageUrl: base.imageUrl,
+      imageQuery: base.imageQuery,
+      assetId: base.assetId,
+      assetPath: base.assetPath,
+      ...(resolvedImageFit ? { imageFit: resolvedImageFit } : {}),
+      ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
+      ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
     };
   }
   if (templateId === 'quote-card' && !base.quoteCardData) {
     base.quoteCardData = {
       quote: narration.slice(0, 180),
-      author: 'Tư liệu lịch sử',
+      author: L.quoteAuthor,
       roleOrContext: title,
     };
   }
@@ -559,30 +1362,69 @@ export function ensureTemplatePayloadDefaults(
     base.timelineComparisonData = {
       mode: 'timeline',
       heading: title,
-      items: [
-        { label: 'Giai đoạn 1', detail: 'Khởi phát sự kiện' },
-        { label: 'Giai đoạn 2', detail: 'Bước ngoặt chuyển biến' },
-        { label: 'Giai đoạn 3', detail: 'Hệ quả dài hạn' },
-      ],
+      items: L.timelineMilestones,
     };
   }
   if (templateId === 'schematic-diagram' && !base.schematicDiagramData) {
     base.schematicDiagramData = {
       heading: title,
-      legendLabel: 'Sơ đồ cơ chế tương tác',
+      legendLabel: L.schematicLegend,
       nodes: [
-        { id: 'n1', label: 'Nguồn lực', x: 20, y: 50, kind: 'secondary' },
-        { id: 'n2', label: 'Trung tâm', x: 50, y: 45, kind: 'hub' },
-        { id: 'n3', label: 'Tác động', x: 80, y: 50, kind: 'primary' },
+        { id: 'n1', label: L.schematicNodes[0], x: 20, y: 50, kind: 'secondary' },
+        { id: 'n2', label: L.schematicNodes[1], x: 50, y: 45, kind: 'hub' },
+        { id: 'n3', label: L.schematicNodes[2], x: 80, y: 50, kind: 'primary' },
       ],
       edges: [
-        { from: 'n1', to: 'n2', label: 'Thúc đẩy', animated: true },
-        { from: 'n2', to: 'n3', label: 'Lan tỏa', animated: true },
+        { from: 'n1', to: 'n2', label: L.schematicEdges[0], animated: true },
+        { from: 'n2', to: 'n3', label: L.schematicEdges[1], animated: true },
       ],
+    };
+  }
+  if (templateId === 'custom-composition' && !base.customCompositionData) {
+    base.customCompositionData = {
+      heading: title,
+      subheading: base.visualBrief,
+      accentColor: '#38BDF8',
+      imagePrompt: base.imagePrompt,
+      imageQuery: base.imageQuery,
+      imageUrl: base.imageUrl,
+      assetId: base.assetId,
+      ...(resolvedImageFit ? { imageFit: resolvedImageFit } : {}),
+      ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
+      ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
     };
   }
 
   return base;
+}
+
+const DISALLOWED_CODE_PATTERN =
+  /(<script[\s>]|React\.createElement\s*\(|dangerouslySetInnerHTML|new\s+Function\s*\(|\beval\s*\(|import\s+React\s+from\s+['"]react['"]|export\s+default\s+function)/i;
+
+function scanForDisallowedCode(value: unknown, pathLabel: string, errors: string[]): void {
+  if (typeof value === 'string') {
+    if (DISALLOWED_CODE_PATTERN.test(value)) {
+      errors.push(
+        `${pathLabel}: Không được chèn mã React hoặc JavaScript tùy ý vào Storyboard JSON. Hãy dùng cấu trúc customPrimitives / componentOverlays.`,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      scanForDisallowedCode(value[i], `${pathLabel}[${i}]`, errors);
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'jsx' || k === 'reactCode' || k === 'sourceCode' || k === 'jsCode') {
+        errors.push(`${pathLabel}.${k}: Trường mã nguồn React/JS không được phép.`);
+        continue;
+      }
+      scanForDisallowedCode(v, `${pathLabel}.${k}`, errors);
+    }
+  }
 }
 
 export interface StoryboardValidationResult {
@@ -600,6 +1442,8 @@ export function validateDocumentaryStoryboard(
     return { valid: false, errors: ['Storyboard JSON phải là một object hợp lệ.'] };
   }
 
+  scanForDisallowedCode(raw, '$', errors);
+
   const obj = raw as Record<string, unknown>;
   if (typeof obj.title !== 'string' || obj.title.trim().length < 2) {
     errors.push('$.title: phải là chuỗi không rỗng (>= 2 ký tự).');
@@ -609,10 +1453,10 @@ export function validateDocumentaryStoryboard(
   }
 
   const language: DocumentaryLanguage = normalizeDocumentaryLanguage(obj.language);
-  const aspectRatio: DocumentaryAspectRatio =
-    obj.aspectRatio === '9:16' || obj.aspectRatio === '16:9'
-      ? obj.aspectRatio
-      : fallbackAspectRatio;
+  const aspectRatio: DocumentaryAspectRatio = normalizeDocumentaryAspectRatio(
+    obj.aspectRatio,
+    fallbackAspectRatio,
+  );
 
   const rawScenes = Array.isArray(obj.scenes) ? obj.scenes : [];
   const normalizedScenes: DocumentaryScene[] = [];
@@ -632,7 +1476,7 @@ export function validateDocumentaryStoryboard(
       !VALID_TEMPLATES.has(s.templateId as DocumentaryTemplateId)
     ) {
       errors.push(
-        `${prefix}.templateId: "${String(s.templateId)}" không thuộc 6 mẫu hợp lệ.`,
+        `${prefix}.templateId: "${String(s.templateId)}" không thuộc các mẫu hợp lệ (6 mẫu chuẩn hoặc "custom-composition").`,
       );
     }
     if (typeof s.title !== 'string' || !s.title.trim()) {
@@ -660,9 +1504,20 @@ export function validateDocumentaryStoryboard(
         errors.push(`${prefix}.documentZoomData.excerptLines: cần tối thiểu 1 dòng trích đoạn.`);
       }
     }
+    if (s.templateId === 'custom-composition') {
+      const hasPrimitives = Array.isArray(s.customPrimitives) && s.customPrimitives.length > 0;
+      const hasOverlays =
+        Boolean(s.componentOverlay) ||
+        (Array.isArray(s.componentOverlays) && s.componentOverlays.length > 0);
+      if (!hasPrimitives && !hasOverlays) {
+        errors.push(
+          `${prefix}: mẫu "custom-composition" cần ít nhất customPrimitives hoặc componentOverlays/componentOverlay.`,
+        );
+      }
+    }
 
     normalizedScenes.push(
-      ensureTemplatePayloadDefaults(s as Partial<DocumentaryScene>, idx),
+      ensureTemplatePayloadDefaults(s as Partial<DocumentaryScene>, idx, language),
     );
   });
 
@@ -670,7 +1525,101 @@ export function validateDocumentaryStoryboard(
     return { valid: false, errors };
   }
 
-  const timed = recalculateDocumentaryTiming(normalizedScenes, language);
+  const normalizedAssets: DocumentaryAsset[] | undefined = Array.isArray(obj.assets)
+    ? obj.assets
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object' && !Array.isArray(a)))
+        .filter((a) => {
+          const hasId = typeof a.id === 'string' && a.id.trim().length > 0;
+          const hasLoc =
+            (typeof a.url === 'string' && a.url.trim().length > 0) ||
+            (typeof a.assetPath === 'string' && a.assetPath.trim().length > 0) ||
+            (typeof a.asset_path === 'string' && a.asset_path.trim().length > 0);
+          return hasId && hasLoc;
+        })
+        .map((a) => {
+          const ap =
+            typeof a.assetPath === 'string' && a.assetPath.trim()
+              ? a.assetPath.trim()
+              : typeof a.asset_path === 'string' && a.asset_path.trim()
+                ? a.asset_path.trim()
+                : undefined;
+          const url = typeof a.url === 'string' && a.url.trim() ? a.url.trim() : ap || '';
+          return {
+            id: String(a.id).trim(),
+            name: typeof a.name === 'string' && a.name.trim() ? a.name.trim() : String(a.id).trim(),
+            url,
+            ...(ap ? { assetPath: ap } : {}),
+            kind: a.kind === 'video' ? ('video' as const) : ('image' as const),
+            mimeType: typeof a.mimeType === 'string' ? a.mimeType : undefined,
+            source: (typeof a.source === 'string' ? a.source : 'upload') as DocumentaryAsset['source'],
+            credit: typeof a.credit === 'string' ? a.credit : undefined,
+            query:
+              typeof a.query === 'string'
+                ? a.query
+                : typeof a.imageQuery === 'string'
+                  ? a.imageQuery
+                  : undefined,
+            imagePrompt:
+              typeof a.imagePrompt === 'string'
+                ? a.imagePrompt
+                : typeof a.image_prompt === 'string'
+                  ? a.image_prompt
+                  : undefined,
+            createdAt: typeof a.createdAt === 'number' ? a.createdAt : Date.now(),
+          };
+        })
+    : undefined;
+
+  // Auto-resolve asset links from storyboard.assets by assetId or assetPath
+  const assetLinkedScenes =
+    normalizedAssets && normalizedAssets.length > 0
+      ? normalizedScenes.map((sc) => {
+          const matched =
+            (sc.assetId && normalizedAssets.find((a) => a.id === sc.assetId)) ||
+            (sc.assetPath &&
+              normalizedAssets.find(
+                (a) => a.assetPath === sc.assetPath || a.url === sc.assetPath,
+              ));
+          if (!matched) return sc;
+          const usableUrl =
+            matched.url &&
+            (matched.url.startsWith('/api/') ||
+              matched.url.startsWith('http://') ||
+              matched.url.startsWith('https://') ||
+              matched.url.startsWith('data:'))
+              ? matched.url
+              : sc.imageUrl;
+          return {
+            ...sc,
+            assetId: matched.id,
+            ...(matched.assetPath && !sc.assetPath ? { assetPath: matched.assetPath } : {}),
+            ...(usableUrl && !sc.imageUrl ? { imageUrl: usableUrl } : {}),
+            archivalPhotoData: sc.archivalPhotoData
+              ? {
+                  ...sc.archivalPhotoData,
+                  assetId: matched.id,
+                  ...(usableUrl && !sc.archivalPhotoData.imageUrl ? { imageUrl: usableUrl } : {}),
+                }
+              : undefined,
+            documentZoomData: sc.documentZoomData
+              ? {
+                  ...sc.documentZoomData,
+                  assetId: matched.id,
+                  ...(usableUrl && !sc.documentZoomData.imageUrl ? { imageUrl: usableUrl } : {}),
+                }
+              : undefined,
+            customCompositionData: sc.customCompositionData
+              ? {
+                  ...sc.customCompositionData,
+                  assetId: matched.id,
+                  ...(usableUrl && !sc.customCompositionData.imageUrl ? { imageUrl: usableUrl } : {}),
+                }
+              : undefined,
+          };
+        })
+      : normalizedScenes;
+
+  const timed = recalculateDocumentaryTiming(assetLinkedScenes, language);
   return {
     valid: true,
     errors: [],
@@ -682,6 +1631,7 @@ export function validateDocumentaryStoryboard(
       language,
       aspectRatio,
       totalDurationSec: timed.totalDurationSec,
+      ...(normalizedAssets && normalizedAssets.length > 0 ? { assets: normalizedAssets } : {}),
       scenes: timed.scenes,
     },
   };
@@ -714,12 +1664,17 @@ export function createStarterDocumentaryStoryboard(
       narration:
         '木星・土星・天王星・海王星が一方向に並ぶ希少な軌道配置を利用し、重力アシストによって探査機は加速を続けました。',
       visualBrief: 'Voyager spacecraft launch Titan IIIE Centaur rocket NASA',
+      imagePrompt:
+        'Documentary archival photograph style of a 1977 Titan IIIE Centaur rocket launching at Cape Canaveral launchpad, warm sunlit exhaust plume billowing over coastal scrubland, authentic Kodak 35mm film grain, crisp telephoto framing, no text, no watermarks',
+      imageQuery: 'Voyager 1 launch Titan IIIE Centaur NASA',
       estimatedDurationSec: 8.0,
       archivalPhotoData: {
         title: 'ボイジャー1号 打ち上げ記録',
         caption: '1977年9月5日、ケープカナベラル空軍基地から星間空間への旅が始まる',
         yearLabel: '1977年',
         sourceCredit: 'NASA / JPL Archival Record',
+        imagePrompt:
+          'Documentary archival photograph style of a 1977 Titan IIIE Centaur rocket launching at Cape Canaveral launchpad, warm sunlit exhaust plume billowing over coastal scrubland, authentic Kodak 35mm film grain, crisp telephoto framing, no text, no watermarks',
         imageQuery: 'Voyager 1 launch Titan IIIE Centaur NASA',
         kenBurnsDirection: 'zoom-in',
         sepiaTone: false,
@@ -732,6 +1687,9 @@ export function createStarterDocumentaryStoryboard(
       narration:
         'ボイジャーには地球の自然音、音楽、そして55言語の挨拶を収めた銅製のゴールデンレコードが搭載されました。',
       visualBrief: 'Voyager Golden Record technical folio highlighting interstellar message',
+      imagePrompt:
+        'Macro studio photograph of the gold-plated copper Voyager Golden Record cover resting on dark archival velvet, warm directional museum spotlight revealing engraved geometric scientific markings, shallow depth of field, no text overlays, no watermarks',
+      imageQuery: 'Voyager Golden Record NASA',
       estimatedDurationSec: 8.5,
       documentZoomData: {
         documentTitle: 'NASA 計画資料 — ゴールデンレコード仕様書',
@@ -745,6 +1703,9 @@ export function createStarterDocumentaryStoryboard(
         ],
         highlightText: '太陽系から見た地球の位置を示す14個のパルサー地図を刻印し、',
         annotation: 'カール・セーガン率いる委員会が人類の記録を編纂',
+        imagePrompt:
+          'Macro studio photograph of the gold-plated copper Voyager Golden Record cover resting on dark archival velvet, warm directional museum spotlight revealing engraved geometric scientific markings, shallow depth of field, no text overlays, no watermarks',
+        imageQuery: 'Voyager Golden Record NASA',
       },
     },
     {

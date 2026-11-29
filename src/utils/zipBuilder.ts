@@ -104,30 +104,78 @@ export function buildZipArchive(files: Record<string, string | Uint8Array>): Uin
   return out;
 }
 
-async function inflateDeflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
+async function inflateDeflateRaw(compressed: Uint8Array, entryName = ''): Promise<Uint8Array> {
+  if (compressed.byteLength === 0) {
+    return new Uint8Array(0);
+  }
+
   if (typeof DecompressionStream !== 'undefined') {
     const ds = new DecompressionStream('deflate-raw');
     const writer = ds.writable.getWriter();
-    await writer.write(new Uint8Array(compressed));
-    await writer.close();
     const reader = ds.readable.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        total += value.length;
+
+    // Drain ds.readable concurrently while writing so TransformStream backpressure
+    // NEVER deadlocks when decompressed payloads exceed 16KB–64KB (e.g., real images).
+    const readAllPromise = (async (): Promise<Uint8Array> => {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          total += value.length;
+        }
       }
+      const merged = new Uint8Array(total);
+      let pos = 0;
+      for (const c of chunks) {
+        merged.set(c, pos);
+        pos += c.length;
+      }
+      return merged;
+    })();
+
+    const writeAllPromise = (async (): Promise<void> => {
+      try {
+        const CHUNK_SIZE = 65536;
+        for (let off = 0; off < compressed.byteLength; off += CHUNK_SIZE) {
+          const chunk = new Uint8Array(
+            compressed.subarray(off, Math.min(compressed.byteLength, off + CHUNK_SIZE)),
+          );
+          await writer.write(chunk);
+        }
+        await writer.close();
+      } catch (err) {
+        try {
+          await writer.abort(err);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    })();
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [merged] = await Promise.race([
+        Promise.all([readAllPromise, writeAllPromise]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void reader.cancel().catch(() => {});
+            void writer.abort().catch(() => {});
+            reject(
+              new Error(
+                `Giải nén tệp "${entryName || 'zip entry'}" quá thời gian (20s). File ZIP có thể bị lỗi.`,
+              ),
+            );
+          }, 20000);
+        }),
+      ]);
+      return merged;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    const merged = new Uint8Array(total);
-    let pos = 0;
-    for (const c of chunks) {
-      merged.set(c, pos);
-      pos += c.length;
-    }
-    return merged;
   }
 
   // Fallback for Node runtimes without Web DecompressionStream
@@ -170,11 +218,14 @@ export async function extractFilesFromZipArchive(
     fallbackCompressedSize?: number,
     fallbackMethod?: number,
   ): Promise<{ name: string; data: Uint8Array } | null> => {
-    if (localOffset + 30 > bytes.length) return null;
+    if (localOffset < 0 || localOffset + 30 > bytes.length) return null;
     if (view.getUint32(localOffset, true) !== 0x04034b50) return null;
     const method = fallbackMethod ?? view.getUint16(localOffset + 8, true);
     const localCompSize = view.getUint32(localOffset + 18, true);
-    const compSize = localCompSize > 0 ? localCompSize : fallbackCompressedSize ?? 0;
+    const compSize =
+      fallbackCompressedSize !== undefined && fallbackCompressedSize >= 0
+        ? fallbackCompressedSize
+        : localCompSize;
     const nameLen = view.getUint16(localOffset + 26, true);
     const extraLen = view.getUint16(localOffset + 28, true);
     const nameStart = localOffset + 30;
@@ -191,7 +242,7 @@ export async function extractFilesFromZipArchive(
       return { name: rawName, data: new Uint8Array(slice) };
     }
     if (method === 8) {
-      const inflated = await inflateDeflateRaw(slice);
+      const inflated = await inflateDeflateRaw(slice, rawName);
       return { name: rawName, data: inflated };
     }
     throw new Error(`Không hỗ trợ thuật toán nén ZIP method=${method} cho tệp ${rawName}`);
@@ -200,35 +251,47 @@ export async function extractFilesFromZipArchive(
   if (eocdPos >= 0) {
     const totalEntries = view.getUint16(eocdPos + 10, true);
     const centralOffset = view.getUint32(eocdPos + 16, true);
-    let cursor = centralOffset;
-    for (let i = 0; i < totalEntries && cursor + 46 <= bytes.length; i++) {
-      if (view.getUint32(cursor, true) !== 0x02014b50) break;
-      const method = view.getUint16(cursor + 10, true);
-      const compSize = view.getUint32(cursor + 20, true);
-      const nameLen = view.getUint16(cursor + 28, true);
-      const extraLen = view.getUint16(cursor + 30, true);
-      const commentLen = view.getUint16(cursor + 32, true);
-      const localHeaderOffset = view.getUint32(cursor + 42, true);
-      const entry = await readEntryAtLocalHeader(localHeaderOffset, compSize, method);
-      if (entry) {
-        result[entry.name] = entry.data;
+    if (centralOffset < bytes.length) {
+      let cursor = centralOffset;
+      for (let i = 0; i < totalEntries && cursor + 46 <= bytes.length; i++) {
+        if (view.getUint32(cursor, true) !== 0x02014b50) break;
+        const method = view.getUint16(cursor + 10, true);
+        const compSize = view.getUint32(cursor + 20, true);
+        const nameLen = view.getUint16(cursor + 28, true);
+        const extraLen = view.getUint16(cursor + 30, true);
+        const commentLen = view.getUint16(cursor + 32, true);
+        const localHeaderOffset = view.getUint32(cursor + 42, true);
+        const entry = await readEntryAtLocalHeader(localHeaderOffset, compSize, method);
+        if (entry) {
+          result[entry.name] = entry.data;
+        }
+        const step = 46 + nameLen + extraLen + commentLen;
+        if (step <= 0) break;
+        cursor += step;
       }
-      cursor += 46 + nameLen + extraLen + commentLen;
+      if (Object.keys(result).length > 0) {
+        return result;
+      }
     }
-    return result;
   }
 
   // Sequential local-header scan fallback
   let offset = 0;
   while (offset + 30 <= bytes.length && view.getUint32(offset, true) === 0x04034b50) {
+    const flags = view.getUint16(offset + 6, true);
     const compSize = view.getUint32(offset + 18, true);
     const nameLen = view.getUint16(offset + 26, true);
     const extraLen = view.getUint16(offset + 28, true);
+    if ((flags & 0x08) !== 0 && compSize === 0) {
+      break;
+    }
     const entry = await readEntryAtLocalHeader(offset);
     if (entry) {
       result[entry.name] = entry.data;
     }
-    offset += 30 + nameLen + extraLen + compSize;
+    const step = 30 + nameLen + extraLen + compSize;
+    if (step <= 0) break;
+    offset += step;
   }
 
   return result;
