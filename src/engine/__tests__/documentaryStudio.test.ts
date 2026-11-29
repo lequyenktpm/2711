@@ -20,12 +20,15 @@ import {
 } from '../documentaryPromptBuilder.ts';
 import {
   computeSceneLayoutRegions,
+  DocumentaryOutroSvg,
   DocumentarySceneSvg,
+  DocumentaryWatermarkSvg,
   getDocumentaryDimensions,
   getDocumentZoomSafeLayout,
   SceneRegionRect,
   wrapSvgLines,
 } from '../../components/documentary/DocumentarySvgTemplates.tsx';
+import { computeDocumentaryTotalFrames } from '../../components/documentary/DocumentaryComposition.tsx';
 import { RESOLUTION_OPTIONS } from '../mp4Config.ts';
 import { resolveDocumentaryExportSize } from '../documentaryExporter.ts';
 import {
@@ -248,7 +251,10 @@ test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic dir
   assert.ok(autoLongPrompt.includes('<<<AUTONOMOUS_TOPIC_DIRECTIVE>>>'));
   assert.ok(autoLongPrompt.includes('"language": "ja"'));
   assert.ok(autoLongPrompt.includes('60 minutes'));
-  assert.ok(autoLongPrompt.includes('Health, daily-life habits'));
+  assert.ok(
+    autoLongPrompt.includes('merely suggestive orientation examples') ||
+      autoLongPrompt.includes('NOT mandatory categories'),
+  );
   assert.ok(autoLongPrompt.includes('STRICT FACTUAL INTEGRITY'));
   assert.ok(autoLongPrompt.includes('STORY DICTATES LENGTH & STRUCTURE'));
   assert.ok(autoLongPrompt.includes('STORY-FIRST'));
@@ -1304,6 +1310,169 @@ test('importDocumentaryZipEntries imports PPTX + presentation.json slides + asse
   assert.ok(svg.includes('Cấu trúc Lục Lạp'));
   assert.ok(svg.includes('Thylakoid'));
 });
+
+test('PPTX native slide SVG renders image primitives, solid light background, explicit line breaks, and honors textColor', () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const slideScene = {
+    ...starter.scenes[0],
+    id: 'pptx-fidelity-test',
+    templateId: 'custom-composition' as const,
+    customCompositionData: {
+      pptxNativeSlide: true,
+      backgroundColor: '#FFFFFF',
+    },
+    customPrimitives: [
+      {
+        shape: 'image' as const,
+        x: 52,
+        y: 12,
+        w: 42,
+        h: 72,
+        imageUrl: '/api/documentary/asset/slide-photo.png',
+        imageFit: 'contain' as const,
+      },
+      {
+        shape: 'text' as const,
+        x: 6,
+        y: 14,
+        w: 42,
+        h: 24,
+        text: 'Dòng 1 tiêu đề\nDòng 2 chi tiết',
+        textColor: '#1E293B',
+        fontSize: 28,
+        fontWeight: 'bold' as const,
+      },
+    ],
+  };
+
+  const lines = wrapSvgLines('Alpha\nBeta Gamma', 40);
+  assert.equal(lines[0], 'Alpha');
+  assert.equal(lines[1], 'Beta Gamma');
+
+  const svg = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: slideScene,
+      localFrame: 30,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+    }),
+  );
+
+  assert.ok(svg.includes('#FFFFFF'), 'Light PPTX slide background #FFFFFF must be preserved');
+  assert.ok(!svg.includes('#090D16'), 'Dark documentary gradient fallback must not override PPTX slide');
+  assert.ok(svg.includes('<image'), 'Image primitive must render <image> element');
+  assert.ok(svg.includes('/api/documentary/asset/slide-photo.png'));
+  assert.ok(svg.includes('#1E293B'), 'Custom textColor must be preserved');
+  assert.ok(svg.includes('Dòng 1 tiêu đề'));
+  assert.ok(svg.includes('Dòng 2 chi tiết'));
+});
+
+test('Documentary Watermark, Outro SVG & total frame calculation match config', () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const baseFrames = computeDocumentaryTotalFrames(starter, 30);
+  const wmOutro = {
+    watermarkEnabled: true,
+    watermarkText: '@MyDocChannel',
+    watermarkCorner: 'top-right' as const,
+    watermarkOpacity: 0.8,
+    outroSeconds: 4,
+    outroLine1: 'Cảm ơn đã xem!',
+    outroLine2: 'Theo dõi kênh để xem thêm',
+  };
+  const withOutroFrames = computeDocumentaryTotalFrames(starter, 30, wmOutro);
+  assert.equal(withOutroFrames - baseFrames, 120);
+
+  const wmSvg = renderToStaticMarkup(
+    React.createElement(DocumentaryWatermarkSvg, {
+      aspectRatio: '16:9',
+      config: wmOutro,
+    }),
+  );
+  assert.ok(wmSvg.includes('@MyDocChannel'));
+
+  const outroSvg = renderToStaticMarkup(
+    React.createElement(DocumentaryOutroSvg, {
+      aspectRatio: '16:9',
+      localFrame: 45,
+      durationFrames: 120,
+      config: wmOutro,
+    }),
+  );
+  assert.ok(outroSvg.includes('Cảm ơn đã xem!'));
+  assert.ok(outroSvg.includes('Theo dõi kênh để xem thêm'));
+});
+
+test('Root main component supports dragging/moving and scaling via mainFrameTransform', () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const sc = starter.scenes[0];
+
+  const movedPatch = moveTargetByDeltaPercent(sc, { kind: 'main', sceneId: sc.id }, 12, -8);
+  assert.ok(movedPatch?.mainFrameTransform);
+  assert.equal(movedPatch!.mainFrameTransform!.offsetX, 12);
+  assert.equal(movedPatch!.mainFrameTransform!.offsetY, -8);
+  const movedScene = { ...sc, ...movedPatch! };
+
+  const scaledPatch = resizeOrScaleTarget(movedScene, { kind: 'main', sceneId: sc.id }, 0.25);
+  assert.ok(scaledPatch?.mainFrameTransform);
+  assert.equal(scaledPatch!.mainFrameTransform!.scale, 1.25);
+  const scaledScene = { ...movedScene, ...scaledPatch! };
+
+  const svg = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: scaledScene,
+      localFrame: 20,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+    }),
+  );
+  assert.ok(svg.includes('translate(') && svg.includes('scale(1.250)'));
+});
+
+test('autoIllustrateStoryboardScenes supports forceRegenerate & cycleSeed when manual regeneration is clicked', () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const firstPass = autoIllustrateStoryboardScenes(starter, {
+    targetSceneIds: new Set([starter.scenes[0].id]),
+    forceRegenerate: true,
+    cycleSeed: 1,
+  });
+  assert.ok(firstPass.updatedSceneIds.includes(starter.scenes[0].id));
+  const prim1 = firstPass.storyboard.scenes[0].customPrimitives;
+  assert.ok(prim1 && prim1.length >= 2);
+
+  const secondPass = autoIllustrateStoryboardScenes(firstPass.storyboard, {
+    targetSceneIds: new Set([starter.scenes[0].id]),
+    forceRegenerate: true,
+    cycleSeed: 2,
+  });
+  assert.ok(secondPass.updatedSceneIds.includes(starter.scenes[0].id));
+  assert.notEqual(
+    JSON.stringify(secondPass.storyboard.scenes[0].customPrimitives),
+    JSON.stringify(prim1),
+  );
+});
+
+test('buildPowerPointJsonVideoPrompt strictly forbids extra files to save tokens and encourages broad non-formal internet imagery', () => {
+  const prompt = buildPowerPointJsonVideoPrompt({
+    topicOrSource: 'Lịch sử máy ảnh kỹ thuật số',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 3,
+  });
+  assert.ok(prompt.includes('STRICT ZERO EXTRA FILES') && prompt.includes('SAVE TOKENS'));
+  assert.ok(prompt.includes('Do NOT bloat the ZIP') || prompt.includes('Do **NOT** create unnecessary extra files'));
+  assert.ok(prompt.includes('DO NOT restrict searches to official'));
+
+  const autoPrompt = buildPowerPointJsonVideoPrompt({
+    topicOrSource: '',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 3,
+  });
+  assert.ok(autoPrompt.includes('merely suggestive orientation examples') || autoPrompt.includes('NOT strict limits'));
+});
+
 
 
 

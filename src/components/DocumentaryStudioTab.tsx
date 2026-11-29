@@ -113,9 +113,21 @@ import {
   importDocumentaryZipEntries,
   resolveExistingAssetsForStoryboard,
 } from '../engine/documentaryZipImporter';
+import { WatermarkCorner, WatermarkOutroConfig } from '../engine/types';
 import { downloadTextAsPlainFile } from '../utils/safeFileDownload';
 import { playExportCompleteSound } from '../utils/soundEffects';
+import { loadPersistedSettings, updatePersistedSettings } from '../utils/studioSettingsStore';
 import { extractFilesFromZipArchive } from '../utils/zipBuilder';
+
+const DEFAULT_DOC_WATERMARK_OUTRO: WatermarkOutroConfig = {
+  watermarkEnabled: false,
+  watermarkText: '@DocumentaryStudio',
+  watermarkCorner: 'bottom-right',
+  watermarkOpacity: 0.65,
+  outroSeconds: 0,
+  outroLine1: 'Cảm ơn bạn đã theo dõi!',
+  outroLine2: 'Đăng ký kênh để xem thêm nhiều nội dung hữu ích',
+};
 
 const STAGE_ORDER: Array<{ id: DocumentaryPipelineStage; label: string }> = [
   { id: 'scripting', label: '1. Kiểm tra Storyboard JSON' },
@@ -168,7 +180,16 @@ export const DocumentaryStudioTab: React.FC = () => {
   const [fullscreenEditorOpen, setFullscreenEditorOpen] = useState<boolean>(false);
   const [fullscreenInitialFrame, setFullscreenInitialFrame] = useState<number>(15);
   const [isAutoIllustrating, setIsAutoIllustrating] = useState<boolean>(false);
+  const autoIllustrateCycleRef = useRef<number>(0);
   const uploadTargetSceneIdRef = useRef<string | null>(null);
+  const [watermarkOutro, setWatermarkOutro] = useState<WatermarkOutroConfig>(() => ({
+    ...DEFAULT_DOC_WATERMARK_OUTRO,
+    ...(loadPersistedSettings().documentary?.watermarkOutro || {}),
+  }));
+  const handleChangeWatermarkOutro = useCallback((next: WatermarkOutroConfig) => {
+    setWatermarkOutro(next);
+    updatePersistedSettings({ documentary: { watermarkOutro: next } });
+  }, []);
 
   // Direct AI JSON generation from topic/source state
   const [isGeneratingAiJson, setIsGeneratingAiJson] = useState<boolean>(false);
@@ -203,6 +224,8 @@ export const DocumentaryStudioTab: React.FC = () => {
   // Web AI Strict Prompt + JSON output state
   const [promptMode, setPromptMode] = useState<'storyboard-json' | 'pptx-json-video'>('storyboard-json');
   const [linkedPptxFile, setLinkedPptxFile] = useState<{ fileName: string; bytes: Uint8Array } | null>(null);
+  const [isConvertingPptx, setIsConvertingPptx] = useState<boolean>(false);
+  const [pptxConvertNotice, setPptxConvertNotice] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
   const [copiedPptxPrompt, setCopiedPptxPrompt] = useState<boolean>(false);
   const [copiedRepairPrompt, setCopiedRepairPrompt] = useState<boolean>(false);
@@ -440,8 +463,8 @@ export const DocumentaryStudioTab: React.FC = () => {
 
   const stageDims = useMemo(() => getDocumentaryDimensions(aspectRatio), [aspectRatio]);
   const totalFrames = useMemo(
-    () => computeDocumentaryTotalFrames(storyboard, fps),
-    [storyboard, fps],
+    () => computeDocumentaryTotalFrames(storyboard, fps, watermarkOutro),
+    [storyboard, fps, watermarkOutro],
   );
 
   const replaceMasterAudio = useCallback((base64: string, mimeType: string, title: string) => {
@@ -897,6 +920,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         resolvedAssetsBySceneId: workingAssetMap,
         audioFile: workingAudioFile,
         showNarrationCaption,
+        watermarkOutro,
         onProgress: (info) => {
           currentStage = info.stage;
           const overall = 0.6 + info.progress * 0.4;
@@ -1107,6 +1131,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         resolvedAssetsBySceneId,
         audioFile: workingAudioFile,
         showNarrationCaption,
+        watermarkOutro,
         onProgress: (info) => {
           setPipeline({
             stage: info.stage,
@@ -1800,12 +1825,14 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
   };
 
-  // Real "Dùng minh họa tự động": retry internet search with broadened keywords, then synthesize vector components for any remaining scenes
+  // Real "Tự minh họa": retry broadened Internet photo search (Wikimedia/Wikipedia/NASA/Openverse/LOC) + synthesize/cycle SVG vector cards, charts, progress bars & overlays
   const handleAutoIllustrateMissing = async (singleSceneId?: string) => {
     if (!storyboard || storyboard.scenes.length === 0) return;
     setIsAutoIllustrating(true);
     setPipelineError(null);
     setMediaActionNotice(null);
+    autoIllustrateCycleRef.current += 1;
+    const cycleSeed = autoIllustrateCycleRef.current;
 
     try {
       const targetIds = new Set<string>();
@@ -1826,11 +1853,19 @@ export const DocumentaryStudioTab: React.FC = () => {
             targetIds.add(sc.id);
           }
         }
+        // If user clicked manually and every scene already had media/graphics, still cycle selected scene (or all scenes) instead of doing nothing
+        if (targetIds.size === 0) {
+          if (selectedScene?.id) {
+            targetIds.add(selectedScene.id);
+          } else {
+            for (const sc of storyboard.scenes) targetIds.add(sc.id);
+          }
+        }
       }
 
       if (targetIds.size === 0) {
         setMediaReportItems([]);
-        setMediaActionNotice('Các cảnh hiện tại đã có ảnh hoặc minh họa đầy đủ.');
+        setMediaActionNotice('Chưa có cảnh nào để tạo minh họa.');
         return;
       }
 
@@ -1872,7 +1907,8 @@ export const DocumentaryStudioTab: React.FC = () => {
         .slice(0, 6)
         .map((sc) => {
           const altQueries = buildExpandedImageQueries(sc, workingBoard.title);
-          const broadenedQuery = altQueries[1] || altQueries[0] || sc.title;
+          const queryIdx = cycleSeed % Math.max(1, altQueries.length);
+          const broadenedQuery = altQueries[queryIdx] || altQueries[1] || altQueries[0] || sc.title;
           return {
             ...sc,
             imageQuery: broadenedQuery,
@@ -1919,10 +1955,12 @@ export const DocumentaryStudioTab: React.FC = () => {
         }
       }
 
-      // Step 2: Synthesize rich interactive vector primitives & overlays for target scenes (and enrich newly found photos)
+      // Step 2: Synthesize/regenerate interactive vector primitives & overlays (forced so clicking always shows visual update)
       const illustrated = autoIllustrateStoryboardScenes(workingBoard, {
         targetSceneIds: targetIds,
         resolvedAssetsBySceneId: workingMap,
+        forceRegenerate: true,
+        cycleSeed,
       });
 
       workingMap = illustrated.cleanedAssetsBySceneId;
@@ -1933,14 +1971,12 @@ export const DocumentaryStudioTab: React.FC = () => {
       const synthesizedCount = illustrated.updatedSceneIds.filter((id) => !downloadedIds.has(id)).length;
       const summaryMsg =
         downloadedFromSearch > 0 && synthesizedCount > 0
-          ? `Đã tìm được ${downloadedFromSearch} ảnh liên quan trên internet & tạo bộ minh họa vector sinh động cho ${synthesizedCount} cảnh.`
+          ? `Tự minh họa (lần #${cycleSeed}): tìm được ${downloadedFromSearch} ảnh Internet & tạo bộ đồ họa vector SVG (thẻ tóm tắt, số liệu, mũi tên) cho ${synthesizedCount} cảnh.`
           : downloadedFromSearch > 0
-            ? `Đã tìm được ${downloadedFromSearch} ảnh liên quan trên internet & bổ sung thẻ minh họa trực quan.`
-            : `Đã tự tạo thành phần minh họa vector & đồ họa trực quan cho ${illustrated.updatedSceneIds.length} cảnh (có thể bấm "Sửa toàn màn hình" để chỉnh tiếp).`;
+            ? `Tự minh họa (lần #${cycleSeed}): tìm được ${downloadedFromSearch} ảnh Internet (Wikimedia/Wikipedia/NASA/Openverse/LOC) & bổ sung thẻ đồ họa vector.`
+            : `Tự minh họa (lần #${cycleSeed}): đã tổng hợp lại ${illustrated.updatedSceneIds.length} cảnh bằng đồ họa vector SVG & thẻ Bootstrap/CSS (dựa trên tiêu đề & lời bình; bấm lại để đổi kiểu hoặc bấm "Sửa toàn màn hình" để tinh chỉnh).`;
       setMediaActionNotice(summaryMsg);
-      if (singleSceneId) {
-        setSceneStatusMsg(summaryMsg);
-      }
+      setSceneStatusMsg(summaryMsg);
     } finally {
       setIsAutoIllustrating(false);
     }
@@ -1982,11 +2018,15 @@ export const DocumentaryStudioTab: React.FC = () => {
     if (!file) return;
     setPipelineError(null);
     setMediaActionNotice(null);
-    const isZip =
-      file.name.toLowerCase().endsWith('.zip') ||
-      file.type.toLowerCase().includes('zip');
+    setPptxConvertNotice(null);
+    const lowerName = file.name.toLowerCase();
+    const isZipOrPptx =
+      lowerName.endsWith('.zip') ||
+      lowerName.endsWith('.pptx') ||
+      file.type.toLowerCase().includes('zip') ||
+      file.type.toLowerCase().includes('presentation');
 
-    if (isZip) {
+    if (isZipOrPptx) {
       setIsImportingZip(true);
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -1994,6 +2034,8 @@ export const DocumentaryStudioTab: React.FC = () => {
         const imported = await importDocumentaryZipEntries(entries, {
           fallbackAspectRatio: aspectRatio,
           uploadMediaFile: uploadDocumentaryAssetApi,
+          fileName: lowerName.endsWith('.pptx') ? file.name : undefined,
+          rawArchiveBytes: lowerName.endsWith('.pptx') ? bytes : undefined,
         });
 
         setJsonValidationOk(true);
@@ -2023,7 +2065,9 @@ export const DocumentaryStudioTab: React.FC = () => {
 
         const pptxNote = imported.pptxEntry ? ` · kèm PowerPoint (${imported.pptxEntry.fileName})` : '';
         const audioNote = imported.audioEntry ? ` · kèm Audio (${imported.audioEntry.fileName})` : '';
-        const summary = `Đã nhập gói ZIP (${imported.storyboardEntryName}): ${imported.storyboard.scenes.length} slide/cảnh${pptxNote}${audioNote} · giải nén ${imported.uploadedAssets.length} tệp & tự khớp ${imported.matchedCount} cảnh.`;
+        const summary = lowerName.endsWith('.pptx')
+          ? `Đã nhập trực tiếp file PowerPoint (${file.name}): ${imported.storyboard.scenes.length} slide · trích xuất ${imported.uploadedAssets.length} ảnh/media.`
+          : `Đã nhập gói ZIP (${imported.storyboardEntryName}): ${imported.storyboard.scenes.length} slide/cảnh${pptxNote}${audioNote} · giải nén ${imported.uploadedAssets.length} tệp & tự khớp ${imported.matchedCount} cảnh.`;
         setJsonApplyNotice(summary);
         setMediaActionNotice(
           imported.missingMediaItems.length > 0
@@ -2035,7 +2079,7 @@ export const DocumentaryStudioTab: React.FC = () => {
           void autoDownloadMissingMediaForBoard(imported.storyboard, imported.resolvedUrlsBySceneId);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Lỗi giải nén gói .zip storyboard.';
+        const msg = err instanceof Error ? err.message : 'Lỗi giải nén gói .zip / .pptx storyboard.';
         setJsonValidationOk(false);
         setJsonValidationErrors([msg]);
         setPipelineError(msg);
@@ -2066,6 +2110,75 @@ export const DocumentaryStudioTab: React.FC = () => {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const handleConvertLinkedPptxToSlides = async () => {
+    if (!linkedPptxFile) return;
+    setIsConvertingPptx(true);
+    setPptxConvertNotice(null);
+    try {
+      const res = await fetch('/api/documentary/convert-pptx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: new Blob([new Uint8Array(linkedPptxFile.bytes)], {
+          type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        available?: boolean;
+        reason?: string;
+        error?: string;
+        slides?: Array<{ slideIndex: number; asset: DocumentaryAsset }>;
+      };
+
+      if (!res.ok || !data.ok || !data.slides || data.slides.length === 0) {
+        setPptxConvertNotice(
+          data.reason ||
+            data.error ||
+            'Chưa thể chuyển đổi trực tiếp .pptx trên server này. Hãy xuất .pptx → .mp4 từ PowerPoint rồi upload video vào từng cảnh hoặc đóng gói slide-*.mp4 trong file .zip.',
+        );
+        return;
+      }
+
+      const newAssets = data.slides.map((s) => s.asset);
+      setAssets((prev) => [...newAssets, ...prev]);
+      const urlMap: Record<string, string> = {};
+      updateStoryboardTimed((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((sc, idx) => {
+          const slideRes = data.slides!.find((s) => s.slideIndex === idx);
+          if (!slideRes) return sc;
+          urlMap[sc.id] = slideRes.asset.url;
+          return {
+            ...sc,
+            imageUrl: slideRes.asset.url,
+            assetId: slideRes.asset.id,
+            imageFit: 'contain',
+            denseVisualContent: true,
+            customPrimitives: undefined,
+            customCompositionData: {
+              ...(sc.customCompositionData || {}),
+              imageUrl: slideRes.asset.url,
+              assetId: slideRes.asset.id,
+              imageFit: 'contain',
+              denseVisualContent: true,
+              pptxNativeSlide: false,
+            },
+          };
+        }),
+      }));
+      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...urlMap }));
+      setPptxConvertNotice(
+        `Đã render chuẩn ${data.slides.length} slide từ PowerPoint (.pptx) bằng LibreOffice & gắn vào các cảnh!`,
+      );
+    } catch (err) {
+      setPptxConvertNotice(
+        err instanceof Error ? err.message : 'Lỗi kết nối khi chuyển đổi .pptx.',
+      );
+    } finally {
+      setIsConvertingPptx(false);
+    }
   };
 
   const handleResetStarter = () => {
@@ -2187,7 +2300,7 @@ export const DocumentaryStudioTab: React.FC = () => {
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <label className="block text-xs font-medium text-slate-700">
-                  Chủ đề, bài viết hoặc tư liệu gốc (để trống nếu muốn AI Web tự chọn đề tài học thuật)
+                  Chủ đề, bài viết hoặc tư liệu gốc (tự do mọi chủ đề — hoặc để trống để AI tự đề xuất)
                 </label>
                 <button
                   type="button"
@@ -2203,7 +2316,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                 value={topicInput}
                 onChange={(e) => setTopicInput(e.target.value)}
                 data-testid="doc-topic-textarea"
-                placeholder="Nhập chủ đề (vũ trụ, tiểu sử nhân vật, khoa học, kinh tế, văn hóa...) hoặc ĐỂ TRỐNG để AI tự chọn 1 kiến thức có thật, sâu sắc & giàu giá trị học hỏi."
+                placeholder="Nhập bất kỳ chủ đề nào bạn muốn (gợi ý mở: khoa học, công nghệ, lịch sử, đời sống, tài chính, nghệ thuật, kỹ năng... — không giới hạn) hoặc ĐỂ TRỐNG để AI tự chọn 1 đề tài thú vị."
                 className="w-full px-3 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500"
               />
               {(showGeminiKeyPrompt || aiGenerateError) && (
@@ -2551,7 +2664,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   disabled={isImportingZip || isRunningPipeline}
                   onClick={() => jsonFileInputRef.current?.click()}
                   data-testid="doc-import-zip-json-btn"
-                  title="Nhập gói .zip (storyboard.json + thư mục assets/) hoặc file .json từ Web AI"
+                  title="Nhập gói .zip (storyboard.json + assets/), file PowerPoint (.pptx) hoặc file .json từ Web AI"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   {isImportingZip ? (
@@ -2559,7 +2672,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   ) : (
                     <Upload className="w-3.5 h-3.5" />
                   )}
-                  <span>{isImportingZip ? 'Đang giải nén ZIP...' : 'Nhập .zip / .json'}</span>
+                  <span>{isImportingZip ? 'Đang giải nén...' : 'Nhập .zip / .pptx / .json'}</span>
                 </button>
 
                 <button
@@ -2627,19 +2740,41 @@ export const DocumentaryStudioTab: React.FC = () => {
               </div>
 
               {linkedPptxFile && (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2">
-                  <span>
-                    Đã liên kết PowerPoint: <strong className="font-mono">{linkedPptxFile.fileName}</strong> — Preview đang hiển thị từng slide và bạn có thể chỉnh sửa component, khoanh vùng hoặc render Audio + MP4 trực tiếp.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleDownloadLinkedPptx}
-                    data-testid="doc-download-linked-pptx-btn"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-sky-900 bg-white hover:bg-sky-100 border border-sky-300 rounded-md whitespace-nowrap shrink-0"
-                  >
-                    <Download className="w-3 h-3" />
-                    <span>Tải lại .pptx</span>
-                  </button>
+                <div className="space-y-2 text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0">
+                      Đã liên kết PowerPoint: <strong className="font-mono">{linkedPptxFile.fileName}</strong> — đang dựng lại bố cục từng slide bằng bộ đọc OOXML. Nếu cần giữ 100% animation/hiệu ứng gốc của PowerPoint, hãy dùng nút chuyển LibreOffice (khi chạy trên máy có LibreOffice) hoặc xuất <strong className="font-mono">.pptx → .mp4</strong> từ PowerPoint rồi upload/đính kèm <span className="font-mono">slide-*.mp4</span> vào từng cảnh.
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isConvertingPptx}
+                        onClick={() => void handleConvertLinkedPptxToSlides()}
+                        data-testid="doc-convert-pptx-btn"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-sky-700 hover:bg-sky-800 disabled:opacity-50 rounded-md whitespace-nowrap"
+                      >
+                        {isConvertingPptx ? <Loader2 className="w-3 h-3 animate-spin" /> : <Film className="w-3 h-3" />}
+                        <span>{isConvertingPptx ? 'Đang chuyển PPTX...' : 'Render slide chuẩn (LibreOffice)'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadLinkedPptx}
+                        data-testid="doc-download-linked-pptx-btn"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-sky-900 bg-white hover:bg-sky-100 border border-sky-300 rounded-md whitespace-nowrap"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Tải lại .pptx</span>
+                      </button>
+                    </div>
+                  </div>
+                  {pptxConvertNotice && (
+                    <div
+                      data-testid="doc-pptx-convert-notice"
+                      className="text-[11px] bg-white/90 border border-sky-300 text-sky-950 rounded px-2.5 py-1.5"
+                    >
+                      {pptxConvertNotice}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2783,10 +2918,154 @@ export const DocumentaryStudioTab: React.FC = () => {
 
               <p className="text-[11px] text-slate-500">
                 1. <strong className="text-slate-700">Copy Prompt</strong> (AI viết storyboard + tạo ảnh lưu <span className="font-mono">assets/</span> hoặc xuất prompt/từ khóa) → 2.{' '}
-                <strong className="text-slate-700">Nhập .zip / .json</strong> hoặc <strong className="text-slate-700">Dán JSON</strong> (hệ thống tự đọc <span className="font-mono">assetId</span>/<span className="font-mono">assetPath</span> &amp; tự khớp ảnh) → 3.{' '}
+                <strong className="text-slate-700">Nhập .zip / .pptx / .json</strong> hoặc <strong className="text-slate-700">Dán JSON</strong> (hệ thống tự đọc <span className="font-mono">assetId</span>/<span className="font-mono">assetPath</span> &amp; tự khớp ảnh) → 3.{' '}
                 <strong className="text-slate-700">Download Media / Upload bổ sung</strong> nếu còn thiếu → 4.{' '}
                 <strong className="text-slate-700">Tạo video tự động</strong> (Remotion render).
               </p>
+            </div>
+          </section>
+
+          {/* Watermark & Outro Configuration (Synced with Preview & MP4 Export) */}
+          <section
+            data-testid="doc-watermark-outro-section"
+            className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-900">
+                Watermark &amp; Outro (Tùy chọn)
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="doc-watermark-enabled-checkbox"
+                  checked={watermarkOutro.watermarkEnabled}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkEnabled: e.target.checked,
+                    })
+                  }
+                  className="rounded border-slate-300 text-amber-600"
+                />
+                <span>Bật Watermark xuyên suốt video</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">
+                  Nội dung Watermark
+                </label>
+                <input
+                  type="text"
+                  disabled={!watermarkOutro.watermarkEnabled}
+                  data-testid="doc-watermark-text-input"
+                  value={watermarkOutro.watermarkText}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkText: e.target.value,
+                    })
+                  }
+                  placeholder="@DocumentaryStudio"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Góc đặt</label>
+                <select
+                  disabled={!watermarkOutro.watermarkEnabled}
+                  data-testid="doc-watermark-corner-select"
+                  value={watermarkOutro.watermarkCorner}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkCorner: e.target.value as WatermarkCorner,
+                    })
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg disabled:opacity-50"
+                >
+                  <option value="bottom-right">Dưới phải</option>
+                  <option value="bottom-left">Dưới trái</option>
+                  <option value="top-right">Trên phải</option>
+                  <option value="top-left">Trên trái</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">
+                  Độ mờ / Opacity ({Math.round(watermarkOutro.watermarkOpacity * 100)}%)
+                </label>
+                <input
+                  type="range"
+                  disabled={!watermarkOutro.watermarkEnabled}
+                  min={0.15}
+                  max={1}
+                  step={0.05}
+                  value={watermarkOutro.watermarkOpacity}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkOpacity: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-amber-600 mt-1.5 disabled:opacity-50"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Outro dòng 1</label>
+                <input
+                  type="text"
+                  data-testid="doc-outro-line1-input"
+                  value={watermarkOutro.outroLine1}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      outroLine1: e.target.value,
+                    })
+                  }
+                  placeholder="Cảm ơn bạn đã theo dõi!"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Outro dòng 2</label>
+                <input
+                  type="text"
+                  data-testid="doc-outro-line2-input"
+                  value={watermarkOutro.outroLine2}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      outroLine2: e.target.value,
+                    })
+                  }
+                  placeholder="Đăng ký kênh để xem thêm"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">
+                  Thời lượng Outro ({watermarkOutro.outroSeconds}s)
+                </label>
+                <input
+                  type="range"
+                  data-testid="doc-outro-seconds-range"
+                  min={0}
+                  max={8}
+                  step={0.5}
+                  value={watermarkOutro.outroSeconds}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      outroSeconds: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-amber-600 mt-1.5"
+                />
+              </div>
             </div>
           </section>
 
@@ -3190,6 +3469,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                                 type="button"
                                 disabled={isAutoIllustrating}
                                 data-testid="doc-scene-auto-illustrate-btn"
+                                title="Tìm ảnh mở trên Internet (Wikimedia, Wikipedia, NASA, Openverse, LOC) bằng từ khóa mở rộng + tự tạo thẻ đồ họa vector SVG (chữ, số liệu, thanh tiến trình, mũi tên) từ nội dung cảnh. Bấm nhiều lần để đổi kiểu bố cục."
                                 onClick={() => void handleAutoIllustrateMissing(selectedScene.id)}
                                 className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded whitespace-nowrap"
                               >
@@ -3214,6 +3494,19 @@ export const DocumentaryStudioTab: React.FC = () => {
                               </button>
                             </div>
                           </div>
+
+                          <div className="text-[10px] text-slate-500">
+                            <strong>Tự minh họa</strong> = tìm ảnh mở trên Internet theo từ khóa mở rộng + tự dựng đồ họa vector SVG (thẻ tóm tắt, số liệu, mũi tên) từ nội dung cảnh.
+                          </div>
+
+                          {sceneStatusMsg && (
+                            <div
+                              data-testid="doc-media-card-status-msg"
+                              className="text-[11px] text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5"
+                            >
+                              {sceneStatusMsg}
+                            </div>
+                          )}
 
                           {sceneImg && !selectedScene.videoUrl && (
                             <div className="flex items-center gap-2.5 bg-white border border-slate-200 rounded-md p-2">
@@ -3930,7 +4223,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-md whitespace-nowrap shrink-0"
                       >
                         <Upload className="w-3.5 h-3.5" />
-                        <span>Nhập .zip / .json</span>
+                        <span>Nhập .zip / .pptx / .json</span>
                       </button>
                       <button
                         type="button"
@@ -4012,7 +4305,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded whitespace-nowrap"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      <span>Nhập .zip / .json</span>
+                      <span>Nhập .zip / .pptx / .json</span>
                     </button>
                     <button
                       type="button"
@@ -4248,6 +4541,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   resolvedAssetsBySceneId,
                   audioUrl: masterAudioUrl,
                   showNarrationCaption,
+                  watermarkOutro,
                   selectedTarget: previewSelectedTarget,
                   onSelectTarget: handlePreviewSelectTarget,
                 }}
@@ -4541,11 +4835,11 @@ export const DocumentaryStudioTab: React.FC = () => {
         }}
       />
 
-      {/* Hidden file input for .zip bundle (storyboard.json + assets/) or .json storyboard imports */}
+      {/* Hidden file input for .zip bundle (storyboard.json + assets/), standalone .pptx presentation, or .json storyboard imports */}
       <input
         ref={jsonFileInputRef}
         type="file"
-        accept=".json,.zip,application/json,application/zip,application/x-zip-compressed,text/plain"
+        accept=".json,.zip,.pptx,application/json,application/zip,application/x-zip-compressed,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain"
         data-testid="doc-zip-json-file-input"
         className="hidden"
         onChange={(e) => {
@@ -4557,13 +4851,19 @@ export const DocumentaryStudioTab: React.FC = () => {
       {fullscreenEditorOpen && selectedScene && (
         <FullscreenSceneEditorModal
           scene={selectedScene}
+          scenes={storyboard.scenes}
           aspectRatio={aspectRatio}
           language={language}
           fps={fps}
           resolvedImageUrl={resolvedAssetsBySceneId[selectedScene.id]}
+          resolvedAssetsBySceneId={resolvedAssetsBySceneId}
           showNarrationCaption={showNarrationCaption}
           initialTarget={previewSelectedTarget}
           initialLocalFrame={fullscreenInitialFrame}
+          onSelectSceneId={(nextId) => {
+            setSelectedSceneId(nextId);
+            setPreviewSelectedTarget({ kind: 'main', sceneId: nextId });
+          }}
           onSelectTarget={setPreviewSelectedTarget}
           onUpdateScene={handleInlineUpdateScene}
           onToggleCaption={setShowNarrationCaption}

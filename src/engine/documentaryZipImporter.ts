@@ -660,10 +660,8 @@ export async function importStandalonePptxEntries(
       ? assetByZipPathLower.get(normalizeZipEntryPath(slide.backgroundImageZipPath).toLowerCase())
       : undefined;
     const primitives = hydratePptxPrimitivesWithAssets(slide.primitives, assetByZipPathLower);
-    const firstImgPrim = primitives.find((p) => p.shape === 'image' && isUsableResolvedUrl(p.imageUrl));
-    const sceneUrl = bgAsset?.url || firstImgPrim?.imageUrl;
-    if (sceneUrl) {
-      resolvedUrlsBySceneId[sceneId] = sceneUrl;
+    if (bgAsset?.url) {
+      resolvedUrlsBySceneId[sceneId] = bgAsset.url;
     }
 
     const slideTextSummary = primitives
@@ -959,11 +957,6 @@ export async function importDocumentaryZipEntries(
         const bgUrl = bgAsset?.url;
         if (bgUrl) {
           resolvedUrlsBySceneId[nextScene.id] = bgUrl;
-        } else {
-          const firstImg = mergedPrimitives.find((p) => p.shape === 'image' && isUsableResolvedUrl(p.imageUrl));
-          if (firstImg?.imageUrl) {
-            resolvedUrlsBySceneId[nextScene.id] = firstImg.imageUrl;
-          }
         }
         nextScene = ensureTemplatePayloadDefaults(
           {
@@ -989,6 +982,36 @@ export async function importDocumentaryZipEntries(
           sIdx,
           parsed.storyboard!.language,
         );
+      }
+    }
+
+    // Also attach matching per-slide MP4/WebM/MOV video clip inside ZIP if user exported slides as clips
+    if (!nextScene.videoUrl) {
+      const videoHit = mediaEntries.find((m) => {
+        if (m.kind !== 'video') return false;
+        const numMatch = nextScene.id.match(/(\d+)/);
+        const slideNum = numMatch ? Number(numMatch[1]) : sIdx + 1;
+        const padded = String(slideNum).padStart(2, '0');
+        return (
+          m.stem === nextScene.id.toLowerCase() ||
+          m.stem === `slide-${padded}` ||
+          m.stem === `slide-${slideNum}` ||
+          m.stem === `slide_${padded}` ||
+          m.stem === `scene-${padded}` ||
+          m.stem === `scene-${slideNum}` ||
+          m.stem === padded ||
+          m.stem === String(slideNum)
+        );
+      });
+      if (videoHit) {
+        const uploadedVid = uploadedByPath.get(videoHit.lowerPath);
+        if (uploadedVid) {
+          nextScene = {
+            ...nextScene,
+            videoUrl: uploadedVid.url,
+            assetId: uploadedVid.id,
+          };
+        }
       }
     }
 

@@ -361,8 +361,9 @@ OBJECTIVE: Build and package ONE complete, downloadable **".zip" archive** (e.g.
   2. **"storyboard.json"** — A Studio-ready, strictly valid JSON file linked 1:1 with every slide, shape, image, animation, and narration cue in "presentation.pptx",
   3. **"assets/*"** — Verified real images found on the Internet, saved locally into "assets/", embedded directly into "presentation.pptx", AND referenced by "assetPath" + "sourceUrl" inside "storyboard.json".
 
-IMPORTANT WORKFLOW BOUNDARY (DO NOT RENDER MP4 OR TTS AUDIO YOURSELF):
-- Do **NOT** spend time rendering ".mp4" video or synthesizing TTS audio inside your chat/sandbox!
+IMPORTANT WORKFLOW BOUNDARY & TOKEN CONSERVATION (CRITICAL):
+- **DO NOT RENDER MP4 OR TTS AUDIO YOURSELF** inside your chat/sandbox!
+- **STRICT ZERO EXTRA FILES — SAVE TOKENS**: Output ONLY **presentation.pptx**, **storyboard.json**, and **assets/*** inside the final ".zip"! Do **NOT** create unnecessary extra files such as "README.md", "*.md", "*.txt", summaries, logs, duplicate JSONs, or scratch scripts inside the downloadable archive or workspace output.
 - The user will **import your ".zip" directly into our Studio App**, which will automatically:
   * Preview every slide cleanly and let the user move, resize, scale, and edit every component/callout on the canvas,
   * Synthesize TTS voiceover (or attach user audio) and measure real speech timestamps,
@@ -388,13 +389,11 @@ MANDATORY TECHNICAL SPECIFICATIONS:
    - Assign EVERY shape a deterministic "name" matching the JSON ("pptxShapeName" / "id", e.g., "s01_title", "s01_hero_img", "s01_card_1", "s01_arrow_1").
    - **REAL OOXML ANIMATIONS**: Text, images, diagrams, arrows, and callout annotations MUST carry real PowerPoint animations (entrance: fade/appear/fly-in, emphasis: grow/zoom/shrink/pulse, motion path move, and exit/disappear) matching the cue timings in JSON.
 
-2. TÌM KIẾM HÌNH ẢNH THỰC TẾ TRÊN INTERNET & KIỂM DUYỆT NỘI DUNG:
-   - Actively search the live Internet for vivid, high-resolution, topic-accurate photographs, illustrations, or plates for each slide.
-   - You are NOT restricted solely to formal archives — any clean public web image is fine PROVIDED you:
-     (a) **Inspect the actual image content** (check relevance, clarity, zero intrusive watermarks, exact match to narration — never insert off-topic images),
-     (b) Download each verified image into "assets/" (e.g., "assets/slide-02.jpg") and insert it directly into "presentation.pptx",
-     (c) Record exact "sourceUrl" and "credit" in "storyboard.json" ("assets[]" and scene "sourceUrl").
-   - Only use AI image generation if live search returns no accurate match or a custom multi-part cutaway diagram is required.
+2. TÌM KIẾM THẬT NHIỀU HÌNH ẢNH TRÊN INTERNET (KHÔNG CẦN NGUỒN CHÍNH THỐNG):
+   - **AGGRESSIVE OPEN-INTERNET IMAGE SOURCING**: Actively search the wider open Internet to gather rich, vivid photographs, illustrations, editorial graphics, diagrams, or infographics across **MOST slides** (aim for >= 60-80% of slides containing verified real images rather than sparse text-only slides!).
+   - **DO NOT restrict searches to official, academic, government, or museum archives!** Unsplash, Pexels, Pixabay, Google Image search results, tech blogs, editorial articles, magazines, educational sites, Wikimedia, and social/community photography are ALL great sources as long as the image is visually sharp, accurate to the slide, and free of intrusive stock-logo watermarks.
+   - Download each selected image into "assets/" (e.g., "assets/slide-02.jpg") and embed it directly into both "presentation.pptx" AND "storyboard.json" ("assets[]" + scene "sourceUrl"/"assetPath"/"assetId").
+   - Only use AI image generation if live internet search returns no relevant visual or a specialized cutaway diagram cannot be found online.
 
 3. TẠO FILE JSON LIÊN KẾT 1:1 VỚI POWERPOINT ("storyboard.json" — STUDIO COMPATIBLE):
    - Output "storyboard.json" at the root of the ".zip" so BOTH PowerPoint AND our Studio App Preview/Editor read the exact same structure seamlessly:
@@ -430,14 +429,14 @@ MANDATORY TECHNICAL SPECIFICATIONS:
    - "storyboard.json" MUST be strictly valid RFC-8259 JSON matching every field above (remember: if "templateId" is "custom-composition", it MUST include non-empty "customPrimitives" and/or "componentOverlays").
    - "presentation.pptx" and "storyboard.json" MUST stay 100% compatible and linked 1:1 by identical slide index/ID, shape names ("pptxShapeName"), coordinates, image assets ("assets/*"), animations, and narration flow — NEVER create two unrelated files!
 
-6. DELIVERABLE OUTPUT (FILE ZIP):
-   - Build and verify the archive structure locally, then provide ONE downloadable **".zip"** file containing:
+6. DELIVERABLE OUTPUT (FILE ZIP — ZERO EXTRA UNREQUESTED FILES):
+   - Build and verify the archive structure locally, then provide ONE downloadable **".zip"** file containing ONLY:
      * "presentation.pptx" (real editable & OOXML-animated PowerPoint)
      * "storyboard.json" (strictly valid, 1:1 linked with PPTX & ready to import into the Studio App)
-     * "assets/*" (all verified downloaded images)
-   - Also allow downloading "presentation.pptx" and "storyboard.json" separately if convenient.
+     * "assets/*" (all downloaded internet/generated images)
+   - Do NOT bloat the ZIP or spend extra tokens creating README.md, guide files, duplicate JSONs, or helper scripts.
 
-EXECUTE STEP-BY-STEP, VERIFY PPTX + JSON + ASSETS INSIDE THE ZIP, AND DELIVER THE DOWNLOADABLE ".zip" NOW.`;
+EXECUTE STEP-BY-STEP, VERIFY ONLY PPTX + STORYBOARD.JSON + ASSETS/ ARE INSIDE THE ZIP, AND DELIVER THE DOWNLOADABLE ".zip" NOW.`;
 }
 
 /**
@@ -947,11 +946,11 @@ export function normalizePresentationSlidesPayload(raw: unknown): unknown {
       const objAssetId = typeof o.assetId === 'string' && o.assetId.trim() ? o.assetId.trim() : undefined;
       const objAssetPath = typeof o.assetPath === 'string' && o.assetPath.trim() ? o.assetPath.trim() : undefined;
 
-      // Only skip adding image primitive if there are ZERO other objects on slide (so archival-photo handles pure single photo)
-      const isPureSingleImageSlide =
-        typeStr === 'image' &&
-        rawObjects.length === 1;
-      if (isPureSingleImageSlide) {
+      // Skip pushing slide-level background photo as primitive if there is only 1 object OR the image object omits explicit box coordinates (slide backdrop photo)
+      const hasExplicitImageCoords = typeof o.xPct === 'number' || typeof o.x === 'number';
+      const isSlideBackdropImage =
+        typeStr === 'image' && (rawObjects.length === 1 || !hasExplicitImageCoords);
+      if (isSlideBackdropImage) {
         continue;
       }
 
@@ -1129,7 +1128,7 @@ export function normalizePresentationSlidesPayload(raw: unknown): unknown {
           ? { sourceUrl: imgSourceUrl }
           : {}),
       ...(imgQuery ? { imageQuery: imgQuery } : {}),
-      ...(denseVisual && !hasImagePrimitives ? { denseVisualContent: true, imageFit: 'contain' } : {}),
+      ...(denseVisual ? { denseVisualContent: true, imageFit: 'contain' } : {}),
       ...(focusCallouts.length > 0 ? { focusCallouts } : {}),
       ...(useArchivalPhoto
         ? {

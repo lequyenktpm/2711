@@ -16,12 +16,15 @@ import {
   getSceneOverlays,
 } from '../../engine/documentarySchema';
 import {
+  DocumentaryOutroSvg,
   DocumentaryPreviewTarget,
   DocumentarySceneSvg,
+  DocumentaryWatermarkSvg,
   getArchivalPhotoFrameRect,
   getDocumentaryDimensions,
   isDenseDetailScene,
 } from './DocumentarySvgTemplates';
+import type { WatermarkOutroConfig } from '../../engine/types';
 
 export interface DocumentaryCompositionProps {
   storyboard: DocumentaryStoryboard;
@@ -29,6 +32,7 @@ export interface DocumentaryCompositionProps {
   resolvedAssetsBySceneId: Record<string, string>;
   audioUrl?: string | null;
   showNarrationCaption?: boolean;
+  watermarkOutro?: WatermarkOutroConfig;
   selectedTarget?: DocumentaryPreviewTarget | null;
   onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
 }
@@ -135,16 +139,38 @@ const SceneTransitionWrapper: React.FC<{
   );
 };
 
+const OutroSequenceView: React.FC<{
+  config: WatermarkOutroConfig;
+  aspectRatio: DocumentaryAspectRatio;
+  durationInFrames: number;
+  title?: string;
+}> = ({ config, aspectRatio, durationInFrames, title }) => {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: '#0B0E14' }}>
+      <DocumentaryOutroSvg
+        config={config}
+        aspectRatio={aspectRatio}
+        localFrame={frame}
+        durationFrames={durationInFrames}
+        title={title}
+      />
+    </AbsoluteFill>
+  );
+};
+
 export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
   storyboard,
   aspectRatio,
   resolvedAssetsBySceneId,
   audioUrl,
   showNarrationCaption = true,
+  watermarkOutro,
   selectedTarget,
   onSelectTarget,
 }) => {
   const { fps } = useVideoConfig();
+  const effectiveWmOutro = watermarkOutro || storyboard.watermarkOutro;
 
   let frameCursor = 0;
   const timedSequences = storyboard.scenes.map((scene) => {
@@ -157,6 +183,12 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
       durationInFrames,
     };
   });
+
+  const outroFrames =
+    effectiveWmOutro && Number(effectiveWmOutro.outroSeconds) > 0
+      ? Math.max(15, Math.round(Number(effectiveWmOutro.outroSeconds) * fps))
+      : 0;
+  const outroFrom = frameCursor;
 
   return (
     <AbsoluteFill style={{ backgroundColor: '#0B0E14' }}>
@@ -197,6 +229,21 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
           </Sequence>
         );
       })}
+      {outroFrames > 0 && effectiveWmOutro && (
+        <Sequence from={outroFrom} durationInFrames={outroFrames}>
+          <OutroSequenceView
+            config={effectiveWmOutro}
+            aspectRatio={aspectRatio}
+            durationInFrames={outroFrames}
+            title={storyboard.title}
+          />
+        </Sequence>
+      )}
+      {effectiveWmOutro?.watermarkEnabled && effectiveWmOutro.watermarkText?.trim() && (
+        <AbsoluteFill style={{ zIndex: 25, pointerEvents: 'none' }}>
+          <DocumentaryWatermarkSvg config={effectiveWmOutro} aspectRatio={aspectRatio} />
+        </AbsoluteFill>
+      )}
     </AbsoluteFill>
   );
 };
@@ -204,10 +251,14 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
 export function computeDocumentaryTotalFrames(
   storyboard: DocumentaryStoryboard,
   fps: number,
+  watermarkOutroOverride?: WatermarkOutroConfig,
 ): number {
   const sum = storyboard.scenes.reduce(
     (acc, s) => acc + Math.max(15, Math.round(s.durationSec * fps)),
     0,
   );
-  return Math.max(30, sum);
+  const wm = watermarkOutroOverride || storyboard.watermarkOutro;
+  const outroFrames =
+    wm && Number(wm.outroSeconds) > 0 ? Math.max(15, Math.round(Number(wm.outroSeconds) * fps)) : 0;
+  return Math.max(30, sum + outroFrames);
 }

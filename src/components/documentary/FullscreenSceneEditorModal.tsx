@@ -2,10 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Circle,
+  Edit3,
   Layers,
   Move,
+  Pause,
+  Play,
   Plus,
+  RotateCcw,
+  Sparkles,
   Square,
   Target,
   Trash2,
@@ -15,13 +22,17 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  DOCUMENTARY_TEMPLATE_META,
   DocumentaryAspectRatio,
   DocumentaryComponentOverlay,
   DocumentaryCustomPrimitive,
+  DocumentaryElementAnimation,
   DocumentaryFocusCallout,
   DocumentaryLanguage,
   DocumentaryOverlayPlacement,
   DocumentaryScene,
+  DocumentarySceneLayoutMode,
+  DocumentaryTemplateId,
   getSceneOverlays,
 } from '../../engine/documentarySchema';
 import {
@@ -44,14 +55,17 @@ import {
 
 interface FullscreenSceneEditorModalProps {
   scene: DocumentaryScene;
+  scenes?: DocumentaryScene[];
   aspectRatio: DocumentaryAspectRatio;
   language: DocumentaryLanguage;
   fps: number;
   resolvedImageUrl?: string;
+  resolvedAssetsBySceneId?: Record<string, string>;
   showNarrationCaption: boolean;
   initialTarget: DocumentaryPreviewTarget | null;
   initialLocalFrame?: number;
   onSelectTarget: (target: DocumentaryPreviewTarget | null) => void;
+  onSelectSceneId?: (sceneId: string) => void;
   onUpdateScene: (sceneId: string, patch: Partial<DocumentaryScene>) => void;
   onToggleCaption: (visible: boolean) => void;
   onClose: () => void;
@@ -77,16 +91,280 @@ const PRESET_BUTTONS: Array<{
   { kind: 'arrow', label: 'Mũi tên', icon: <ArrowUpRight className="w-3.5 h-3.5" /> },
 ];
 
+const CURATED_COLOR_SWATCHES = [
+  '#FFFFFF',
+  '#F8FAFC',
+  '#0F172A',
+  '#1E293B',
+  '#38BDF8',
+  '#2563EB',
+  '#10B981',
+  '#F59E0B',
+  '#EF4444',
+  '#A78BFA',
+];
+
+const ENTRANCE_OPTIONS: Array<{ id: NonNullable<DocumentaryElementAnimation['entrance']>; label: string }> = [
+  { id: 'fade', label: 'Mờ dần (Fade)' },
+  { id: 'slide-up', label: 'Trượt lên (Slide Up)' },
+  { id: 'slide-down', label: 'Trượt xuống (Slide Down)' },
+  { id: 'slide-left', label: 'Trượt trái (Slide Left)' },
+  { id: 'slide-right', label: 'Trượt phải (Slide Right)' },
+  { id: 'scale-pop', label: 'Phóng bật (Scale Pop)' },
+  { id: 'draw', label: 'Vẽ nét (Draw)' },
+  { id: 'none', label: 'Không hiệu ứng' },
+];
+
+const EXIT_OPTIONS: Array<{ id: NonNullable<DocumentaryElementAnimation['exit']>; label: string }> = [
+  { id: 'none', label: 'Giữ tới hết cảnh' },
+  { id: 'fade', label: 'Mờ dần khi ẩn (Fade Out)' },
+  { id: 'slide-down', label: 'Trượt xuống khi ẩn' },
+  { id: 'slide-up', label: 'Trượt lên khi ẩn' },
+  { id: 'scale-out', label: 'Thu nhỏ khi ẩn (Scale Out)' },
+];
+
+function toHexForColorInput(raw: string | undefined, fallback = '#38BDF8'): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed;
+  const shortHex = trimmed.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i);
+  if (shortHex) {
+    return `#${shortHex[1]}${shortHex[1]}${shortHex[2]}${shortHex[2]}${shortHex[3]}${shortHex[3]}`;
+  }
+  const rgb = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgb) {
+    const to2 = (n: string) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0');
+    return `#${to2(rgb[1])}${to2(rgb[2])}${to2(rgb[3])}`;
+  }
+  return fallback;
+}
+
+const ColorCirclePicker: React.FC<{
+  label: string;
+  value?: string;
+  fallback?: string;
+  allowTransparent?: boolean;
+  onChange: (nextColor: string) => void;
+}> = ({ label, value, fallback = '#38BDF8', allowTransparent = false, onChange }) => {
+  const hexValue = toHexForColorInput(value, fallback);
+  const isTransparent = value === 'transparent' || value === 'none';
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10.5px] font-medium text-slate-300">{label}</span>
+        <div className="flex items-center gap-1.5">
+          {allowTransparent && (
+            <button
+              type="button"
+              onClick={() => onChange('transparent')}
+              className={`px-1.5 py-0.5 text-[10px] rounded border ${
+                isTransparent
+                  ? 'bg-sky-600 text-white border-sky-400'
+                  : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+              }`}
+            >
+              Trong suốt
+            </button>
+          )}
+          <input
+            type="text"
+            value={value || ''}
+            placeholder={fallback}
+            onChange={(e) => onChange(e.target.value)}
+            className="w-[82px] px-1.5 py-0.5 text-[10.5px] font-mono bg-slate-950 border border-slate-700 rounded text-slate-100"
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <label
+          title="Mở bảng chọn màu đầy đủ"
+          className="relative w-6 h-6 rounded-full border-2 border-white/80 shadow cursor-pointer overflow-hidden shrink-0 flex items-center justify-center"
+          style={{
+            background: isTransparent
+              ? 'repeating-conic-gradient(#475569 0% 25%, #1e293b 0% 50%) 50% / 8px 8px'
+              : value || hexValue,
+          }}
+        >
+          <input
+            type="color"
+            value={hexValue}
+            onChange={(e) => onChange(e.target.value)}
+            className="absolute inset-0 opacity-0 w-full h-full cursor-pointer"
+          />
+        </label>
+        {CURATED_COLOR_SWATCHES.map((sw) => {
+          const active = value?.toLowerCase() === sw.toLowerCase();
+          return (
+            <button
+              key={sw}
+              type="button"
+              title={`Chọn màu ${sw}`}
+              onClick={() => onChange(sw)}
+              className={`w-5 h-5 rounded-full border transition-transform hover:scale-110 ${
+                active ? 'border-amber-400 ring-2 ring-amber-400/50 scale-110' : 'border-slate-600'
+              }`}
+              style={{ backgroundColor: sw }}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+const AnimationInspectorBlock: React.FC<{
+  animation?: DocumentaryElementAnimation;
+  onChange: (nextAnim: DocumentaryElementAnimation) => void;
+}> = ({ animation, onChange }) => {
+  const anim: DocumentaryElementAnimation = animation || {
+    entrance: 'slide-up',
+    exit: 'none',
+    enterAt: 0.04,
+    exitAt: 1,
+  };
+  const enterPct = Math.round((anim.enterAt ?? 0.04) * 100);
+  const exitPct = Math.round((anim.exitAt ?? 1) * 100);
+  const hasHighlight = typeof anim.highlightAt === 'number';
+  const highlightPct = Math.round((anim.highlightAt ?? 0.5) * 100);
+
+  return (
+    <div className="pt-2 border-t border-slate-700/80 space-y-2">
+      <div className="flex items-center gap-1.5 text-[10.5px] font-bold text-amber-300 uppercase">
+        <Sparkles className="w-3 h-3" />
+        <span>Hiệu ứng xuất hiện &amp; ẩn</span>
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block text-[10.5px] text-slate-400">
+          <span>Kiểu xuất hiện</span>
+          <select
+            value={anim.entrance || 'slide-up'}
+            onChange={(e) =>
+              onChange({
+                ...anim,
+                entrance: e.target.value as DocumentaryElementAnimation['entrance'],
+              })
+            }
+            className="mt-0.5 w-full px-1.5 py-1 text-[11px] bg-slate-950 border border-slate-700 rounded text-white"
+          >
+            {ENTRANCE_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block text-[10.5px] text-slate-400">
+          <span>Kiểu ẩn đi (Exit)</span>
+          <select
+            value={anim.exit || 'none'}
+            onChange={(e) =>
+              onChange({
+                ...anim,
+                exit: e.target.value as DocumentaryElementAnimation['exit'],
+                exitAt:
+                  e.target.value !== 'none' && (anim.exitAt ?? 1) >= 0.99
+                    ? 0.9
+                    : anim.exitAt,
+              })
+            }
+            className="mt-0.5 w-full px-1.5 py-1 text-[11px] bg-slate-950 border border-slate-700 rounded text-white"
+          >
+            {EXIT_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block text-[10.5px] text-slate-400">
+          <span>Xuất hiện lúc ({enterPct}%)</span>
+          <input
+            type="range"
+            min={0}
+            max={90}
+            step={2}
+            value={enterPct}
+            onChange={(e) =>
+              onChange({ ...anim, enterAt: Number((Number(e.target.value) / 100).toFixed(2)) })
+            }
+            className="mt-1 w-full accent-sky-400"
+          />
+        </label>
+        <label className="block text-[10.5px] text-slate-400">
+          <span>Ẩn lúc ({exitPct}%)</span>
+          <input
+            type="range"
+            min={10}
+            max={100}
+            step={2}
+            value={exitPct}
+            onChange={(e) => {
+              const nextVal = Number((Number(e.target.value) / 100).toFixed(2));
+              onChange({
+                ...anim,
+                exitAt: nextVal,
+                exit: nextVal < 0.98 && (!anim.exit || anim.exit === 'none') ? 'fade' : anim.exit,
+              });
+            }}
+            className="mt-1 w-full accent-rose-400"
+          />
+        </label>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-300">
+        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={hasHighlight}
+            onChange={(e) =>
+              onChange({
+                ...anim,
+                highlightAt: e.target.checked ? 0.5 : undefined,
+              })
+            }
+            className="rounded border-slate-600 bg-slate-900 accent-amber-400"
+          />
+          <span>Nhấn nhá giữa cảnh</span>
+        </label>
+        {hasHighlight && (
+          <div className="flex items-center gap-1.5">
+            <input
+              type="range"
+              min={10}
+              max={90}
+              step={5}
+              value={highlightPct}
+              onChange={(e) =>
+                onChange({ ...anim, highlightAt: Number((Number(e.target.value) / 100).toFixed(2)) })
+              }
+              className="w-24 accent-amber-400"
+            />
+            <span className="font-mono text-[10px] text-amber-300">{highlightPct}%</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProps> = ({
   scene,
+  scenes,
   aspectRatio,
   language,
   fps,
   resolvedImageUrl,
+  resolvedAssetsBySceneId,
   showNarrationCaption,
   initialTarget,
   initialLocalFrame = 15,
   onSelectTarget,
+  onSelectSceneId,
   onUpdateScene,
   onToggleCaption,
   onClose,
@@ -99,10 +377,12 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
   const [localFrame, setLocalFrame] = useState<number>(() =>
     Math.max(defaultActiveFrame, Math.min(durationFrames - 1, initialLocalFrame)),
   );
+  const [isPlayingPreview, setIsPlayingPreview] = useState<boolean>(false);
   const [zoomMode, setZoomMode] = useState<'fit' | 0.75 | 1 | 1.25>('fit');
   const [selectedTarget, setSelectedTarget] = useState<DocumentaryPreviewTarget | null>(
     initialTarget || { kind: 'main', sceneId: scene.id },
   );
+  const [isInlineEditingText, setIsInlineEditingText] = useState<boolean>(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef(scene);
@@ -117,19 +397,63 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     lastClientY: number;
   } | null>(null);
 
+  const effectiveResolvedImageUrl =
+    resolvedImageUrl || (resolvedAssetsBySceneId ? resolvedAssetsBySceneId[scene.id] : undefined);
+
+  const sceneList = scenes && scenes.length > 0 ? scenes : [scene];
+  const currentScenePos = Math.max(
+    0,
+    sceneList.findIndex((s) => s.id === scene.id),
+  );
+
+  const switchToScene = useCallback(
+    (nextSceneId: string) => {
+      if (!onSelectSceneId || nextSceneId === scene.id) return;
+      setIsInlineEditingText(false);
+      setIsPlayingPreview(false);
+      onSelectSceneId(nextSceneId);
+      const nextTarget: DocumentaryPreviewTarget = { kind: 'main', sceneId: nextSceneId };
+      setSelectedTarget(nextTarget);
+      onSelectTarget(nextTarget);
+      setLocalFrame(Math.min(15, Math.max(0, defaultActiveFrame)));
+    },
+    [defaultActiveFrame, onSelectSceneId, onSelectTarget, scene.id],
+  );
+
+  useEffect(() => {
+    setIsInlineEditingText(false);
+    setSelectedTarget((prev) => {
+      if (prev && prev.sceneId === scene.id) return prev;
+      return { kind: 'main', sceneId: scene.id };
+    });
+  }, [scene.id]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        if (isInlineEditingText) {
+          setIsInlineEditingText(false);
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [isInlineEditingText, onClose]);
 
   useEffect(() => {
     setLocalFrame((prev) => Math.max(0, Math.min(durationFrames - 1, prev)));
   }, [durationFrames]);
+
+  useEffect(() => {
+    if (!isPlayingPreview) return;
+    const stepMs = Math.max(16, Math.round(1000 / Math.max(12, fps)));
+    const timer = window.setInterval(() => {
+      setLocalFrame((prev) => (prev + 1 >= durationFrames ? 0 : prev + 1));
+    }, stepMs);
+    return () => window.clearInterval(timer);
+  }, [durationFrames, fps, isPlayingPreview]);
 
   const stageDims = useMemo(() => getDocumentaryDimensions(aspectRatio), [aspectRatio]);
   const overlays = useMemo(() => getSceneOverlays(scene), [scene]);
@@ -141,6 +465,10 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
   const schematicNodes = useMemo(
     () => (scene.schematicDiagramData ? scene.schematicDiagramData.nodes : []),
     [scene.schematicDiagramData],
+  );
+  const timelineItems = useMemo(
+    () => (scene.timelineComparisonData ? scene.timelineComparisonData.items : []),
+    [scene.timelineComparisonData],
   );
 
   const ensureFrameVisibleForTarget = useCallback(
@@ -177,6 +505,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
 
   const handleSelect = useCallback(
     (t: DocumentaryPreviewTarget | null) => {
+      setIsInlineEditingText(false);
       setSelectedTarget(t);
       onSelectTarget(t);
       ensureFrameVisibleForTarget(t, sceneRef.current);
@@ -184,7 +513,6 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     [ensureFrameVisibleForTarget, onSelectTarget],
   );
 
-  // Compute approximate stage bounding box (0..100%) for draggable/resizable overlay frame
   const activeStageBox = useMemo<StageBoxPct | null>(() => {
     if (!selectedTarget) return null;
     const isDense = isDenseDetailScene(scene);
@@ -198,6 +526,32 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
       autoSlottedIndices.length,
       scene.layoutMode || 'auto',
     );
+    const isPptxNative = Boolean(
+      scene.pptxNativeSlide || scene.pptxSlideId || scene.customCompositionData?.pptxNativeSlide,
+    );
+    const effectivePrimaryRect: SceneRegionRect =
+      isPptxNative && autoSlottedIndices.length === 0
+        ? { x: 0, y: 0, w: stageDims.width, h: stageDims.height }
+        : primaryRect;
+
+    if (selectedTarget.kind === 'main') {
+      const tf = scene.mainFrameTransform || {};
+      const scale = tf.scale ?? 1;
+      const dx = ((tf.offsetX ?? 0) / 100) * stageDims.width;
+      const dy = ((tf.offsetY ?? 0) / 100) * stageDims.height;
+      const cx = effectivePrimaryRect.x + effectivePrimaryRect.w / 2;
+      const cy = effectivePrimaryRect.y + effectivePrimaryRect.h / 2;
+      const rx = effectivePrimaryRect.x * scale + cx * (1 - scale) + dx;
+      const ry = effectivePrimaryRect.y * scale + cy * (1 - scale) + dy;
+      const rw = effectivePrimaryRect.w * scale;
+      const rh = effectivePrimaryRect.h * scale;
+      return {
+        xPct: Math.max(0, Math.min(96, (rx / stageDims.width) * 100)),
+        yPct: Math.max(0, Math.min(96, (ry / stageDims.height) * 100)),
+        wPct: Math.max(10, Math.min(100, (rw / stageDims.width) * 100)),
+        hPct: Math.max(10, Math.min(100, (rh / stageDims.height) * 100)),
+      };
+    }
 
     if (selectedTarget.kind === 'overlay') {
       const ov = overlays[selectedTarget.index];
@@ -226,24 +580,24 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
       const p = primitives[selectedTarget.index];
       if (!p) return null;
 
-      let region = primaryRect;
+      let region = effectivePrimaryRect;
       if (scene.templateId === 'custom-composition') {
         const comp = scene.customCompositionData || {};
         const heading = comp.heading || scene.title;
         const primitivesHasOwnHeading = primitives.some(
           (item) =>
             item.shape === 'text' &&
-            ((item.coordSystem === 'stage' ? item.y <= primaryRect.y + 120 : item.y <= 18) ||
+            ((item.coordSystem === 'stage' ? item.y <= region.y + 120 : item.y <= 18) ||
               (heading && (item.text || '').toLowerCase().includes(heading.toLowerCase()))),
         );
-        const showDefaultHeader = !isDense && Boolean(heading) && !primitivesHasOwnHeading;
+        const showDefaultHeader = !isPptxNative && !isDense && Boolean(heading) && !primitivesHasOwnHeading;
         const headerReserveH = showDefaultHeader ? (comp.subheading ? 104 : 68) : 0;
         if (headerReserveH > 0) {
           region = {
-            x: primaryRect.x,
-            y: primaryRect.y + headerReserveH,
-            w: primaryRect.w,
-            h: Math.max(160, primaryRect.h - headerReserveH),
+            x: effectivePrimaryRect.x,
+            y: effectivePrimaryRect.y + headerReserveH,
+            w: effectivePrimaryRect.w,
+            h: Math.max(160, effectivePrimaryRect.h - headerReserveH),
           };
         }
       }
@@ -275,12 +629,19 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
         pw = rx * 2;
         ph = ry * 2;
       } else if (p.shape === 'text') {
+        const isBoxed = Boolean(
+          p.pptxShapeName ||
+            p.verticalAlign ||
+            (typeof p.h === 'number' && typeof p.w === 'number' && (p.h >= 6 || String(p.text || '').includes('\n'))),
+        );
         const fontSize = p.fontSize ?? 28;
         pw = p.w ? sw(p.w) : region.w * 0.42;
-        ph = Math.max(48, fontSize * 2.1);
-        if (p.align === 'center') px -= pw / 2;
-        else if (p.align === 'right') px -= pw;
-        py -= fontSize;
+        ph = p.h ? Math.max(sh(p.h), fontSize * 1.6) : Math.max(48, fontSize * 2.1);
+        if (!isBoxed) {
+          if (p.align === 'center') px -= pw / 2;
+          else if (p.align === 'right') px -= pw;
+          py -= fontSize;
+        }
       } else if (p.shape === 'arrow' || p.shape === 'line') {
         const x2 = sx(p.x2 ?? p.x + 15);
         const y2 = sy(p.y2 ?? p.y);
@@ -291,6 +652,17 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
         px = minX;
         py = minY;
       }
+
+      const mainTf = scene.mainFrameTransform;
+      const mScale = mainTf?.scale ?? 1;
+      const mdx = ((mainTf?.offsetX ?? 0) / 100) * stageDims.width;
+      const mdy = ((mainTf?.offsetY ?? 0) / 100) * stageDims.height;
+      const mCx = effectivePrimaryRect.x + effectivePrimaryRect.w / 2;
+      const mCy = effectivePrimaryRect.y + effectivePrimaryRect.h / 2;
+      px = px * mScale + mCx * (1 - mScale) + mdx;
+      py = py * mScale + mCy * (1 - mScale) + mdy;
+      pw *= mScale;
+      ph *= mScale;
 
       return {
         xPct: Math.max(0, (px / stageDims.width) * 100),
@@ -305,10 +677,10 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
       if (!cal) return null;
       const cw = cal.shape === 'rect' ? cal.w ?? 24 : (cal.r ?? 8) * 2;
       const ch = cal.shape === 'rect' ? cal.h ?? 16 : (cal.r ?? 8) * 2.4;
-      const cx = (primaryRect.x + (cal.x / 100) * primaryRect.w) / stageDims.width;
-      const cy = (primaryRect.y + (cal.y / 100) * primaryRect.h) / stageDims.height;
-      const bw = Math.max(6, (cw * primaryRect.w) / stageDims.width);
-      const bh = Math.max(6, (ch * primaryRect.h) / stageDims.height);
+      const cx = (effectivePrimaryRect.x + (cal.x / 100) * effectivePrimaryRect.w) / stageDims.width;
+      const cy = (effectivePrimaryRect.y + (cal.y / 100) * effectivePrimaryRect.h) / stageDims.height;
+      const bw = Math.max(6, (cw * effectivePrimaryRect.w) / stageDims.width);
+      const bh = Math.max(6, (ch * effectivePrimaryRect.h) / stageDims.height);
       return {
         xPct: Math.max(0, cx * 100 - bw / 2),
         yPct: Math.max(0, cy * 100 - bh / 2),
@@ -320,8 +692,8 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     if (selectedTarget.kind === 'schematic-node') {
       const node = schematicNodes[selectedTarget.index];
       if (!node) return null;
-      const cx = (primaryRect.x + (node.x / 100) * primaryRect.w) / stageDims.width;
-      const cy = (primaryRect.y + (node.y / 100) * primaryRect.h) / stageDims.height;
+      const cx = (effectivePrimaryRect.x + (node.x / 100) * effectivePrimaryRect.w) / stageDims.width;
+      const cy = (effectivePrimaryRect.y + (node.y / 100) * effectivePrimaryRect.h) / stageDims.height;
       return {
         xPct: Math.max(0, cx * 100 - 9),
         yPct: Math.max(0, cy * 100 - 6),
@@ -330,10 +702,18 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
       };
     }
 
+    if (selectedTarget.kind === 'caption') {
+      return {
+        xPct: 12,
+        yPct: 82,
+        wPct: 76,
+        hPct: 12,
+      };
+    }
+
     return null;
   }, [aspectRatio, callouts, overlays, primitives, scene, schematicNodes, selectedTarget, stageDims]);
 
-  // Seed free x/y/w/h on auto-slotted overlay right before first pointer drag/resize so it never jumps
   const materializeOverlayBoundsIfAuto = useCallback(
     (idx: number) => {
       const curScene = sceneRef.current;
@@ -368,7 +748,6 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     [aspectRatio, onUpdateScene, stageDims],
   );
 
-  // Pointer Move & Up listeners for smooth canvas drag & resize
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
       const st = dragStateRef.current;
@@ -412,7 +791,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
   }, [onUpdateScene]);
 
   const startDrag = (mode: 'move' | 'resize', e: React.PointerEvent) => {
-    if (!selectedTarget) return;
+    if (!selectedTarget || isInlineEditingText) return;
     e.preventDefault();
     e.stopPropagation();
     if (selectedTarget.kind === 'overlay') {
@@ -483,9 +862,110 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     });
   };
 
+  const updateMainTitleSynced = (nextTitle: string) => {
+    onUpdateScene(scene.id, {
+      title: nextTitle,
+      ...(scene.chapterData ? { chapterData: { ...scene.chapterData, title: nextTitle } } : {}),
+      ...(scene.archivalPhotoData
+        ? { archivalPhotoData: { ...scene.archivalPhotoData, title: nextTitle } }
+        : {}),
+      ...(scene.documentZoomData
+        ? { documentZoomData: { ...scene.documentZoomData, documentTitle: nextTitle } }
+        : {}),
+      ...(scene.timelineComparisonData
+        ? { timelineComparisonData: { ...scene.timelineComparisonData, heading: nextTitle } }
+        : {}),
+      ...(scene.schematicDiagramData
+        ? { schematicDiagramData: { ...scene.schematicDiagramData, heading: nextTitle } }
+        : {}),
+      ...(scene.customCompositionData
+        ? { customCompositionData: { ...scene.customCompositionData, heading: nextTitle } }
+        : {}),
+    });
+  };
+
+  // Helper to read/write primary text for on-canvas inline text editing
+  const getEditableTextForTarget = (): { value: string; canEdit: boolean; hint: string } => {
+    if (!selectedTarget) return { value: '', canEdit: false, hint: '' };
+    if (selectedTarget.kind === 'primitive') {
+      const p = primitives[selectedTarget.index];
+      if (!p) return { value: '', canEdit: false, hint: '' };
+      return { value: p.text || '', canEdit: true, hint: 'Sửa chữ trực tiếp (Ctrl/Cmd+Enter để xong)' };
+    }
+    if (selectedTarget.kind === 'overlay') {
+      const ov = overlays[selectedTarget.index];
+      return { value: ov?.title || '', canEdit: Boolean(ov), hint: 'Sửa tiêu đề Overlay' };
+    }
+    if (selectedTarget.kind === 'callout') {
+      const cal = callouts[selectedTarget.index];
+      return { value: cal?.label || '', canEdit: Boolean(cal), hint: 'Sửa nhãn Callout' };
+    }
+    if (selectedTarget.kind === 'schematic-node') {
+      const node = schematicNodes[selectedTarget.index];
+      return { value: node?.label || '', canEdit: Boolean(node), hint: 'Sửa tên nút sơ đồ' };
+    }
+    if (selectedTarget.kind === 'timeline-item') {
+      const item = timelineItems[selectedTarget.index];
+      return { value: item?.detail || '', canEdit: Boolean(item), hint: 'Sửa nội dung mục' };
+    }
+    if (selectedTarget.kind === 'caption') {
+      return { value: scene.narration || '', canEdit: true, hint: 'Sửa lời bình / phụ đề cảnh' };
+    }
+    if (selectedTarget.kind === 'main') {
+      return { value: scene.title || '', canEdit: true, hint: 'Sửa tiêu đề chính của cảnh' };
+    }
+    return { value: '', canEdit: false, hint: '' };
+  };
+
+  const setEditableTextForTarget = (nextText: string) => {
+    if (!selectedTarget) return;
+    if (selectedTarget.kind === 'primitive') {
+      onUpdateScene(scene.id, {
+        customPrimitives: primitives.map((item, i) =>
+          i === selectedTarget.index ? { ...item, text: nextText } : item,
+        ),
+      });
+    } else if (selectedTarget.kind === 'overlay') {
+      commitOverlaysList(
+        overlays.map((item, i) =>
+          i === selectedTarget.index ? { ...item, title: nextText } : item,
+        ),
+      );
+    } else if (selectedTarget.kind === 'callout') {
+      commitCalloutsList(
+        callouts.map((c, i) => (i === selectedTarget.index ? { ...c, label: nextText } : c)),
+      );
+    } else if (selectedTarget.kind === 'schematic-node' && scene.schematicDiagramData) {
+      onUpdateScene(scene.id, {
+        schematicDiagramData: {
+          ...scene.schematicDiagramData,
+          nodes: scene.schematicDiagramData.nodes.map((n, i) =>
+            i === selectedTarget.index ? { ...n, label: nextText } : n,
+          ),
+        },
+      });
+    } else if (selectedTarget.kind === 'timeline-item' && scene.timelineComparisonData) {
+      onUpdateScene(scene.id, {
+        timelineComparisonData: {
+          ...scene.timelineComparisonData,
+          items: scene.timelineComparisonData.items.map((it, i) =>
+            i === selectedTarget.index ? { ...it, detail: nextText } : it,
+          ),
+        },
+      });
+    } else if (selectedTarget.kind === 'caption') {
+      onUpdateScene(scene.id, { narration: nextText });
+    } else if (selectedTarget.kind === 'main') {
+      updateMainTitleSynced(nextText);
+    }
+  };
+
+  const inlineTextMeta = getEditableTextForTarget();
+
   const isCanDragOrResize =
     selectedTarget &&
-    (selectedTarget.kind === 'primitive' ||
+    (selectedTarget.kind === 'main' ||
+      selectedTarget.kind === 'primitive' ||
       selectedTarget.kind === 'overlay' ||
       selectedTarget.kind === 'callout' ||
       selectedTarget.kind === 'schematic-node');
@@ -520,9 +1000,45 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
           <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-amber-500 text-slate-950 uppercase">
             Sửa toàn màn hình
           </span>
-          <span className="text-xs font-semibold text-white truncate max-w-[260px]">
-            Cảnh {scene.index + 1}: {scene.title}
-          </span>
+          {sceneList.length > 1 && onSelectSceneId ? (
+            <div className="flex items-center gap-1 bg-slate-800 border border-slate-700 rounded-lg px-1 py-0.5">
+              <button
+                type="button"
+                title="Cảnh trước"
+                disabled={currentScenePos <= 0}
+                onClick={() => switchToScene(sceneList[currentScenePos - 1].id)}
+                className="p-1 text-slate-200 hover:text-white disabled:opacity-30 rounded"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <select
+                aria-label="Chọn cảnh để chỉnh sửa"
+                data-testid="doc-fs-scene-switcher"
+                value={scene.id}
+                onChange={(e) => switchToScene(e.target.value)}
+                className="bg-slate-900 text-white text-xs font-semibold px-2 py-1 rounded border border-slate-700 max-w-[230px]"
+              >
+                {sceneList.map((sc, i) => (
+                  <option key={sc.id} value={sc.id}>
+                    Cảnh {i + 1}/{sceneList.length}: {sc.title}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                title="Cảnh tiếp theo"
+                disabled={currentScenePos >= sceneList.length - 1}
+                onClick={() => switchToScene(sceneList[currentScenePos + 1].id)}
+                className="p-1 text-slate-200 hover:text-white disabled:opacity-30 rounded"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <span className="text-xs font-semibold text-white truncate max-w-[260px]">
+              Cảnh {scene.index + 1}: {scene.title}
+            </span>
+          )}
           <span className="text-[11px] text-slate-400 font-mono">
             {aspectRatio} · {stageDims.width}×{stageDims.height}
           </span>
@@ -608,7 +1124,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
               fps={fps}
               aspectRatio={aspectRatio}
               language={language}
-              resolvedImageUrl={resolvedImageUrl}
+              resolvedImageUrl={effectiveResolvedImageUrl}
               showNarrationCaption={showNarrationCaption}
               selectedTarget={selectedTarget}
               onSelectTarget={(t) => handleSelect(t)}
@@ -619,7 +1135,11 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
               <div
                 data-testid="doc-fs-selection-box"
                 onPointerDown={(e) => startDrag('move', e)}
-                title="Kéo để di chuyển component"
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (inlineTextMeta.canEdit) setIsInlineEditingText(true);
+                }}
+                title="Kéo để di chuyển · Nhấp đúp để sửa chữ trực tiếp"
                 style={{
                   position: 'absolute',
                   left: `${activeStageBox.xPct}%`,
@@ -628,15 +1148,63 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                   height: `${activeStageBox.hPct}%`,
                   zIndex: 20,
                 }}
-                className="border-2 border-sky-400 bg-sky-400/10 cursor-move rounded-md group"
+                className="border-2 border-sky-400 bg-sky-400/5 cursor-move rounded-md group"
               >
-                <div className="absolute -top-6 left-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500 text-slate-950 text-[10px] font-bold shadow pointer-events-none whitespace-nowrap">
-                  <Move className="w-2.5 h-2.5" />
-                  <span>Kéo để di chuyển</span>
+                <div className="absolute -top-7 left-0 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-sky-500 text-slate-950 text-[10px] font-bold shadow whitespace-nowrap">
+                  <Move className="w-2.5 h-2.5 pointer-events-none" />
+                  <span className="pointer-events-none">
+                    {selectedTarget?.kind === 'main' ? 'Thành phần gốc (kéo / zoom)' : 'Kéo để di chuyển'}
+                  </span>
+                  {inlineTextMeta.canEdit && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsInlineEditingText((v) => !v);
+                      }}
+                      className="ml-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950 text-sky-300 hover:text-white"
+                    >
+                      <Edit3 className="w-2.5 h-2.5" />
+                      <span>{isInlineEditingText ? 'Đóng' : 'Sửa chữ'}</span>
+                    </button>
+                  )}
                 </div>
 
+                {/* Direct On-Canvas Inline Textarea */}
+                {isInlineEditingText && inlineTextMeta.canEdit && (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute inset-1 z-30 flex flex-col gap-1 bg-slate-950/92 border-2 border-amber-400 rounded-md p-2 shadow-xl"
+                  >
+                    <textarea
+                      autoFocus
+                      data-testid="doc-fs-inline-canvas-textarea"
+                      value={inlineTextMeta.value}
+                      onChange={(e) => setEditableTextForTarget(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                          setIsInlineEditingText(false);
+                        }
+                      }}
+                      placeholder={inlineTextMeta.hint}
+                      className="flex-1 w-full bg-slate-900 text-white text-xs sm:text-sm p-2 rounded border border-slate-700 focus:outline-none focus:border-sky-400 resize-none"
+                    />
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span>{inlineTextMeta.hint}</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsInlineEditingText(false)}
+                        className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold"
+                      >
+                        Xong
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Bottom-Right Corner Resize Handle */}
-                {selectedTarget?.kind !== 'schematic-node' && (
+                {selectedTarget?.kind !== 'schematic-node' && !isInlineEditingText && (
                   <button
                     type="button"
                     aria-label="Kéo góc để phóng to hoặc thu nhỏ"
@@ -649,17 +1217,29 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
             )}
           </div>
 
-          {/* Frame Scrubber Strip */}
-          <div className="mt-3 w-full max-w-[780px] flex items-center gap-3 px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-xs">
+          {/* Frame Scrubber + Play/Pause Strip */}
+          <div className="mt-3 w-full max-w-[820px] flex items-center gap-3 px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-xs">
+            <button
+              type="button"
+              data-testid="doc-fs-play-toggle-btn"
+              onClick={() => setIsPlayingPreview((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] shrink-0"
+            >
+              {isPlayingPreview ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              <span>{isPlayingPreview ? 'Tạm dừng' : 'Xem chạy'}</span>
+            </button>
             <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
-              Khung hình trong cảnh:
+              Khung hình:
             </span>
             <input
               type="range"
               min={0}
               max={Math.max(1, durationFrames - 1)}
               value={localFrame}
-              onChange={(e) => setLocalFrame(Number(e.target.value))}
+              onChange={(e) => {
+                setIsPlayingPreview(false);
+                setLocalFrame(Number(e.target.value));
+              }}
               className="flex-1 accent-amber-500"
             />
             <span className="font-mono text-[11px] text-slate-200 tabular-nums whitespace-nowrap">
@@ -669,14 +1249,24 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
         </div>
 
         {/* Right Layer & Property Inspector */}
-        <aside className="w-full lg:w-[360px] shrink-0 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-4 overflow-y-auto space-y-4 text-xs">
-          {/* Scale Quick Actions */}
+        <aside className="w-full lg:w-[390px] shrink-0 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-4 overflow-y-auto space-y-4 text-xs">
+          {/* Scale & Direct Text Quick Actions */}
           {isCanDragOrResize && (
             <div className="bg-slate-800/70 border border-slate-700 rounded-lg p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-slate-100">Di chuyển &amp; Phóng to / Thu nhỏ</span>
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-bold text-slate-100">Di chuyển &amp; Kích thước</span>
                 {selectedTarget?.kind !== 'schematic-node' && (
                   <div className="flex items-center gap-1">
+                    {inlineTextMeta.canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => setIsInlineEditingText((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>Sửa chữ</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-testid="doc-fs-scale-down-btn"
@@ -701,12 +1291,196 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                 )}
               </div>
               <p className="text-[11px] text-slate-400">
-                Nắm khung xanh trên màn hình để kéo vị trí, hoặc nắm ô vuông vàng ở góc dưới-phải để kéo đổi kích thước.
+                Kéo khung xanh để di chuyển, kéo ô vàng góc dưới-phải để phóng to/thu nhỏ, hoặc nhấp đúp để sửa chữ trực tiếp.
               </p>
             </div>
           )}
 
-          {/* Selected Target Inspector */}
+          {/* MAIN SCENE COMPONENT INSPECTOR */}
+          {selectedTarget?.kind === 'main' && (() => {
+            const tf = scene.mainFrameTransform || {};
+            const bgColor =
+              scene.customCompositionData?.backgroundColor || '#0D1322';
+            const accentColor =
+              scene.customCompositionData?.accentColor ||
+              scene.chapterData?.accentColor ||
+              '#38BDF8';
+            return (
+              <div
+                data-testid="doc-fs-main-inspector"
+                className="bg-slate-800/70 border border-amber-500/40 rounded-lg p-3 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-amber-300 uppercase text-[11px]">
+                    Thành phần gốc · {scene.templateId}
+                  </span>
+                  {scene.mainFrameTransform && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateScene(scene.id, { mainFrameTransform: undefined })}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] bg-slate-700 hover:bg-slate-600 text-slate-100 rounded"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Đặt lại khung</span>
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] text-slate-400 mb-0.5">Tiêu đề cảnh</label>
+                  <input
+                    type="text"
+                    data-testid="doc-fs-text-input"
+                    value={scene.title}
+                    onChange={(e) => updateMainTitleSynced(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white font-semibold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] text-slate-400 mb-0.5">Lời bình / Phụ đề</label>
+                  <textarea
+                    rows={2}
+                    value={scene.narration}
+                    onChange={(e) => onUpdateScene(scene.id, { narration: e.target.value })}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Template cảnh</span>
+                    <select
+                      value={scene.templateId}
+                      onChange={(e) =>
+                        onUpdateScene(scene.id, {
+                          templateId: e.target.value as DocumentaryTemplateId,
+                        })
+                      }
+                      className="mt-0.5 w-full px-2 py-1 text-[11px] bg-slate-950 border border-slate-700 rounded text-white"
+                    >
+                      {(Object.keys(DOCUMENTARY_TEMPLATE_META) as DocumentaryTemplateId[]).map((tid) => (
+                        <option key={tid} value={tid}>
+                          {DOCUMENTARY_TEMPLATE_META[tid].shortLabel}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Bố cục (Layout)</span>
+                    <select
+                      value={scene.layoutMode || 'auto'}
+                      onChange={(e) =>
+                        onUpdateScene(scene.id, {
+                          layoutMode: e.target.value as DocumentarySceneLayoutMode,
+                        })
+                      }
+                      className="mt-0.5 w-full px-2 py-1 text-[11px] bg-slate-950 border border-slate-700 rounded text-white"
+                    >
+                      <option value="auto">Tự động</option>
+                      <option value="full">Toàn khung</option>
+                      <option value="split-left">Chia trái</option>
+                      <option value="split-right">Chia phải</option>
+                      <option value="top-bottom">Trên / Dưới</option>
+                    </select>
+                  </label>
+                </div>
+
+                {/* Transform sliders for moving & zooming root component */}
+                <div className="pt-2 border-t border-slate-700/80 space-y-2">
+                  <div className="text-[10.5px] font-bold text-slate-200">
+                    Dịch chuyển &amp; Tỉ lệ thành phần gốc
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block text-[10px] text-slate-400">
+                      <span>X ({(tf.offsetX ?? 0).toFixed(1)}%)</span>
+                      <input
+                        type="range"
+                        min={-50}
+                        max={50}
+                        step={1}
+                        value={tf.offsetX ?? 0}
+                        onChange={(e) =>
+                          onUpdateScene(scene.id, {
+                            mainFrameTransform: { ...tf, offsetX: Number(e.target.value) },
+                          })
+                        }
+                        className="mt-1 w-full accent-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[10px] text-slate-400">
+                      <span>Y ({(tf.offsetY ?? 0).toFixed(1)}%)</span>
+                      <input
+                        type="range"
+                        min={-50}
+                        max={50}
+                        step={1}
+                        value={tf.offsetY ?? 0}
+                        onChange={(e) =>
+                          onUpdateScene(scene.id, {
+                            mainFrameTransform: { ...tf, offsetY: Number(e.target.value) },
+                          })
+                        }
+                        className="mt-1 w-full accent-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[10px] text-slate-400">
+                      <span>Scale ({Math.round((tf.scale ?? 1) * 100)}%)</span>
+                      <input
+                        type="range"
+                        min={40}
+                        max={180}
+                        step={5}
+                        value={Math.round((tf.scale ?? 1) * 100)}
+                        onChange={(e) =>
+                          onUpdateScene(scene.id, {
+                            mainFrameTransform: { ...tf, scale: Number(e.target.value) / 100 },
+                          })
+                        }
+                        className="mt-1 w-full accent-amber-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* Color Circles for Background & Accent */}
+                <div className="pt-2 border-t border-slate-700/80 space-y-2.5">
+                  <ColorCirclePicker
+                    label="Màu nền chính (Background)"
+                    value={bgColor}
+                    fallback="#0D1322"
+                    onChange={(nextCol) =>
+                      onUpdateScene(scene.id, {
+                        customCompositionData: {
+                          ...(scene.customCompositionData || {}),
+                          backgroundColor: nextCol,
+                          backgroundGradient: undefined,
+                        },
+                      })
+                    }
+                  />
+                  <ColorCirclePicker
+                    label="Màu nhấn chủ đạo (Accent)"
+                    value={accentColor}
+                    fallback="#38BDF8"
+                    onChange={(nextCol) =>
+                      onUpdateScene(scene.id, {
+                        customCompositionData: {
+                          ...(scene.customCompositionData || {}),
+                          accentColor: nextCol,
+                        },
+                        ...(scene.chapterData
+                          ? { chapterData: { ...scene.chapterData, accentColor: nextCol } }
+                          : {}),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* PRIMITIVE INSPECTOR */}
           {selectedTarget?.kind === 'primitive' && primitives[selectedTarget.index] && (() => {
             const prim = primitives[selectedTarget.index];
             const updatePrim = (patch: Partial<DocumentaryCustomPrimitive>) => {
@@ -738,9 +1512,9 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                 </div>
 
                 <div>
-                  <label className="block text-[10.5px] text-slate-400 mb-0.5">Chữ chính</label>
-                  <input
-                    type="text"
+                  <label className="block text-[10.5px] text-slate-400 mb-0.5">Chữ chính (hỗ trợ xuống dòng)</label>
+                  <textarea
+                    rows={2}
                     data-testid="doc-fs-text-input"
                     value={prim.text || ''}
                     onChange={(e) => updatePrim({ text: e.target.value })}
@@ -758,7 +1532,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="block text-[10.5px] text-slate-400">
-                    <span>X (%)</span>
+                    <span>X ({prim.coordSystem === 'stage' ? 'px' : '%'})</span>
                     <input
                       type="number"
                       value={prim.x}
@@ -767,7 +1541,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                     />
                   </label>
                   <label className="block text-[10.5px] text-slate-400">
-                    <span>Y (%)</span>
+                    <span>Y ({prim.coordSystem === 'stage' ? 'px' : '%'})</span>
                     <input
                       type="number"
                       value={prim.y}
@@ -805,19 +1579,58 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                     />
                   </label>
                   <label className="block text-[10.5px] text-slate-400">
-                    <span>Màu nền / Viền</span>
-                    <input
-                      type="text"
-                      value={prim.fill || ''}
-                      onChange={(e) => updatePrim({ fill: e.target.value })}
-                      className="mt-0.5 w-full px-2 py-1 font-mono bg-slate-950 border border-slate-700 rounded text-white"
-                    />
+                    <span>Căn lề chữ</span>
+                    <select
+                      value={prim.align || 'left'}
+                      onChange={(e) =>
+                        updatePrim({ align: e.target.value as 'left' | 'center' | 'right' })
+                      }
+                      className="mt-0.5 w-full px-2 py-1 text-xs bg-slate-950 border border-slate-700 rounded text-white"
+                    >
+                      <option value="left">Trái</option>
+                      <option value="center">Giữa</option>
+                      <option value="right">Phải</option>
+                    </select>
                   </label>
                 </div>
+
+                {/* Color Circles & Swatches */}
+                <div className="pt-2 border-t border-slate-700/80 space-y-2.5">
+                  <ColorCirclePicker
+                    label={prim.shape === 'text' ? 'Màu chữ / Nền' : 'Màu nền (Fill)'}
+                    value={prim.fill}
+                    fallback={prim.shape === 'text' ? '#F8FAFC' : '#0F172A'}
+                    allowTransparent
+                    onChange={(nextCol) =>
+                      updatePrim({ fill: nextCol, backgroundGradient: undefined })
+                    }
+                  />
+                  {prim.shape !== 'line' && prim.shape !== 'arrow' && (
+                    <ColorCirclePicker
+                      label="Màu chữ riêng (Text Color)"
+                      value={prim.textColor}
+                      fallback="#F8FAFC"
+                      onChange={(nextCol) => updatePrim({ textColor: nextCol })}
+                    />
+                  )}
+                  <ColorCirclePicker
+                    label="Màu viền / Nét (Stroke)"
+                    value={prim.stroke}
+                    fallback="#38BDF8"
+                    allowTransparent
+                    onChange={(nextCol) => updatePrim({ stroke: nextCol })}
+                  />
+                </div>
+
+                <AnimationInspectorBlock
+                  animation={prim.animation}
+                  onChange={(nextAnim) => updatePrim({ animation: nextAnim })}
+                />
               </div>
             );
           })()}
 
+          {/* OVERLAY INSPECTOR */}
           {selectedTarget?.kind === 'overlay' && overlays[selectedTarget.index] && (() => {
             const ov = overlays[selectedTarget.index];
             const updateOv = (patch: Partial<DocumentaryComponentOverlay>) => {
@@ -944,10 +1757,25 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                     </select>
                   </div>
                 )}
+
+                <div className="pt-2 border-t border-slate-700/80">
+                  <ColorCirclePicker
+                    label="Màu nhấn Overlay (Accent)"
+                    value={ov.accentColor}
+                    fallback="#38BDF8"
+                    onChange={(nextCol) => updateOv({ accentColor: nextCol })}
+                  />
+                </div>
+
+                <AnimationInspectorBlock
+                  animation={ov.animation}
+                  onChange={(nextAnim) => updateOv({ animation: nextAnim })}
+                />
               </div>
             );
           })()}
 
+          {/* CALLOUT INSPECTOR */}
           {selectedTarget?.kind === 'callout' && callouts[selectedTarget.index] && (() => {
             const cal = callouts[selectedTarget.index];
             const updateCal = (patch: Partial<DocumentaryFocusCallout>) => {
@@ -1003,10 +1831,86 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                     />
                   </label>
                 </div>
+                <ColorCirclePicker
+                  label="Màu Callout"
+                  value={cal.color}
+                  fallback="#F59E0B"
+                  onChange={(nextCol) => updateCal({ color: nextCol })}
+                />
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Xuất hiện lúc ({Math.round((cal.enterAt ?? 0) * 100)}%)</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={90}
+                      step={2}
+                      value={Math.round((cal.enterAt ?? 0) * 100)}
+                      onChange={(e) => updateCal({ enterAt: Number(e.target.value) / 100 })}
+                      className="mt-1 w-full accent-amber-400"
+                    />
+                  </label>
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Ẩn lúc ({Math.round((cal.exitAt ?? 1) * 100)}%)</span>
+                    <input
+                      type="range"
+                      min={10}
+                      max={100}
+                      step={2}
+                      value={Math.round((cal.exitAt ?? 1) * 100)}
+                      onChange={(e) => updateCal({ exitAt: Number(e.target.value) / 100 })}
+                      className="mt-1 w-full accent-rose-400"
+                    />
+                  </label>
+                </div>
               </div>
             );
           })()}
 
+          {/* SCHEMATIC NODE INSPECTOR */}
+          {selectedTarget?.kind === 'schematic-node' &&
+            schematicNodes[selectedTarget.index] &&
+            scene.schematicDiagramData && (() => {
+              const node = schematicNodes[selectedTarget.index];
+              const updateNode = (patch: Partial<typeof node>) => {
+                onUpdateScene(scene.id, {
+                  schematicDiagramData: {
+                    ...scene.schematicDiagramData!,
+                    nodes: schematicNodes.map((n, i) =>
+                      i === selectedTarget.index ? { ...n, ...patch } : n,
+                    ),
+                  },
+                });
+              };
+              return (
+                <div className="bg-slate-800/70 border border-sky-500/40 rounded-lg p-3 space-y-2.5">
+                  <div className="font-bold text-sky-300 uppercase text-[11px]">
+                    Nút sơ đồ #{selectedTarget.index + 1}
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] text-slate-400 mb-0.5">Tên nút</label>
+                    <input
+                      type="text"
+                      data-testid="doc-fs-text-input"
+                      value={node.label}
+                      onChange={(e) => updateNode({ label: e.target.value })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] text-slate-400 mb-0.5">Chú thích</label>
+                    <input
+                      type="text"
+                      value={node.subLabel || ''}
+                      onChange={(e) => updateNode({ subLabel: e.target.value })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+          {/* CAPTION INSPECTOR */}
           {selectedTarget?.kind === 'caption' && (
             <div className="bg-slate-800/70 border border-slate-700 rounded-lg p-3 space-y-2">
               <div className="flex items-center justify-between">
@@ -1021,6 +1925,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
               </div>
               <textarea
                 rows={3}
+                data-testid="doc-fs-text-input"
                 value={scene.narration}
                 onChange={(e) => onUpdateScene(scene.id, { narration: e.target.value })}
                 className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
@@ -1042,7 +1947,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
                   : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              <span className="truncate">Nền cảnh: {scene.title}</span>
+              <span className="truncate">Nền cảnh gốc: {scene.title}</span>
               <span className="text-[10px] opacity-70">{scene.templateId}</span>
             </button>
 

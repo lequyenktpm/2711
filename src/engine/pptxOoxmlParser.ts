@@ -446,8 +446,10 @@ interface ParsedTextSummary {
   bullets?: string[];
   fontSizePx?: number;
   fontWeight?: number | string;
+  fontStyle?: 'normal' | 'italic';
   fontFamily?: string;
   align?: 'left' | 'center' | 'right';
+  verticalAlign?: 'top' | 'middle' | 'bottom';
   textColor?: string;
 }
 
@@ -456,10 +458,16 @@ function extractTxBody(
   themeColors: Record<string, string>,
   ptToStageScale: number,
   defaultTextColor: string,
+  defaultFontSizePx?: number,
 ): ParsedTextSummary | null {
   if (!txBody) return null;
   const paragraphs = findChildren(txBody, 'p');
   if (paragraphs.length === 0) return null;
+
+  const bodyPr = findChild(txBody, 'bodyPr');
+  const anchorAttr = bodyPr?.attrs.anchor;
+  const verticalAlign: 'top' | 'middle' | 'bottom' | undefined =
+    anchorAttr === 'ctr' ? 'middle' : anchorAttr === 'b' ? 'bottom' : anchorAttr === 't' ? 'top' : undefined;
 
   const lstStyle = findChild(txBody, 'lstStyle');
   const lvl1pPr = findChild(lstStyle, 'lvl1pPr');
@@ -468,6 +476,7 @@ function extractTxBody(
   const lines: string[] = [];
   let chosenFontSize: number | undefined;
   let chosenWeight: number | string | undefined;
+  let chosenItalic = false;
   let chosenFamily: string | undefined;
   let chosenAlign: 'left' | 'center' | 'right' | undefined;
   let chosenColor: string | undefined;
@@ -502,6 +511,9 @@ function extractTxBody(
         if (!chosenWeight && rPr?.attrs.b === '1') {
           chosenWeight = 700;
         }
+        if (!chosenItalic && rPr?.attrs.i === '1') {
+          chosenItalic = true;
+        }
         if (!chosenFamily) {
           const latin = findChild(rPr, 'latin') || findChild(rPr, 'ea');
           if (latin?.attrs.typeface && !latin.attrs.typeface.startsWith('+')) {
@@ -528,10 +540,12 @@ function extractTxBody(
   return {
     text: lines.join('\n'),
     ...(lines.length > 1 ? { bullets: lines } : {}),
-    ...(chosenFontSize ? { fontSizePx: chosenFontSize } : {}),
+    ...(chosenFontSize || defaultFontSizePx ? { fontSizePx: chosenFontSize || defaultFontSizePx } : {}),
     ...(chosenWeight ? { fontWeight: chosenWeight } : {}),
+    ...(chosenItalic ? { fontStyle: 'italic' } : {}),
     ...(chosenFamily ? { fontFamily: chosenFamily } : {}),
     ...(chosenAlign ? { align: chosenAlign } : {}),
+    ...(verticalAlign ? { verticalAlign } : {}),
     textColor: chosenColor || lstDefColor || defaultTextColor,
   };
 }
@@ -547,6 +561,22 @@ function mapPptxPrstToShape(
   }
   if (k === 'roundrect') return hasText ? 'card' : 'rect';
   return hasText && k === '' ? 'text' : 'rect';
+}
+
+function extractGradFillFromSpPr(
+  spPr: XmlNode | undefined,
+  themeColors: Record<string, string>,
+): { from: string; to: string; angle?: number } | undefined {
+  const gradFill = findChild(spPr, 'gradFill');
+  if (!gradFill) return undefined;
+  const stops = findAllDesc(gradFill, 'gs');
+  const colors = stops
+    .map((gs) => resolveColorNode(gs, themeColors).color)
+    .filter((c): c is string => Boolean(c));
+  if (colors.length < 2) return undefined;
+  const lin = findChild(gradFill, 'lin');
+  const ang = lin?.attrs.ang ? Math.round(Number(lin.attrs.ang) / 60000) : 135;
+  return { from: colors[0], to: colors[colors.length - 1], angle: ang };
 }
 
 function parsePptxTimingAnimations(
@@ -802,7 +832,52 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
       h: Number(Math.max(1, (box.h / slideHeightEmu) * 100).toFixed(2)),
     });
 
-    const walkSpTree = (container: XmlNode | undefined, grp?: GroupTransform) => {
+    // Build placeholder geometry lookup & default text style sizes from layout + master
+    const placeholderBoxes = new Map<string, XfrmBox>();
+    const collectPlaceholders = (ast: XmlNode | undefined) => {
+      const tree = findFirstDesc(ast, 'spTree');
+      if (!tree) return;
+      for (const sp of findAllDesc(tree, 'sp')) {
+        const ph = findFirstDesc(findChild(sp, 'nvSpPr'), 'ph');
+        if (!ph) continue;
+        const box = readXfrm(findChild(findChild(sp, 'spPr'), 'xfrm'));
+        if (!box) continue;
+        const pType = ph.attrs.type || 'body';
+        const pIdx = ph.attrs.idx || '';
+        const keyExact = `${pType}:${pIdx}`;
+        if (!placeholderBoxes.has(keyExact)) placeholderBoxes.set(keyExact, box);
+        if (!placeholderBoxes.has(pType)) placeholderBoxes.set(pType, box);
+      }
+    };
+    collectPlaceholders(masterAst);
+    collectPlaceholders(layoutAst);
+
+    const resolveTxStyleDefaults = (phType?: string): { fontSizePx?: number; color?: string } => {
+      const txStyles = findFirstDesc(masterAst, 'txStyles');
+      if (!txStyles) return {};
+      const styleNode =
+        phType === 'title' || phType === 'ctrTitle'
+          ? findChild(txStyles, 'titleStyle')
+          : phType === 'body' || phType === 'subTitle'
+            ? findChild(txStyles, 'bodyStyle')
+            : findChild(txStyles, 'otherStyle');
+      const lvl1 = findChild(styleNode, 'lvl1pPr');
+      const defRPr = findChild(lvl1, 'defRPr');
+      const szRaw = Number(defRPr?.attrs.sz);
+      const fontSizePx =
+        Number.isFinite(szRaw) && szRaw > 0
+          ? Math.max(12, Math.min(180, Math.round((szRaw / 100) * ptToStageScale)))
+          : undefined;
+      const color = resolveColorNode(findChild(defRPr, 'solidFill'), themeColors).color;
+      return { fontSizePx, color };
+    };
+
+    const walkSpTree = (
+      container: XmlNode | undefined,
+      activeRels: Record<string, { target: string; type: string }>,
+      skipPlaceholders: boolean,
+      grp?: GroupTransform,
+    ) => {
       if (!container) return;
       for (const ch of container.children) {
         if (ch.localName === 'grpSp') {
@@ -819,14 +894,14 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
             const outer = applyGroupTransform(box, grp);
             const xScale = outer.w / cw;
             const yScale = outer.h / chh;
-            walkSpTree(ch, {
+            walkSpTree(ch, activeRels, skipPlaceholders, {
               xOffset: outer.x - cx * xScale,
               yOffset: outer.y - cy * yScale,
               xScale,
               yScale,
             });
           } else {
-            walkSpTree(ch, grp);
+            walkSpTree(ch, activeRels, skipPlaceholders, grp);
           }
           continue;
         }
@@ -840,9 +915,9 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
           const embedId = blip?.attrs['r:embed'] || blip?.attrs.embed;
           const spPr = findChild(ch, 'spPr');
           const rawBox = readXfrm(findChild(spPr, 'xfrm'));
-          if (!embedId || !sldRels[embedId] || !rawBox) continue;
+          if (!embedId || !activeRels[embedId] || !rawBox) continue;
 
-          const mediaPath = normalizeZipPath(sldRels[embedId].target);
+          const mediaPath = normalizeZipPath(activeRels[embedId].target);
           referencedMediaPaths.push(mediaPath);
           const absBox = applyGroupTransform(rawBox, grp);
           const pct = toPctBox(absBox);
@@ -880,6 +955,8 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
           const ln = findChild(spPr, 'ln');
           const strokeCol = resolveColorNode(findChild(ln, 'solidFill'), themeColors).color || '#F59E0B';
           const lnWidthPx = ln?.attrs.w ? Math.max(1.5, Math.min(10, Number(ln.attrs.w) / 12700)) : 3;
+          const prstDash = findChild(ln, 'prstDash')?.attrs.val;
+          const dashArray = prstDash && prstDash !== 'solid' ? '8 5' : undefined;
           const tailEnd = findChild(ln, 'tailEnd');
           const hasArrow = Boolean(tailEnd && tailEnd.attrs.type && tailEnd.attrs.type !== 'none');
 
@@ -898,6 +975,7 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
             x2,
             y2,
             stroke: strokeCol,
+            ...(dashArray ? { dashArray } : {}),
             lineWidth: lnWidthPx,
             layerOrder: layerCounter++,
             animation: animMap.get(spid) || { entrance: 'draw', exit: 'none', enterAt: 0.08 },
@@ -909,9 +987,19 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
           const nvPr = findChild(ch, 'nvSpPr');
           const cNvPr = findChild(nvPr, 'cNvPr');
           const ph = findFirstDesc(nvPr, 'ph');
+          if (skipPlaceholders && ph) continue;
+
           const spid = cNvPr?.attrs.id || '';
           const spPr = findChild(ch, 'spPr');
-          const rawBox = readXfrm(findChild(spPr, 'xfrm'));
+          let rawBox = readXfrm(findChild(spPr, 'xfrm'));
+          if (!rawBox && ph) {
+            const pType = ph.attrs.type || 'body';
+            const pIdx = ph.attrs.idx || '';
+            rawBox =
+              placeholderBoxes.get(`${pType}:${pIdx}`) ||
+              placeholderBoxes.get(pType) ||
+              null;
+          }
           if (!rawBox) continue;
 
           const absBox = applyGroupTransform(rawBox, grp);
@@ -919,25 +1007,47 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
           const prstGeom = findChild(spPr, 'prstGeom');
           const prst = prstGeom?.attrs.prst;
 
+          // Read roundRect corner radius adjustment if present
+          let cornerRadius: number | undefined;
+          if (prst === 'roundRect') {
+            const gd = findFirstDesc(prstGeom, 'gd');
+            const fmla = gd?.attrs.fmla || '';
+            const valMatch = fmla.match(/val\s+(\d+)/);
+            const adj = valMatch ? Number(valMatch[1]) / 100000 : 0.16667;
+            const minSidePx = Math.min(
+              (pct.w / 100) * (aspectRatio === '16:9' ? 1920 : 1080),
+              (pct.h / 100) * stageHeightPx,
+            );
+            cornerRadius = Math.max(4, Math.min(48, Math.round(minSidePx * adj)));
+          } else if (prst === 'rect') {
+            cornerRadius = 0;
+          }
+
           const noFill = Boolean(findChild(spPr, 'noFill'));
+          const gradFill = noFill ? undefined : extractGradFillFromSpPr(spPr, themeColors);
           const solidFillNode = findChild(spPr, 'solidFill');
           const fillResolved = noFill ? {} : resolveColorNode(solidFillNode, themeColors);
           const lnNode = findChild(spPr, 'ln');
           const noLn = Boolean(findChild(lnNode, 'noFill'));
           const strokeResolved = noLn ? {} : resolveColorNode(findChild(lnNode, 'solidFill'), themeColors);
+          const prstDash = !noLn ? findChild(lnNode, 'prstDash')?.attrs.val : undefined;
+          const dashArray = prstDash && prstDash !== 'solid' ? '8 5' : undefined;
 
           const styleNode = findChild(ch, 'style');
           const styleFillColor =
-            !noFill && !fillResolved.color
+            !noFill && !fillResolved.color && !gradFill
               ? resolveColorNode(findChild(styleNode, 'fillRef'), themeColors).color
               : undefined;
-          const fillColor = fillResolved.color || styleFillColor || 'transparent';
+          const fillColor = fillResolved.color || gradFill?.from || styleFillColor || 'transparent';
 
+          const txDefaults = resolveTxStyleDefaults(ph?.attrs.type);
           const txSummary = extractTxBody(
             findChild(ch, 'txBody'),
             themeColors,
             ptToStageScale,
-            fillColor !== 'transparent' ? getContrastFallbackTextColor(fillColor) : defaultTextColor,
+            txDefaults.color ||
+              (fillColor !== 'transparent' ? getContrastFallbackTextColor(fillColor) : defaultTextColor),
+            txDefaults.fontSizePx,
           );
 
           if (ph?.attrs.type === 'title' || ph?.attrs.type === 'ctrTitle') {
@@ -947,12 +1057,24 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
           }
 
           // Skip completely empty transparent placeholder frames
-          if (!txSummary && fillColor === 'transparent' && !strokeResolved.color) {
+          if (!txSummary && fillColor === 'transparent' && !strokeResolved.color && !gradFill) {
             continue;
           }
 
           const shape = mapPptxPrstToShape(prst, Boolean(txSummary));
-          const isTransparentText = shape === 'text' || (fillColor === 'transparent' && !strokeResolved.color);
+          const isTransparentText =
+            shape === 'text' || (fillColor === 'transparent' && !strokeResolved.color && !gradFill);
+          const prstLower = String(prst || '').toLowerCase();
+          const arrowDir: DocumentaryCustomPrimitive['arrowDirection'] | undefined =
+            prstLower === 'rightarrow'
+              ? 'right'
+              : prstLower === 'leftarrow'
+                ? 'left'
+                : prstLower === 'uparrow'
+                  ? 'up'
+                  : prstLower === 'downarrow'
+                    ? 'down'
+                    : undefined;
 
           primitives.push({
             id: `pptx-s${idx + 1}-sp-${layerCounter}`,
@@ -965,15 +1087,29 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
             h: pct.h,
             ...(shape === 'ellipse' ? { rx: pct.w / 2, ry: pct.h / 2 } : {}),
             ...(shape === 'arrow'
-              ? {
-                  x: pct.x,
-                  y: Number((pct.y + pct.h / 2).toFixed(2)),
-                  x2: Number((pct.x + pct.w).toFixed(2)),
-                  y2: Number((pct.y + pct.h / 2).toFixed(2)),
-                }
+              ? arrowDir === 'up' || arrowDir === 'down'
+                ? {
+                    x: Number((pct.x + pct.w / 2).toFixed(2)),
+                    y: arrowDir === 'down' ? pct.y : Number((pct.y + pct.h).toFixed(2)),
+                    x2: Number((pct.x + pct.w / 2).toFixed(2)),
+                    y2: arrowDir === 'down' ? Number((pct.y + pct.h).toFixed(2)) : pct.y,
+                    arrowDirection: arrowDir,
+                  }
+                : {
+                    x: arrowDir === 'left' ? Number((pct.x + pct.w).toFixed(2)) : pct.x,
+                    y: Number((pct.y + pct.h / 2).toFixed(2)),
+                    x2: arrowDir === 'left' ? pct.x : Number((pct.x + pct.w).toFixed(2)),
+                    y2: Number((pct.y + pct.h / 2).toFixed(2)),
+                    ...(arrowDir ? { arrowDirection: arrowDir } : {}),
+                  }
               : {}),
             fill: fillColor,
-            stroke: strokeResolved.color || 'none',
+            ...(gradFill ? { backgroundGradient: gradFill } : {}),
+            stroke:
+              strokeResolved.color ||
+              (shape === 'arrow' && fillColor !== 'transparent' ? fillColor : 'none'),
+            ...(dashArray ? { dashArray } : {}),
+            ...(cornerRadius !== undefined ? { cornerRadius, radius: cornerRadius } : {}),
             lineWidth: lnNode?.attrs.w ? Math.max(1, Math.min(8, Number(lnNode.attrs.w) / 12700)) : 2,
             ...(fillResolved.opacity !== undefined ? { opacity: fillResolved.opacity } : {}),
             rotation: absBox.rotDeg,
@@ -984,8 +1120,10 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
                   textColor: txSummary.textColor,
                   fontSize: txSummary.fontSizePx || 24,
                   fontWeight: txSummary.fontWeight || (ph?.attrs.type === 'title' ? 700 : 500),
+                  ...(txSummary.fontStyle ? { fontStyle: txSummary.fontStyle } : {}),
                   ...(txSummary.fontFamily ? { fontFamily: txSummary.fontFamily } : {}),
                   align: txSummary.align || (ph?.attrs.type === 'ctrTitle' ? 'center' : 'left'),
+                  ...(txSummary.verticalAlign ? { verticalAlign: txSummary.verticalAlign } : {}),
                   maxLines: 14,
                 }
               : {}),
@@ -1039,7 +1177,8 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
                 y: pct.y,
                 w: pct.w,
                 h: pct.h,
-                radius: 2,
+                cornerRadius: 0,
+                radius: 0,
                 fill: cellBg,
                 stroke: 'rgba(148, 163, 184, 0.45)',
                 lineWidth: 1,
@@ -1048,6 +1187,7 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
                 fontSize: tx?.fontSizePx || 18,
                 fontWeight: ri === 0 ? 700 : 500,
                 align: tx?.align || 'left',
+                verticalAlign: tx?.verticalAlign || 'middle',
                 maxLines: 4,
                 layerOrder: layerCounter++,
                 animation: { entrance: 'fade', exit: 'none', enterAt: Math.min(0.6, ri * 0.06) },
@@ -1060,8 +1200,14 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
       }
     };
 
+    // Walk decorative master & layout elements (unless slide explicitly hides master/layout graphics)
+    const showMasterSp = sldAst.attrs.showMasterSp !== '0';
+    if (showMasterSp) {
+      walkSpTree(findFirstDesc(masterAst, 'spTree'), masterRels, true);
+      walkSpTree(findFirstDesc(layoutAst, 'spTree'), layoutRels, true);
+    }
     const spTree = findFirstDesc(sldAst, 'spTree');
-    walkSpTree(spTree);
+    walkSpTree(spTree, sldRels, false);
 
     // Speaker notes
     let speakerNotes = '';

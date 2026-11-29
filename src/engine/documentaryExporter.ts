@@ -12,11 +12,14 @@ import {
   recalculateDocumentaryTiming,
 } from './documentarySchema';
 import {
+  DocumentaryOutroSvg,
   DocumentarySceneSvg,
+  DocumentaryWatermarkSvg,
   getArchivalPhotoFrameRect,
   getDocumentaryDimensions,
   isDenseDetailScene,
 } from '../components/documentary/DocumentarySvgTemplates';
+import type { WatermarkOutroConfig } from './types';
 import {
   ExportResolutionId,
   RESOLUTION_OPTIONS,
@@ -752,6 +755,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
   resolvedAssetsBySceneId: Record<string, string>;
   audioFile: File | null;
   showNarrationCaption?: boolean;
+  watermarkOutro?: WatermarkOutroConfig;
   onProgress: (info: { stage: 'rendering' | 'verifying'; progress: number; stageLabel: string }) => void;
   signal?: AbortSignal;
 }): Promise<DocumentaryExportResult> {
@@ -763,9 +767,12 @@ export async function renderAndVerifyDocumentaryMp4(params: {
     resolvedAssetsBySceneId,
     audioFile,
     showNarrationCaption = true,
+    watermarkOutro,
     onProgress,
     signal,
   } = params;
+
+  const effectiveWmOutro = watermarkOutro || storyboard.watermarkOutro;
 
   checkAborted(signal);
   const { width, height } = resolveDocumentaryExportSize(aspectRatio, resolution);
@@ -777,8 +784,9 @@ export async function renderAndVerifyDocumentaryMp4(params: {
     stageLabel: 'Đang nạp ảnh & video tư liệu vào bộ nhớ render...',
   });
 
-  // Preload all scene images as inlined data: URLs and scene videos into seekable HTMLVideoElements
+  // Preload all scene images (including embedded customPrimitives images) as inlined data: URLs
   const inlinedDataUrls: Record<string, string> = {};
+  const inlinedPrimImages: Record<string, string> = {};
   const videoHandles: Record<string, { video: HTMLVideoElement; objectUrl: string }> = {};
   const scaleX = width / stageDims.width;
   const scaleY = height / stageDims.height;
@@ -804,6 +812,14 @@ export async function renderAndVerifyDocumentaryMp4(params: {
     if (rawUrl) {
       const dataUrl = await preloadImageAsDataUrl(rawUrl, signal);
       if (dataUrl) inlinedDataUrls[sc.id] = dataUrl;
+    }
+    if (Array.isArray(sc.customPrimitives)) {
+      for (const p of sc.customPrimitives) {
+        if (p.shape === 'image' && p.imageUrl && !inlinedPrimImages[p.imageUrl]) {
+          const dataUrl = await preloadImageAsDataUrl(p.imageUrl, signal);
+          if (dataUrl) inlinedPrimImages[p.imageUrl] = dataUrl;
+        }
+      }
     }
     const rawVideoUrl =
       sc.videoUrl ||
@@ -872,11 +888,42 @@ export async function renderAndVerifyDocumentaryMp4(params: {
     }
 
     // Build exact frame schedule matching DocumentaryComposition
-    const sceneSchedule = storyboard.scenes.map((scene) => ({
-      scene,
-      durationFrames: Math.max(15, Math.round(scene.durationSec * fps)),
-    }));
-    const totalFrames = sceneSchedule.reduce((acc, s) => acc + s.durationFrames, 0);
+    const sceneSchedule = storyboard.scenes.map((scene) => {
+      const rewrittenPrimitives =
+        Array.isArray(scene.customPrimitives) && scene.customPrimitives.length > 0
+          ? scene.customPrimitives.map((p) =>
+              p.shape === 'image' && p.imageUrl && inlinedPrimImages[p.imageUrl]
+                ? { ...p, imageUrl: inlinedPrimImages[p.imageUrl] }
+                : p,
+            )
+          : scene.customPrimitives;
+      return {
+        scene:
+          rewrittenPrimitives !== scene.customPrimitives
+            ? { ...scene, customPrimitives: rewrittenPrimitives }
+            : scene,
+        durationFrames: Math.max(15, Math.round(scene.durationSec * fps)),
+      };
+    });
+    const outroFrames =
+      effectiveWmOutro && Number(effectiveWmOutro.outroSeconds) > 0
+        ? Math.max(15, Math.round(Number(effectiveWmOutro.outroSeconds) * fps))
+        : 0;
+    const totalFrames =
+      sceneSchedule.reduce((acc, s) => acc + s.durationFrames, 0) + outroFrames;
+
+    const watermarkSvgMarkup =
+      effectiveWmOutro?.watermarkEnabled && effectiveWmOutro.watermarkText?.trim()
+        ? renderToStaticMarkup(
+            React.createElement(DocumentaryWatermarkSvg, {
+              config: effectiveWmOutro,
+              aspectRatio,
+            }),
+          ).replace(
+            /^<svg([^>]*)width="100%"\s+height="100%"/,
+            `<svg$1width="${stageDims.width}" height="${stageDims.height}"`,
+          )
+        : null;
 
     const BATCH_MAX_BYTES = 5 * 1024 * 1024;
     let batchChunks: BlobPart[] = [];
@@ -973,6 +1020,10 @@ export async function renderAndVerifyDocumentaryMp4(params: {
           await renderSvgMarkupToCanvas(sizedSvg, ctx, width, height, opacity, false);
         }
 
+        if (watermarkSvgMarkup) {
+          await renderSvgMarkupToCanvas(watermarkSvgMarkup, ctx, width, height, 1, true);
+        }
+
         const jpegBlob = await new Promise<Blob>((resolve, reject) => {
           canvas.toBlob(
             (b) => (b ? resolve(b) : reject(new Error('Canvas toBlob JPEG failed'))),
@@ -995,6 +1046,50 @@ export async function renderAndVerifyDocumentaryMp4(params: {
             stage: 'rendering',
             progress: 0.08 + frac * 0.78,
             stageLabel: `Đang render cảnh ${scene.index + 1}/${sceneSchedule.length} · Khung ${globalFrame}/${totalFrames} (${Math.round(frac * 100)}%)`,
+          });
+        }
+      }
+    }
+
+    if (outroFrames > 0 && effectiveWmOutro) {
+      for (let localFrame = 0; localFrame < outroFrames; localFrame++) {
+        checkAborted(signal);
+        const outroMarkup = renderToStaticMarkup(
+          React.createElement(DocumentaryOutroSvg, {
+            config: effectiveWmOutro,
+            aspectRatio,
+            localFrame,
+            durationFrames: outroFrames,
+            title: storyboard.title,
+          }),
+        ).replace(
+          /^<svg([^>]*)width="100%"\s+height="100%"/,
+          `<svg$1width="${stageDims.width}" height="${stageDims.height}"`,
+        );
+        await renderSvgMarkupToCanvas(outroMarkup, ctx, width, height, 1, false);
+        if (watermarkSvgMarkup) {
+          await renderSvgMarkupToCanvas(watermarkSvgMarkup, ctx, width, height, 1, true);
+        }
+
+        const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error('Canvas toBlob JPEG failed'))),
+            'image/jpeg',
+            0.9,
+          );
+        });
+        batchChunks.push(jpegBlob);
+        batchBytes += jpegBlob.size;
+        if (batchChunks.length >= 16 || batchBytes >= BATCH_MAX_BYTES) {
+          await flushBatch();
+        }
+        globalFrame += 1;
+        if (globalFrame % 6 === 0 || globalFrame === totalFrames) {
+          const frac = globalFrame / totalFrames;
+          onProgress({
+            stage: 'rendering',
+            progress: 0.08 + frac * 0.78,
+            stageLabel: `Đang render Outro · Khung ${globalFrame}/${totalFrames} (${Math.round(frac * 100)}%)`,
           });
         }
       }
@@ -1025,6 +1120,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
         fileName: cleanStem,
         saveToDisk: true,
         sourceTab: 'Documentary Studio',
+        padAudioWithSilence: Boolean(audioFile && outroFrames > 0),
         companionText: `${storyboard.title}\n${storyboard.subtitle}\n\n${companionScript}`,
       }),
     });

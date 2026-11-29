@@ -4104,6 +4104,75 @@ Return ONLY valid JSON with keys:
     }
   });
 
+  app.post('/api/documentary/convert-pptx', express.raw({ type: () => true, limit: '150mb' }), async (req, res) => {
+    const { execFile } = await import('child_process');
+    const execPromise = (cmd: string, args: string[], timeout = 120000) =>
+      new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+        execFile(cmd, args, { timeout }, (err, stdout, stderr) => {
+          if (err) reject(new Error(stderr || err.message));
+          else resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+        });
+      });
+
+    let sofficeBin: string | null = null;
+    for (const candidate of ['soffice', 'libreoffice']) {
+      try {
+        await execPromise('which', [candidate], 5000);
+        sofficeBin = candidate;
+        break;
+      } catch {
+        // try next
+      }
+    }
+
+    if (!sofficeBin) {
+      res.json({
+        ok: false,
+        available: false,
+        reason:
+          'Server cloud hiện tại chưa cài LibreOffice (soffice) để chuyển .pptx thành video MP4 nguyên bản. Ứng dụng đang sử dụng trình đọc OOXML nâng cấp để hiển thị lại hình/màu/chữ từng slide, hoặc bạn có thể xuất .pptx thành .mp4 từ PowerPoint rồi upload/đính kèm slide-*.mp4 vào từng cảnh hoặc gói .zip.',
+      });
+      return;
+    }
+
+    const tmpDir = path.join(os.tmpdir(), `pptx-conv-${crypto.randomUUID()}`);
+    try {
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      if (rawBuf.length < 32) {
+        res.status(400).json({ ok: false, available: true, error: 'File .pptx rỗng hoặc không hợp lệ.' });
+        return;
+      }
+      await fs.promises.mkdir(tmpDir, { recursive: true });
+      const pptxPath = path.join(tmpDir, 'input.pptx');
+      await fs.promises.writeFile(pptxPath, rawBuf);
+
+      await execPromise(sofficeBin, ['--headless', '--convert-to', 'pdf', '--outdir', tmpDir, pptxPath], 120000);
+      const pdfPath = path.join(tmpDir, 'input.pdf');
+      await execPromise('pdftoppm', ['-png', '-r', '150', pdfPath, path.join(tmpDir, 'slide')], 120000);
+
+      const generatedFiles = (await fs.promises.readdir(tmpDir))
+        .filter((f) => /^slide-\d+\.png$/i.test(f))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+      const slidesOut: Array<{ slideIndex: number; asset: Awaited<ReturnType<typeof saveUploadedDocumentaryBinaryAsset>> }> = [];
+      for (let i = 0; i < generatedFiles.length; i++) {
+        const pngBuf = await fs.promises.readFile(path.join(tmpDir, generatedFiles[i]));
+        const saved = await saveUploadedDocumentaryBinaryAsset(`pptx-rendered-${i + 1}.png`, 'image/png', pngBuf);
+        slidesOut.push({ slideIndex: i, asset: saved });
+      }
+
+      res.json({ ok: true, available: true, slides: slidesOut });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        available: Boolean(sofficeBin),
+        error: err instanceof Error ? err.message : 'Lỗi chuyển đổi PowerPoint trên server.',
+      });
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
   app.post('/api/render/start', express.json({ limit: '1mb' }), async (req, res) => {
     try {
       const requestedFps = Number(req.body?.fps ?? 30);

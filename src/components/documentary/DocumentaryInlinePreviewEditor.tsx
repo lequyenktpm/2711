@@ -1,5 +1,5 @@
 import React from 'react';
-import { Maximize2, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Maximize2, RotateCcw, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   DocumentaryComponentOverlay,
   DocumentaryCustomPrimitive,
@@ -199,20 +199,29 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
             />
           </div>
           <div>
-            <label className="block text-[10.5px] text-slate-600 mb-0.5">Vị trí đặt</label>
-            <select
-              value={ov.placement || 'auto'}
-              onChange={(e) =>
-                updateOv({ placement: e.target.value as DocumentaryOverlayPlacement })
-              }
-              className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-            >
-              {OVERLAY_PLACEMENTS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
+            <label className="block text-[10.5px] text-slate-600 mb-0.5">Màu nhấn &amp; Vị trí đặt</label>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="color"
+                aria-label="Chọn màu nhấn Overlay"
+                value={/^#[0-9a-f]{6}$/i.test(ov.accentColor || '') ? ov.accentColor : '#38BDF8'}
+                onChange={(e) => updateOv({ accentColor: e.target.value })}
+                className="w-7 h-7 rounded-full border border-slate-300 cursor-pointer shrink-0 p-0 bg-white"
+              />
+              <select
+                value={ov.placement || 'auto'}
+                onChange={(e) =>
+                  updateOv({ placement: e.target.value as DocumentaryOverlayPlacement })
+                }
+                className="flex-1 min-w-0 px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+              >
+                {OVERLAY_PLACEMENTS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -345,6 +354,35 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
                 value={prim.h ?? 12}
                 onChange={(e) => updatePrim({ h: Math.max(4, Number(e.target.value) || 10) })}
                 className="mt-0.5 w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+              />
+            </label>
+          </div>
+          <div className="sm:col-span-2 flex flex-wrap items-center gap-3 pt-1">
+            <label className="inline-flex items-center gap-1.5 text-[10.5px] text-slate-700">
+              <span>Màu nền/chữ:</span>
+              <input
+                type="color"
+                value={/^#[0-9a-f]{6}$/i.test(prim.fill || '') ? prim.fill : '#0F172A'}
+                onChange={(e) => updatePrim({ fill: e.target.value })}
+                className="w-6 h-6 rounded-full border border-slate-300 cursor-pointer p-0 bg-white"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-[10.5px] text-slate-700">
+              <span>Màu chữ:</span>
+              <input
+                type="color"
+                value={/^#[0-9a-f]{6}$/i.test(prim.textColor || '') ? prim.textColor : '#F8FAFC'}
+                onChange={(e) => updatePrim({ textColor: e.target.value })}
+                className="w-6 h-6 rounded-full border border-slate-300 cursor-pointer p-0 bg-white"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-[10.5px] text-slate-700">
+              <span>Màu viền:</span>
+              <input
+                type="color"
+                value={/^#[0-9a-f]{6}$/i.test(prim.stroke || '') ? prim.stroke : '#38BDF8'}
+                onChange={(e) => updatePrim({ stroke: e.target.value })}
+                className="w-6 h-6 rounded-full border border-slate-300 cursor-pointer p-0 bg-white"
               />
             </label>
           </div>
@@ -716,6 +754,32 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
         </div>
         <div className="flex items-center gap-1.5">
           {FullscreenBtn}
+          <button
+            type="button"
+            onClick={() => scaleCurrentTarget(-0.1)}
+            title="Thu nhỏ khung gốc"
+            className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+          >
+            <ZoomOut className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => scaleCurrentTarget(0.1)}
+            title="Phóng to khung gốc"
+            className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+          >
+            <ZoomIn className="w-3 h-3" />
+          </button>
+          {scene.mainFrameTransform && (
+            <button
+              type="button"
+              onClick={() => onUpdateScene(scene.id, { mainFrameTransform: undefined })}
+              title="Đặt lại vị trí & tỉ lệ gốc"
+              className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+            >
+              <RotateCcw className="w-3 h-3" />
+            </button>
+          )}
           {hasImageOrVideo && (
             <button
               type="button"

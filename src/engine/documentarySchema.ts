@@ -56,10 +56,13 @@ export interface DocumentaryCustomPrimitive {
   y2?: number;
   points?: Array<[number, number]>;
   fill?: string;
+  backgroundGradient?: { from: string; to: string; angle?: number };
   stroke?: string;
+  dashArray?: string;
   textColor?: string;
   lineWidth?: number;
   radius?: number;
+  cornerRadius?: number;
   rotation?: number;
   opacity?: number;
   text?: string;
@@ -67,8 +70,10 @@ export interface DocumentaryCustomPrimitive {
   bullets?: string[];
   fontSize?: number;
   fontWeight?: number | string;
+  fontStyle?: 'normal' | 'italic';
   fontFamily?: string;
   align?: 'left' | 'center' | 'right';
+  verticalAlign?: 'top' | 'middle' | 'bottom';
   maxLines?: number;
   progressPercent?: number;
   layerOrder?: number;
@@ -76,6 +81,7 @@ export interface DocumentaryCustomPrimitive {
   assetId?: string;
   assetPath?: string;
   imageFit?: 'cover' | 'contain';
+  arrowDirection?: 'right' | 'left' | 'up' | 'down';
   pptxShapeName?: string;
   animation?: DocumentaryElementAnimation;
 }
@@ -321,6 +327,7 @@ export interface DocumentaryScene {
   pptxSlideIndex?: number;
   pptxNativeSlide?: boolean;
   sourceUrl?: string;
+  mainFrameTransform?: { offsetX?: number; offsetY?: number; scale?: number };
   chapterData?: ChapterCardPayload;
   archivalPhotoData?: ArchivalPhotoPayload;
   documentZoomData?: DocumentZoomPayload;
@@ -971,10 +978,23 @@ function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] |
             .map((pt) => [Number(pt[0]), Number(pt[1])] as [number, number])
         : undefined,
       fill: str(obj.fill),
+      ...(obj.backgroundGradient && typeof obj.backgroundGradient === 'object'
+        ? {
+            backgroundGradient: {
+              from: String((obj.backgroundGradient as Record<string, unknown>).from || '#1E293B'),
+              to: String((obj.backgroundGradient as Record<string, unknown>).to || '#0F172A'),
+              ...(typeof (obj.backgroundGradient as Record<string, unknown>).angle === 'number'
+                ? { angle: Number((obj.backgroundGradient as Record<string, unknown>).angle) }
+                : {}),
+            },
+          }
+        : {}),
       stroke: str(obj.stroke),
+      ...(str(obj.dashArray) ? { dashArray: str(obj.dashArray) } : {}),
       textColor: str(obj.textColor) || str(obj.color),
       lineWidth: num(obj.lineWidth),
       radius: num(obj.radius),
+      cornerRadius: num(obj.cornerRadius),
       rotation: num(obj.rotation),
       opacity: typeof obj.opacity === 'number' && Number.isFinite(obj.opacity) ? Math.max(0, Math.min(1, obj.opacity)) : undefined,
       text: typeof obj.text === 'string' ? obj.text : undefined,
@@ -985,11 +1005,15 @@ function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] |
         typeof obj.fontWeight === 'number' || typeof obj.fontWeight === 'string'
           ? obj.fontWeight
           : undefined,
+      ...(obj.fontStyle === 'italic' || obj.fontStyle === 'normal' ? { fontStyle: obj.fontStyle } : {}),
       fontFamily: str(obj.fontFamily),
       align:
         obj.align === 'left' || obj.align === 'right' || obj.align === 'center'
           ? obj.align
           : undefined,
+      ...(obj.verticalAlign === 'top' || obj.verticalAlign === 'middle' || obj.verticalAlign === 'bottom'
+        ? { verticalAlign: obj.verticalAlign }
+        : {}),
       maxLines: num(obj.maxLines),
       progressPercent: num(obj.progressPercent),
       layerOrder: num(obj.layerOrder),
@@ -997,6 +1021,12 @@ function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] |
       assetId: str(obj.assetId),
       assetPath: str(obj.assetPath),
       imageFit: obj.imageFit === 'cover' || obj.imageFit === 'contain' ? obj.imageFit : undefined,
+      ...(obj.arrowDirection === 'right' ||
+      obj.arrowDirection === 'left' ||
+      obj.arrowDirection === 'up' ||
+      obj.arrowDirection === 'down'
+        ? { arrowDirection: obj.arrowDirection }
+        : {}),
       pptxShapeName: str(obj.pptxShapeName),
       animation: normalizeElementAnimation(obj.animation),
     });
@@ -1275,13 +1305,18 @@ export function ensureTemplatePayloadDefaults(
   const resolvedPptxNative = Boolean(
     scene.pptxNativeSlide || scene.customCompositionData?.pptxNativeSlide,
   );
+  const explicitDenseVisual = Boolean(
+    scene.denseVisualContent ||
+      archRaw?.denseVisualContent ||
+      docRaw?.denseVisualContent ||
+      customRaw?.denseVisualContent,
+  );
   const resolvedDenseVisual = Boolean(
-    !resolvedPptxNative &&
-      (scene.denseVisualContent ||
-        archRaw?.denseVisualContent ||
-        docRaw?.denseVisualContent ||
-        customRaw?.denseVisualContent ||
-        (resolvedCallouts && resolvedCallouts.length > 0 && !(Array.isArray(scene.customPrimitives) && scene.customPrimitives.length > 0))),
+    explicitDenseVisual ||
+      (!resolvedPptxNative &&
+        resolvedCallouts &&
+        resolvedCallouts.length > 0 &&
+        !(Array.isArray(scene.customPrimitives) && scene.customPrimitives.length > 0)),
   );
   const resolvedImageFit: 'cover' | 'contain' | undefined =
     scene.imageFit === 'contain' ||

@@ -103,6 +103,18 @@ export function moveTargetByDeltaPercent(
     };
   }
 
+  if (target.kind === 'main') {
+    const tf = scene.mainFrameTransform || {};
+    return {
+      mainFrameTransform: {
+        ...tf,
+        offsetX: round1(clamp((tf.offsetX ?? 0) + dxPercent, -60, 60)),
+        offsetY: round1(clamp((tf.offsetY ?? 0) + dyPercent, -60, 60)),
+        scale: tf.scale ?? 1,
+      },
+    };
+  }
+
   return null;
 }
 
@@ -225,6 +237,25 @@ export function resizeOrScaleTarget(
       scene,
       callouts.map((item, i) => (i === target.index ? nextCal : item)),
     );
+  }
+
+  if (target.kind === 'main') {
+    const tf = scene.mainFrameTransform || {};
+    const curScale = tf.scale ?? 1;
+    const explicitDelta =
+      typeof explicitWidthDeltaPct === 'number' || typeof explicitHeightDeltaPct === 'number'
+        ? ((explicitWidthDeltaPct || 0) + (explicitHeightDeltaPct || 0)) * 0.008
+        : 0;
+    const nextScale =
+      explicitDelta !== 0 ? curScale + explicitDelta : curScale * factor;
+    return {
+      mainFrameTransform: {
+        ...tf,
+        offsetX: tf.offsetX ?? 0,
+        offsetY: tf.offsetY ?? 0,
+        scale: Number(clamp(nextScale, 0.4, 2.0).toFixed(3)),
+      },
+    };
   }
 
   return null;

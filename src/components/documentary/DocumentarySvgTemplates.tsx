@@ -16,6 +16,7 @@ import {
 import { resolveActiveCaptionTextAtTime } from '../../engine/documentaryCaptionSync';
 import { getCustomComponentByVariant } from '../../engine/customComponentStore';
 import type { VectorPrimitive } from '../../engine/customComponentTypes';
+import type { WatermarkOutroConfig } from '../../engine/types';
 
 export type DocumentaryPreviewTarget =
   | { kind: 'overlay'; sceneId: string; index: number }
@@ -361,12 +362,11 @@ function measureVisualWidth(str: string): number {
   return w;
 }
 
-export function wrapSvgLines(
-  text: string,
+function wrapParagraphLines(
+  clean: string,
   maxCharsPerLine: number,
-  maxLines = 6,
+  maxLines: number,
 ): string[] {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return [];
 
   const hasWideChars = RE_WIDE_CHAR.test(clean);
@@ -453,6 +453,51 @@ export function wrapSvgLines(
     lines.push(last);
   }
   return lines.slice(0, maxLines);
+}
+
+export function wrapSvgLines(
+  text: string,
+  maxCharsPerLine: number,
+  maxLines = 6,
+): string[] {
+  const raw = String(text || '');
+  if (!raw.trim()) return [];
+  const paragraphs = raw.split(/\r?\n/);
+  if (paragraphs.length <= 1) {
+    return wrapParagraphLines(raw.replace(/\s+/g, ' ').trim(), maxCharsPerLine, maxLines);
+  }
+  const out: string[] = [];
+  for (const para of paragraphs) {
+    if (out.length >= maxLines) break;
+    const cleanPara = para.replace(/\s+/g, ' ').trim();
+    if (!cleanPara) continue;
+    const remBudget = Math.max(1, maxLines - out.length);
+    out.push(...wrapParagraphLines(cleanPara, maxCharsPerLine, remBudget));
+  }
+  return out.slice(0, maxLines);
+}
+
+function isHexColorDark(col?: string): boolean {
+  if (!col) return true;
+  const c = col.trim();
+  if (c === 'none' || c === 'transparent') return true;
+  const hex = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const raw = hex[1];
+    const r = raw.length === 3 ? parseInt(raw[0] + raw[0], 16) : parseInt(raw.slice(0, 2), 16);
+    const g = raw.length === 3 ? parseInt(raw[1] + raw[1], 16) : parseInt(raw.slice(2, 4), 16);
+    const b = raw.length === 3 ? parseInt(raw[2] + raw[2], 16) : parseInt(raw.slice(4, 6), 16);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return lum < 0.55;
+  }
+  const rgba = c.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+  if (rgba) {
+    const alpha = rgba[4] !== undefined ? Number(rgba[4]) : 1;
+    if (alpha < 0.35) return false;
+    const lum = (0.299 * Number(rgba[1]) + 0.587 * Number(rgba[2]) + 0.114 * Number(rgba[3])) / 255;
+    return lum < 0.55;
+  }
+  return true;
 }
 
 function clamp01(v: number): number {
@@ -2210,41 +2255,170 @@ const CustomPrimitivesLayer: React.FC<{
         const h = sh(p.h ?? 12);
         const op = (typeof p.opacity === 'number' ? p.opacity : 1) * anim.opacity;
         const scaleFactor = Math.min(region.w / 1200, region.h / 800);
-        const fontSize = Math.round(Math.max(14, (p.fontSize ?? 26) * Math.max(0.72, Math.min(1.15, scaleFactor))));
+        const fontSize = Math.round(
+          Math.max(12, (p.fontSize ?? 26) * Math.max(0.72, Math.min(1.2, scaleFactor))),
+        );
 
-        const centerX = p.shape === 'circle' || p.shape === 'ellipse' || p.shape === 'text' ? x : x + w / 2;
-        const centerY = p.shape === 'circle' || p.shape === 'ellipse' || p.shape === 'text' ? y : y + h / 2;
-        const transform = `translate(${anim.dx}, ${anim.dy}) translate(${centerX}, ${centerY}) scale(${anim.scale}) translate(${-centerX}, ${-centerY})`;
+        const isBoxedText =
+          p.shape === 'text' &&
+          Boolean(
+            p.pptxShapeName ||
+              p.verticalAlign ||
+              (typeof p.h === 'number' && typeof p.w === 'number' && (p.h >= 6 || String(p.text || '').includes('\n'))),
+          );
+        const centerX =
+          p.shape === 'circle' || p.shape === 'ellipse' || (p.shape === 'text' && !isBoxedText)
+            ? x
+            : x + w / 2;
+        const centerY =
+          p.shape === 'circle' || p.shape === 'ellipse' || (p.shape === 'text' && !isBoxedText)
+            ? y
+            : y + h / 2;
+        const rotPart =
+          typeof p.rotation === 'number' && Math.abs(p.rotation) > 0.2
+            ? ` rotate(${p.rotation}, ${centerX}, ${centerY})`
+            : '';
+        const transform = `translate(${anim.dx}, ${anim.dy}) translate(${centerX}, ${centerY}) scale(${anim.scale})${rotPart} translate(${-centerX}, ${-centerY})`;
         const strokeColor = isSel ? '#38BDF8' : anim.isHighlighted ? '#FBBF24' : p.stroke || 'none';
         const strokeW = isSel ? 3.5 : anim.isHighlighted ? Math.max(3, (p.lineWidth || 2) + 1.5) : p.lineWidth || 2;
+        const gradId = `prim-grad-${sceneIdx}-${idx}`;
+        const hasGrad = Boolean(p.backgroundGradient?.from && p.backgroundGradient?.to);
+        const resolvedFill = hasGrad ? `url(#${gradId})` : p.fill || 'rgba(15, 23, 42, 0.9)';
+        const gradAngleRad = (((p.backgroundGradient?.angle ?? 135) - 90) * Math.PI) / 180;
+        const gx2 = (0.5 + 0.5 * Math.cos(gradAngleRad)).toFixed(3);
+        const gy2 = (0.5 + 0.5 * Math.sin(gradAngleRad)).toFixed(3);
+        const gx1 = (1 - Number(gx2)).toFixed(3);
+        const gy1 = (1 - Number(gy2)).toFixed(3);
 
-        if (p.shape === 'rect' || p.shape === 'pill' || p.shape === 'card') {
-          const rx = p.shape === 'pill' ? h / 2 : p.radius ?? 14;
-          const cardTitleLines = p.text ? wrapSvgLines(p.text, estimateCharsForWidth(Math.max(120, w - 32), fontSize, 12), p.maxLines || 2) : [];
-          const subFont = Math.max(13, Math.round(fontSize * 0.72));
-          const cardSubLines = p.subText ? wrapSvgLines(p.subText, estimateCharsForWidth(Math.max(120, w - 32), subFont, 14), 3) : [];
+        if (p.shape === 'image') {
+          const imgHref = p.imageUrl;
+          const rx = Math.max(0, p.cornerRadius ?? p.radius ?? 0);
+          const clipId = `prim-img-clip-${sceneIdx}-${idx}`;
+          if (!imgHref) {
+            return (
+              <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+                <rect
+                  x={x}
+                  y={y}
+                  width={w}
+                  height={h}
+                  rx={rx}
+                  fill="rgba(148, 163, 184, 0.14)"
+                  stroke={isSel ? '#38BDF8' : 'rgba(148, 163, 184, 0.45)'}
+                  strokeWidth={isSel ? 3 : 1.5}
+                  strokeDasharray="6 4"
+                />
+              </g>
+            );
+          }
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              {rx > 0 && (
+                <defs>
+                  <clipPath id={clipId}>
+                    <rect x={x} y={y} width={w} height={h} rx={rx} />
+                  </clipPath>
+                </defs>
+              )}
+              <image
+                href={imgHref}
+                x={x}
+                y={y}
+                width={w}
+                height={h}
+                preserveAspectRatio={p.imageFit === 'cover' ? 'xMidYMid slice' : 'xMidYMid meet'}
+                clipPath={rx > 0 ? `url(#${clipId})` : undefined}
+              />
+              {(isSel || (p.stroke && p.stroke !== 'none')) && (
+                <rect
+                  x={x}
+                  y={y}
+                  width={w}
+                  height={h}
+                  rx={rx}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth={strokeW}
+                  strokeDasharray={isSel ? '8 5' : p.dashArray}
+                />
+              )}
+            </g>
+          );
+        }
+
+        if (p.shape === 'rect' || p.shape === 'pill' || p.shape === 'card') {
+          const rx = p.shape === 'pill' ? h / 2 : p.cornerRadius ?? p.radius ?? 14;
+          const padX = p.pptxShapeName ? 14 : 18;
+          const cardTitleLines = p.text
+            ? wrapSvgLines(p.text, estimateCharsForWidth(Math.max(96, w - padX * 2), fontSize, 10), p.maxLines || (p.pptxShapeName ? 6 : 2))
+            : [];
+          const subFont = Math.max(13, Math.round(fontSize * 0.72));
+          const cardSubLines = p.subText
+            ? wrapSvgLines(p.subText, estimateCharsForWidth(Math.max(96, w - padX * 2), subFont, 12), 4)
+            : [];
+          const fillBase = p.fill || 'rgba(15, 23, 42, 0.9)';
+          const textFill =
+            p.textColor ||
+            (p.shape === 'pill'
+              ? '#FFFFFF'
+              : hasGrad
+                ? isHexColorDark(p.backgroundGradient?.from)
+                  ? '#F8FAFC'
+                  : '#0F172A'
+                : isHexColorDark(fillBase)
+                  ? '#F8FAFC'
+                  : '#0F172A');
+          const subTextFill = p.textColor
+            ? p.textColor
+            : isHexColorDark(hasGrad ? p.backgroundGradient?.from : fillBase)
+              ? '#CBD5E1'
+              : '#475569';
+          const lineStep = Math.round(fontSize * 1.24);
+          const subStep = Math.round(subFont * 1.26);
+          const totalTextH =
+            cardTitleLines.length * lineStep +
+            (cardSubLines.length > 0 ? 8 + cardSubLines.length * subStep : 0);
+          let titleStartY = y + Math.max(16, Math.round(fontSize * 1.1)) + (p.pptxShapeName ? 0 : 8);
+          if (p.verticalAlign === 'middle') {
+            titleStartY = y + Math.max(fontSize, (h - totalTextH) / 2 + fontSize * 0.85);
+          } else if (p.verticalAlign === 'bottom') {
+            titleStartY = y + Math.max(fontSize, h - 14 - totalTextH + fontSize * 0.85);
+          }
+          const textX =
+            p.align === 'center' ? x + w / 2 : p.align === 'right' ? x + w - padX : x + padX;
+          const anchor = p.align === 'center' ? 'middle' : p.align === 'right' ? 'end' : 'start';
+
+          return (
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              {hasGrad && (
+                <defs>
+                  <linearGradient id={gradId} x1={gx1} y1={gy1} x2={gx2} y2={gy2}>
+                    <stop offset="0%" stopColor={p.backgroundGradient!.from} />
+                    <stop offset="100%" stopColor={p.backgroundGradient!.to} />
+                  </linearGradient>
+                </defs>
+              )}
               <rect
                 x={x}
                 y={y}
                 width={w}
                 height={h}
                 rx={rx}
-                fill={p.fill || 'rgba(15, 23, 42, 0.9)'}
+                fill={resolvedFill}
                 stroke={strokeColor === 'none' && p.shape === 'card' ? 'rgba(56, 189, 248, 0.45)' : strokeColor}
                 strokeWidth={strokeW}
-                strokeDasharray={isSel ? '8 5' : undefined}
+                strokeDasharray={isSel ? '8 5' : p.dashArray}
               />
               {cardTitleLines.map((tl, ti) => (
                 <text
                   key={ti}
-                  x={p.align === 'center' ? x + w / 2 : x + 18}
-                  y={y + 20 + fontSize + ti * Math.round(fontSize * 1.25)}
-                  textAnchor={p.align === 'center' ? 'middle' : 'start'}
-                  fill={p.shape === 'pill' ? '#FFFFFF' : '#F8FAFC'}
+                  x={textX}
+                  y={titleStartY + ti * lineStep}
+                  textAnchor={anchor}
+                  fill={textFill}
                   fontSize={fontSize}
                   fontWeight={p.fontWeight || 700}
+                  fontStyle={p.fontStyle || 'normal'}
                   fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
                 >
                   {tl}
@@ -2253,11 +2427,12 @@ const CustomPrimitivesLayer: React.FC<{
               {cardSubLines.map((sl, si) => (
                 <text
                   key={si}
-                  x={p.align === 'center' ? x + w / 2 : x + 18}
-                  y={y + 28 + fontSize + cardTitleLines.length * Math.round(fontSize * 1.25) + si * Math.round(subFont * 1.28)}
-                  textAnchor={p.align === 'center' ? 'middle' : 'start'}
-                  fill="#CBD5E1"
+                  x={textX}
+                  y={titleStartY + cardTitleLines.length * lineStep + 6 + si * subStep}
+                  textAnchor={anchor}
+                  fill={subTextFill}
                   fontSize={subFont}
+                  fontStyle={p.fontStyle || 'normal'}
                   fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
                 >
                   {sl}
@@ -2273,15 +2448,26 @@ const CustomPrimitivesLayer: React.FC<{
           const badgeH = p.h ? h : Math.max(32, fontSize + 14);
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
-              <rect x={x} y={y} width={badgeW} height={badgeH} rx={badgeH / 2} fill={p.fill || '#2563EB'} stroke={strokeColor} strokeWidth={strokeW} />
+              <rect
+                x={x}
+                y={y}
+                width={badgeW}
+                height={badgeH}
+                rx={p.cornerRadius ?? p.radius ?? badgeH / 2}
+                fill={p.fill || '#2563EB'}
+                stroke={strokeColor}
+                strokeWidth={strokeW}
+                strokeDasharray={isSel ? '8 5' : p.dashArray}
+              />
               <text
                 x={x + badgeW / 2}
                 y={y + badgeH / 2 + fontSize * 0.34}
                 textAnchor="middle"
-                fill="#FFFFFF"
+                fill={p.textColor || '#FFFFFF'}
                 fontSize={fontSize}
                 fontWeight={p.fontWeight || 700}
-                fontFamily="'JetBrains Mono', monospace"
+                fontStyle={p.fontStyle || 'normal'}
+                fontFamily={p.fontFamily || "'JetBrains Mono', monospace"}
               >
                 {badgeText}
               </text>
@@ -2295,7 +2481,7 @@ const CustomPrimitivesLayer: React.FC<{
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
               {p.text && (
-                <text x={x} y={y - 8} fill="#E2E8F0" fontSize={Math.max(14, fontSize * 0.78)} fontWeight={600}>
+                <text x={x} y={y - 8} fill={p.textColor || '#E2E8F0'} fontSize={Math.max(14, fontSize * 0.78)} fontWeight={600}>
                   {p.text}
                 </text>
               )}
@@ -2307,12 +2493,22 @@ const CustomPrimitivesLayer: React.FC<{
 
         if (p.shape === 'circle') {
           const r = sw(p.r ?? 6);
+          const circleFill = hasGrad ? `url(#${gradId})` : p.fill || 'rgba(56,189,248,0.18)';
+          const textFill = p.textColor || (isHexColorDark(p.fill) ? '#F8FAFC' : '#0F172A');
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
-              <circle cx={x} cy={y} r={r} fill={p.fill || 'rgba(56,189,248,0.18)'} stroke={strokeColor} strokeWidth={strokeW} />
+              {hasGrad && (
+                <defs>
+                  <linearGradient id={gradId} x1={gx1} y1={gy1} x2={gx2} y2={gy2}>
+                    <stop offset="0%" stopColor={p.backgroundGradient!.from} />
+                    <stop offset="100%" stopColor={p.backgroundGradient!.to} />
+                  </linearGradient>
+                </defs>
+              )}
+              <circle cx={x} cy={y} r={r} fill={circleFill} stroke={strokeColor} strokeWidth={strokeW} strokeDasharray={isSel ? '8 5' : p.dashArray} />
               {p.text && (
-                <text x={x} y={y + fontSize * 0.34} textAnchor="middle" fill="#F8FAFC" fontSize={fontSize} fontWeight={700}>
-                  {wrapSvgLines(p.text, Math.max(8, Math.floor((r * 1.7) / (fontSize * 0.6))), 1)[0]}
+                <text x={x} y={y + fontSize * 0.34} textAnchor="middle" fill={textFill} fontSize={fontSize} fontWeight={p.fontWeight || 700} fontStyle={p.fontStyle || 'normal'}>
+                  {wrapSvgLines(p.text, Math.max(6, Math.floor((r * 1.7) / (fontSize * 0.6))), 1)[0]}
                 </text>
               )}
             </g>
@@ -2321,44 +2517,78 @@ const CustomPrimitivesLayer: React.FC<{
 
         if (p.shape === 'ellipse') {
           return (
-            <ellipse
-              key={p.id || idx}
-              cx={x}
-              cy={y}
-              rx={sw(p.rx ?? 10)}
-              ry={sh(p.ry ?? 6)}
-              fill={p.fill || 'rgba(56,189,248,0.16)'}
-              stroke={strokeColor}
-              strokeWidth={strokeW}
-              opacity={op}
-              transform={transform}
-              {...clickHandlers}
-            />
+            <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+              {hasGrad && (
+                <defs>
+                  <linearGradient id={gradId} x1={gx1} y1={gy1} x2={gx2} y2={gy2}>
+                    <stop offset="0%" stopColor={p.backgroundGradient!.from} />
+                    <stop offset="100%" stopColor={p.backgroundGradient!.to} />
+                  </linearGradient>
+                </defs>
+              )}
+              <ellipse
+                cx={x}
+                cy={y}
+                rx={sw(p.rx ?? 10)}
+                ry={sh(p.ry ?? 6)}
+                fill={hasGrad ? `url(#${gradId})` : p.fill || 'rgba(56,189,248,0.16)'}
+                stroke={strokeColor}
+                strokeWidth={strokeW}
+                strokeDasharray={isSel ? '8 5' : p.dashArray}
+              />
+            </g>
           );
         }
 
         if (p.shape === 'line' || p.shape === 'arrow') {
-          const x2 = sx(p.x2 ?? p.x + 12);
-          const y2 = sy(p.y2 ?? p.y);
-          const curX2 = x + (x2 - x) * anim.drawFactor;
-          const curY2 = y + (y2 - y) * anim.drawFactor;
+          let ax1 = x;
+          let ay1 = y;
+          let ax2 = typeof p.x2 === 'number' ? sx(p.x2) : x + sw(p.w ?? 12);
+          let ay2 = typeof p.y2 === 'number' ? sy(p.y2) : y;
+          if (typeof p.x2 !== 'number' && typeof p.y2 !== 'number' && p.arrowDirection) {
+            if (p.arrowDirection === 'left') {
+              ax1 = x + w;
+              ax2 = x;
+              ay1 = y + h / 2;
+              ay2 = y + h / 2;
+            } else if (p.arrowDirection === 'down') {
+              ax1 = x + w / 2;
+              ax2 = x + w / 2;
+              ay1 = y;
+              ay2 = y + h;
+            } else if (p.arrowDirection === 'up') {
+              ax1 = x + w / 2;
+              ax2 = x + w / 2;
+              ay1 = y + h;
+              ay2 = y;
+            } else {
+              ax1 = x;
+              ax2 = x + w;
+              ay1 = y + h / 2;
+              ay2 = y + h / 2;
+            }
+          }
+          const curX2 = ax1 + (ax2 - ax1) * anim.drawFactor;
+          const curY2 = ay1 + (ay2 - ay1) * anim.drawFactor;
           const markerId = `prim-arrow-${sceneIdx}-${idx}`;
+          const lineStroke = isSel ? '#38BDF8' : anim.isHighlighted ? '#FBBF24' : p.stroke || p.fill || '#F59E0B';
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
               {p.shape === 'arrow' && (
                 <defs>
                   <marker id={markerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill={p.stroke || '#F59E0B'} />
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill={lineStroke} />
                   </marker>
                 </defs>
               )}
               <line
-                x1={x}
-                y1={y}
+                x1={ax1}
+                y1={ay1}
                 x2={curX2}
                 y2={curY2}
-                stroke={p.stroke || '#F59E0B'}
+                stroke={lineStroke}
                 strokeWidth={strokeW || 3.5}
+                strokeDasharray={isSel ? '8 5' : p.dashArray}
                 strokeLinecap="round"
                 markerEnd={p.shape === 'arrow' ? `url(#${markerId})` : undefined}
               />
@@ -2375,6 +2605,7 @@ const CustomPrimitivesLayer: React.FC<{
               fill={p.fill || '#F59E0B'}
               stroke={strokeColor}
               strokeWidth={strokeW}
+              strokeDasharray={isSel ? '8 5' : p.dashArray}
               opacity={op}
               transform={transform}
               {...clickHandlers}
@@ -2385,7 +2616,62 @@ const CustomPrimitivesLayer: React.FC<{
         if (p.shape === 'text' && p.text) {
           const anchor = p.align === 'left' ? 'start' : p.align === 'right' ? 'end' : 'middle';
           const textW = p.w ? w : region.w * 0.72;
-          const lines = wrapSvgLines(p.text, estimateCharsForWidth(textW, fontSize, 10), p.maxLines || 3);
+          const lines = wrapSvgLines(
+            p.text,
+            estimateCharsForWidth(Math.max(80, textW - (isBoxedText ? 16 : 0)), fontSize, 8),
+            p.maxLines || (isBoxedText ? 8 : 3),
+          );
+          const lineStep = Math.round(fontSize * 1.25);
+          const blockH = lines.length * lineStep;
+
+          if (isBoxedText) {
+            const tx =
+              p.align === 'left'
+                ? x + 8
+                : p.align === 'right'
+                  ? x + textW - 8
+                  : x + textW / 2;
+            const boxH = Math.max(h, blockH + 10);
+            let topBaselineY = y + fontSize * 0.92 + 4;
+            if (p.verticalAlign === 'middle') {
+              topBaselineY = y + Math.max(fontSize * 0.9, (boxH - blockH) / 2 + fontSize * 0.82);
+            } else if (p.verticalAlign === 'bottom') {
+              topBaselineY = y + Math.max(fontSize * 0.9, boxH - blockH + fontSize * 0.82 - 4);
+            }
+            return (
+              <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+                {isSel && (
+                  <rect
+                    x={x}
+                    y={y}
+                    width={textW}
+                    height={boxH}
+                    rx={6}
+                    fill="rgba(56,189,248,0.08)"
+                    stroke="#38BDF8"
+                    strokeWidth={2}
+                    strokeDasharray="6 4"
+                  />
+                )}
+                {lines.map((ln, li) => (
+                  <text
+                    key={li}
+                    x={tx}
+                    y={topBaselineY + li * lineStep}
+                    textAnchor={anchor}
+                    fill={p.textColor || p.fill || '#F8FAFC'}
+                    fontSize={fontSize}
+                    fontWeight={p.fontWeight || 700}
+                    fontStyle={p.fontStyle || 'normal'}
+                    fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                  >
+                    {ln}
+                  </text>
+                ))}
+              </g>
+            );
+          }
+
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
               {isSel && (
@@ -2407,9 +2693,10 @@ const CustomPrimitivesLayer: React.FC<{
                   x={x}
                   y={y + li * Math.round(fontSize * 1.28)}
                   textAnchor={anchor}
-                  fill={p.fill || '#F8FAFC'}
+                  fill={p.textColor || p.fill || '#F8FAFC'}
                   fontSize={fontSize}
                   fontWeight={p.fontWeight || 700}
+                  fontStyle={p.fontStyle || 'normal'}
                   fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
                 >
                   {ln}
@@ -2444,6 +2731,7 @@ const CustomCompositionSvg: React.FC<{
   const hasPrimitives = Array.isArray(scene.customPrimitives) && scene.customPrimitives.length > 0;
   const callouts = getSceneFocusCallouts(scene);
   const isDense = isDenseDetailScene(scene);
+  const isPptxNative = Boolean(data.pptxNativeSlide || scene.pptxNativeSlide || scene.pptxSlideId);
   const primitivesHasOwnHeading =
     hasPrimitives &&
     Boolean(
@@ -2454,7 +2742,7 @@ const CustomCompositionSvg: React.FC<{
             (heading && (p.text || '').toLowerCase().includes(heading.toLowerCase()))),
       ),
     );
-  const showDefaultHeader = !isDense && Boolean(heading) && !primitivesHasOwnHeading;
+  const showDefaultHeader = !isPptxNative && !isDense && Boolean(heading) && !primitivesHasOwnHeading;
   const headerReserveH = showDefaultHeader ? (data.subheading ? 104 : 68) : 0;
   const primitivesRegion: SceneRegionRect =
     headerReserveH > 0
@@ -2466,15 +2754,35 @@ const CustomCompositionSvg: React.FC<{
         }
       : region;
 
+  const bgGrad = data.backgroundGradient;
+  const bgFrom = bgGrad?.from || data.backgroundColor || (isPptxNative ? '#FFFFFF' : '#0D1322');
+  const bgTo = bgGrad?.to || (isPptxNative ? data.backgroundColor || '#FFFFFF' : '#090D16');
+  const bgAngleRad = (((bgGrad?.angle ?? 135) - 90) * Math.PI) / 180;
+  const bgX2 = (0.5 + 0.5 * Math.cos(bgAngleRad)).toFixed(3);
+  const bgY2 = (0.5 + 0.5 * Math.sin(bgAngleRad)).toFixed(3);
+  const bgX1 = (1 - Number(bgX2)).toFixed(3);
+  const bgY1 = (1 - Number(bgY2)).toFixed(3);
+
   return (
     <g>
-      <defs>
-        <linearGradient id={`custom-comp-bg-${scene.index}`} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor={data.backgroundColor || '#0D1322'} stopOpacity={hasVideoBackdrop ? 0.55 : 1} />
-          <stop offset="100%" stopColor="#090D16" stopOpacity={hasVideoBackdrop ? 0.78 : 1} />
-        </linearGradient>
-      </defs>
-      <rect width={width} height={height} fill={`url(#custom-comp-bg-${scene.index})`} />
+      {bgGrad || !isPptxNative ? (
+        <>
+          <defs>
+            <linearGradient id={`custom-comp-bg-${scene.index}`} x1={bgX1} y1={bgY1} x2={bgX2} y2={bgY2}>
+              <stop offset="0%" stopColor={bgFrom} stopOpacity={hasVideoBackdrop ? 0.55 : 1} />
+              <stop offset="100%" stopColor={bgTo} stopOpacity={hasVideoBackdrop ? 0.78 : 1} />
+            </linearGradient>
+          </defs>
+          <rect width={width} height={height} fill={`url(#custom-comp-bg-${scene.index})`} />
+        </>
+      ) : (
+        <rect
+          width={width}
+          height={height}
+          fill={data.backgroundColor || '#FFFFFF'}
+          opacity={hasVideoBackdrop ? 0.45 : 1}
+        />
+      )}
 
       {imgSrc && !hasVideoBackdrop && (
         <image
@@ -2484,21 +2792,23 @@ const CustomCompositionSvg: React.FC<{
           width={region.w}
           height={region.h}
           preserveAspectRatio={isDense || data.imageFit === 'contain' || scene.imageFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice'}
-          opacity={isDense || scene.pptxSlideId ? 1 : hasPrimitives ? 0.16 : 0.34}
+          opacity={isDense || isPptxNative ? 1 : hasPrimitives ? 0.16 : 0.34}
         />
       )}
 
-      {/* Subtle architectural frame around custom primary region */}
-      <rect
-        x={region.x}
-        y={region.y}
-        width={region.w}
-        height={region.h}
-        rx={14}
-        fill={isDense || scene.pptxSlideId ? 'none' : imgSrc ? 'rgba(9, 13, 22, 0.48)' : 'rgba(15, 23, 42, 0.36)'}
-        stroke="rgba(148, 163, 184, 0.18)"
-        strokeWidth={1.5}
-      />
+      {/* Subtle architectural frame around custom primary region (omitted on native PPTX slides so slides stay 1:1 clean) */}
+      {!isPptxNative && (
+        <rect
+          x={region.x}
+          y={region.y}
+          width={region.w}
+          height={region.h}
+          rx={14}
+          fill={isDense ? 'none' : imgSrc ? 'rgba(9, 13, 22, 0.48)' : 'rgba(15, 23, 42, 0.36)'}
+          stroke="rgba(148, 163, 184, 0.18)"
+          strokeWidth={1.5}
+        />
+      )}
 
       {showDefaultHeader && heading && (
         <g opacity={easeOutCubic(progress / 0.25)}>
@@ -2541,7 +2851,7 @@ const CustomCompositionSvg: React.FC<{
         />
       )}
 
-      {hasPrimitives && scene.customPrimitives && (!isDense || Boolean(scene.pptxSlideId)) && (
+      {hasPrimitives && scene.customPrimitives && (!isDense || isPptxNative) && (
         <CustomPrimitivesLayer
           primitives={scene.customPrimitives}
           region={primitivesRegion}
@@ -3215,6 +3525,25 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
     autoSlottedIndices.length,
     layoutMode,
   );
+  const isPptxNative = Boolean(
+    scene.pptxNativeSlide || scene.pptxSlideId || scene.customCompositionData?.pptxNativeSlide,
+  );
+  const effectivePrimaryRect: SceneRegionRect =
+    isPptxNative && autoSlottedIndices.length === 0
+      ? { x: 0, y: 0, w: width, h: height }
+      : primaryRect;
+
+  const mainTf = scene.mainFrameTransform;
+  const mainDx = ((mainTf?.offsetX ?? 0) / 100) * width;
+  const mainDy = ((mainTf?.offsetY ?? 0) / 100) * height;
+  const mainScale = mainTf?.scale ?? 1;
+  const hasMainTransform =
+    Math.abs(mainDx) > 0.25 || Math.abs(mainDy) > 0.25 || Math.abs(mainScale - 1) > 0.005;
+  const mainCx = effectivePrimaryRect.x + effectivePrimaryRect.w / 2;
+  const mainCy = effectivePrimaryRect.y + effectivePrimaryRect.h / 2;
+  const mainTransformStr = hasMainTransform
+    ? `translate(${mainDx.toFixed(1)}, ${mainDy.toFixed(1)}) translate(${mainCx.toFixed(1)}, ${mainCy.toFixed(1)}) scale(${mainScale.toFixed(3)}) translate(${(-mainCx).toFixed(1)}, ${(-mainCy).toFixed(1)})`
+    : undefined;
 
   const autoSlotLookup = new Map<number, SceneRegionRect>();
   autoSlottedIndices.forEach((origIdx, autoOrder) => {
@@ -3261,112 +3590,114 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
         background: hasVideoBackdrop ? 'transparent' : '#0B0E14',
       }}
     >
-      {scene.templateId === 'chapter-card' && (
-        <ChapterCardSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          region={primaryRect}
-          language={effectiveLang}
-          hasVideoBackdrop={hasVideoBackdrop}
-        />
-      )}
-      {scene.templateId === 'archival-photo' && (
-        <ArchivalPhotoSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          region={primaryRect}
-          language={effectiveLang}
-          resolvedImageUrl={resolvedImageUrl}
-          hasVideoBackdrop={hasVideoBackdrop}
-          selectedTarget={selectedTarget}
-          onSelectTarget={onSelectTarget}
-        />
-      )}
-      {scene.templateId === 'document-zoom' && (
-        <DocumentZoomSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          aspectRatio={aspectRatio}
-          overlayCount={autoSlottedIndices.length}
-          layoutMode={layoutMode}
-          region={primaryRect}
-          language={effectiveLang}
-          resolvedImageUrl={resolvedImageUrl}
-          hasVideoBackdrop={hasVideoBackdrop}
-        />
-      )}
-      {scene.templateId === 'quote-card' && (
-        <HistoricalQuoteSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          region={primaryRect}
-          language={effectiveLang}
-          hasVideoBackdrop={hasVideoBackdrop}
-        />
-      )}
-      {scene.templateId === 'timeline-comparison' && (
-        <TimelineComparisonSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          region={primaryRect}
-          language={effectiveLang}
-          hasVideoBackdrop={hasVideoBackdrop}
-          selectedTarget={selectedTarget}
-          onSelectTarget={onSelectTarget}
-        />
-      )}
-      {scene.templateId === 'schematic-diagram' && (
-        <SchematicDiagramSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          region={primaryRect}
-          language={effectiveLang}
-          hasVideoBackdrop={hasVideoBackdrop}
-          selectedTarget={selectedTarget}
-          onSelectTarget={onSelectTarget}
-        />
-      )}
-      {scene.templateId === 'custom-composition' && (
-        <CustomCompositionSvg
-          scene={scene}
-          progress={progress}
-          width={width}
-          height={height}
-          region={primaryRect}
-          resolvedImageUrl={resolvedImageUrl}
-          hasVideoBackdrop={hasVideoBackdrop}
-          selectedTarget={selectedTarget}
-          onSelectTarget={onSelectTarget}
-        />
-      )}
-
-      {/* Optional customPrimitives layer on standard templates too (suppressed on dense-detail images) */}
-      {!isDense &&
-        scene.templateId !== 'custom-composition' &&
-        Array.isArray(scene.customPrimitives) &&
-        scene.customPrimitives.length > 0 && (
-          <CustomPrimitivesLayer
-            primitives={scene.customPrimitives}
-            region={primaryRect}
+      <g transform={mainTransformStr}>
+        {scene.templateId === 'chapter-card' && (
+          <ChapterCardSvg
+            scene={scene}
             progress={progress}
-            sceneIdx={scene.index}
-            sceneId={scene.id}
+            width={width}
+            height={height}
+            region={effectivePrimaryRect}
+            language={effectiveLang}
+            hasVideoBackdrop={hasVideoBackdrop}
+          />
+        )}
+        {scene.templateId === 'archival-photo' && (
+          <ArchivalPhotoSvg
+            scene={scene}
+            progress={progress}
+            width={width}
+            height={height}
+            region={effectivePrimaryRect}
+            language={effectiveLang}
+            resolvedImageUrl={resolvedImageUrl}
+            hasVideoBackdrop={hasVideoBackdrop}
             selectedTarget={selectedTarget}
             onSelectTarget={onSelectTarget}
           />
         )}
+        {scene.templateId === 'document-zoom' && (
+          <DocumentZoomSvg
+            scene={scene}
+            progress={progress}
+            width={width}
+            height={height}
+            aspectRatio={aspectRatio}
+            overlayCount={autoSlottedIndices.length}
+            layoutMode={layoutMode}
+            region={effectivePrimaryRect}
+            language={effectiveLang}
+            resolvedImageUrl={resolvedImageUrl}
+            hasVideoBackdrop={hasVideoBackdrop}
+          />
+        )}
+        {scene.templateId === 'quote-card' && (
+          <HistoricalQuoteSvg
+            scene={scene}
+            progress={progress}
+            width={width}
+            height={height}
+            region={effectivePrimaryRect}
+            language={effectiveLang}
+            hasVideoBackdrop={hasVideoBackdrop}
+          />
+        )}
+        {scene.templateId === 'timeline-comparison' && (
+          <TimelineComparisonSvg
+            scene={scene}
+            progress={progress}
+            width={width}
+            height={height}
+            region={effectivePrimaryRect}
+            language={effectiveLang}
+            hasVideoBackdrop={hasVideoBackdrop}
+            selectedTarget={selectedTarget}
+            onSelectTarget={onSelectTarget}
+          />
+        )}
+        {scene.templateId === 'schematic-diagram' && (
+          <SchematicDiagramSvg
+            scene={scene}
+            progress={progress}
+            width={width}
+            height={height}
+            region={effectivePrimaryRect}
+            language={effectiveLang}
+            hasVideoBackdrop={hasVideoBackdrop}
+            selectedTarget={selectedTarget}
+            onSelectTarget={onSelectTarget}
+          />
+        )}
+        {scene.templateId === 'custom-composition' && (
+          <CustomCompositionSvg
+            scene={scene}
+            progress={progress}
+            width={width}
+            height={height}
+            region={effectivePrimaryRect}
+            resolvedImageUrl={resolvedImageUrl}
+            hasVideoBackdrop={hasVideoBackdrop}
+            selectedTarget={selectedTarget}
+            onSelectTarget={onSelectTarget}
+          />
+        )}
+
+        {/* Optional customPrimitives layer on standard templates too (suppressed on dense-detail images) */}
+        {!isDense &&
+          scene.templateId !== 'custom-composition' &&
+          Array.isArray(scene.customPrimitives) &&
+          scene.customPrimitives.length > 0 && (
+            <CustomPrimitivesLayer
+              primitives={scene.customPrimitives}
+              region={effectivePrimaryRect}
+              progress={progress}
+              sceneIdx={scene.index}
+              sceneId={scene.id}
+              selectedTarget={selectedTarget}
+              onSelectTarget={onSelectTarget}
+            />
+          )}
+      </g>
 
       {/* Non-overlapping Bootstrap 5 / Modern CSS / Custom Overlays (never drawn over dense-detail images) */}
       {sortedOverlays.map(({ overlay, slot, idx }) => (
@@ -3407,10 +3738,10 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
         selectedTarget?.kind === 'main' &&
         selectedTarget.sceneId === scene.id && (
           <rect
-            x={primaryRect.x - 4}
-            y={primaryRect.y - 4}
-            width={primaryRect.w + 8}
-            height={primaryRect.h + 8}
+            x={Math.max(2, effectivePrimaryRect.x * mainScale + mainCx * (1 - mainScale) + mainDx - 4)}
+            y={Math.max(2, effectivePrimaryRect.y * mainScale + mainCy * (1 - mainScale) + mainDy - 4)}
+            width={Math.max(40, (effectivePrimaryRect.w + 8) * mainScale)}
+            height={Math.max(40, (effectivePrimaryRect.h + 8) * mainScale)}
             rx={14}
             fill="none"
             stroke="#38BDF8"
@@ -3421,6 +3752,160 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
         )}
 
       <rect x={0} y={0} width={width * progress} height={4} fill="#F59E0B" opacity={0.85} />
+    </svg>
+  );
+};
+
+// ── Watermark & Outro SVG Components ──────────────────────────────────────────
+
+export const DocumentaryWatermarkSvg: React.FC<{
+  config: WatermarkOutroConfig;
+  aspectRatio: DocumentaryAspectRatio;
+}> = ({ config, aspectRatio }) => {
+  if (!config.watermarkEnabled || !config.watermarkText?.trim()) return null;
+  const { width, height } = getDocumentaryDimensions(aspectRatio);
+  const text = config.watermarkText.trim();
+  const fontSize = aspectRatio === '16:9' ? 24 : 20;
+  const padX = aspectRatio === '16:9' ? 36 : 24;
+  const padY = aspectRatio === '16:9' ? 30 : 24;
+  const isRight = config.watermarkCorner === 'top-right' || config.watermarkCorner === 'bottom-right';
+  const isBottom = config.watermarkCorner === 'bottom-left' || config.watermarkCorner === 'bottom-right';
+  const pillW = Math.min(width * 0.45, Math.max(120, Math.round(measureVisualWidth(text) * fontSize * 0.56 + 28)));
+  const pillH = Math.round(fontSize * 1.65);
+  const bx = isRight ? width - padX - pillW : padX;
+  const by = isBottom ? height - padY - pillH : padY;
+  const opacity = Math.max(0.15, Math.min(1, config.watermarkOpacity ?? 0.65));
+
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox={`0 0 ${width} ${height}`}
+      width="100%"
+      height="100%"
+      style={{ display: 'block', pointerEvents: 'none' }}
+    >
+      <g opacity={opacity}>
+        <rect
+          x={bx}
+          y={by}
+          width={pillW}
+          height={pillH}
+          rx={pillH / 2}
+          fill="rgba(15, 23, 42, 0.72)"
+          stroke="rgba(248, 250, 252, 0.28)"
+          strokeWidth={1.5}
+        />
+        <text
+          x={bx + pillW / 2}
+          y={by + pillH / 2 + fontSize * 0.34}
+          textAnchor="middle"
+          fill="#F8FAFC"
+          fontSize={fontSize}
+          fontWeight={700}
+          fontFamily="'Plus Jakarta Sans', sans-serif"
+        >
+          {text}
+        </text>
+      </g>
+    </svg>
+  );
+};
+
+export const DocumentaryOutroSvg: React.FC<{
+  config: WatermarkOutroConfig;
+  aspectRatio: DocumentaryAspectRatio;
+  localFrame: number;
+  durationFrames: number;
+  title?: string;
+}> = ({ config, aspectRatio, localFrame, durationFrames, title }) => {
+  const { width, height } = getDocumentaryDimensions(aspectRatio);
+  const progress = clamp01(localFrame / Math.max(1, durationFrames));
+  const enterOp = easeOutCubic(progress / 0.25);
+  const line1 = config.outroLine1?.trim() || 'Cảm ơn bạn đã theo dõi!';
+  const line2 = config.outroLine2?.trim() || title || 'Subscribe & hẹn gặp lại trong video tiếp theo';
+  const wm = config.watermarkEnabled && config.watermarkText?.trim() ? config.watermarkText.trim() : '';
+  const f1 = Math.round(Math.min(72, width * 0.044));
+  const f2 = Math.round(Math.min(34, f1 * 0.5));
+  const lines1 = wrapSvgLines(line1, estimateCharsForWidth(width * 0.76, f1, 14), 2);
+  const lines2 = wrapSvgLines(line2, estimateCharsForWidth(width * 0.72, f2, 18), 2);
+
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox={`0 0 ${width} ${height}`}
+      width="100%"
+      height="100%"
+      style={{ display: 'block', background: '#0B0E14' }}
+    >
+      <defs>
+        <radialGradient id="doc-outro-bg" cx="50%" cy="46%" r="72%">
+          <stop offset="0%" stopColor="#1E293B" />
+          <stop offset="100%" stopColor="#090D16" />
+        </radialGradient>
+      </defs>
+      <rect width={width} height={height} fill="url(#doc-outro-bg)" />
+      <rect
+        x={48}
+        y={48}
+        width={width - 96}
+        height={height - 96}
+        rx={20}
+        fill="none"
+        stroke="rgba(245, 158, 11, 0.28)"
+        strokeWidth={2}
+      />
+      <g opacity={enterOp}>
+        <line
+          x1={width / 2 - 90}
+          y1={height * 0.36}
+          x2={width / 2 + 90}
+          y2={height * 0.36}
+          stroke="#F59E0B"
+          strokeWidth={4}
+          strokeLinecap="round"
+        />
+        {lines1.map((ln, idx) => (
+          <text
+            key={`o1-${idx}`}
+            x={width / 2}
+            y={height * 0.46 + idx * Math.round(f1 * 1.24)}
+            textAnchor="middle"
+            fill="#F8FAFC"
+            fontSize={f1}
+            fontWeight={800}
+            fontFamily="Georgia, serif"
+          >
+            {ln}
+          </text>
+        ))}
+        {lines2.map((ln, idx) => (
+          <text
+            key={`o2-${idx}`}
+            x={width / 2}
+            y={height * 0.46 + lines1.length * Math.round(f1 * 1.24) + 28 + idx * Math.round(f2 * 1.3)}
+            textAnchor="middle"
+            fill="#CBD5E1"
+            fontSize={f2}
+            fontWeight={500}
+            fontFamily="'Plus Jakarta Sans', sans-serif"
+          >
+            {ln}
+          </text>
+        ))}
+        {wm && (
+          <text
+            x={width / 2}
+            y={height * 0.78}
+            textAnchor="middle"
+            fill="#F59E0B"
+            fontSize={Math.round(f2 * 0.85)}
+            fontWeight={700}
+            fontFamily="'JetBrains Mono', monospace"
+          >
+            {wm}
+          </text>
+        )}
+      </g>
     </svg>
   );
 };
