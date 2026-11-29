@@ -5,6 +5,7 @@ import {
   DocumentaryAspectRatio,
   DocumentaryAsset,
   DocumentaryAssetResolveItem,
+  DocumentaryCaptionTiming,
   DocumentaryScene,
   DocumentaryStoryboard,
   getSceneOverlays,
@@ -26,6 +27,9 @@ import {
   isHttpsToHttpLoopbackBlocked,
   synthesizeDesktopVoicevoxWav,
 } from './voicevoxHelper';
+import { alignKnownTextToPcmFloat, parseWavBufferToMonoFloat32 } from './forcedAligner';
+import { buildSynchronizedCaptionTimings } from './documentaryCaptionSync';
+import { WordTiming } from './types';
 
 export type DocumentaryPipelineStage =
   | 'idle'
@@ -341,6 +345,61 @@ export async function uploadDocumentaryAssetApi(
   }
 }
 
+function decodeBase64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function generateDocumentaryStoryboardApi(
+  params: {
+    topicOrSource: string;
+    language: string;
+    aspectRatio: DocumentaryAspectRatio;
+    targetDurationMinutes: number;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  storyboard: DocumentaryStoryboard;
+  rawJson: string;
+  modelUsed?: string;
+}> {
+  checkAborted(signal);
+  const keys = loadClientApiKeys();
+  const res = await fetch('/api/documentary/generate-storyboard', {
+    method: 'POST',
+    signal,
+    headers: buildApiKeyHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      ...params,
+      ...(keys.geminiApiKey ? { geminiApiKey: keys.geminiApiKey } : {}),
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    storyboard?: DocumentaryStoryboard;
+    rawJson?: string;
+    modelUsed?: string;
+    needsApiKey?: boolean;
+    error?: string;
+  };
+  if (!res.ok || !data.storyboard) {
+    const err = new Error(data.error || `Lỗi AI tạo Storyboard JSON (HTTP ${res.status}).`) as Error & {
+      needsApiKey?: boolean;
+    };
+    err.needsApiKey = Boolean(data.needsApiKey);
+    throw err;
+  }
+  return {
+    storyboard: data.storyboard,
+    rawJson: data.rawJson || JSON.stringify(data.storyboard, null, 2),
+    modelUsed: data.modelUsed,
+  };
+}
+
 export async function synthesizeSingleSceneTtsApi(
   params: {
     text: string;
@@ -355,6 +414,8 @@ export async function synthesizeSingleSceneTtsApi(
   audioBase64: string;
   mimeType: string;
   durationSec: number;
+  spokenDurationSec?: number;
+  wordTimings?: WordTiming[];
   source?: 'desktop-voicevox' | 'server-tts';
 }> {
   checkAborted(signal);
@@ -371,8 +432,25 @@ export async function synthesizeSingleSceneTtsApi(
         baseUrl: targetVoicevoxUrl,
         signal,
       });
+      let wordTimings: WordTiming[] | undefined;
+      let spokenDurationSec = desktopRes.durationSec;
+      try {
+        const wavBytes = decodeBase64ToUint8Array(desktopRes.audioBase64);
+        const { samples, sampleRate } = parseWavBufferToMonoFloat32(wavBytes);
+        const aligned = alignKnownTextToPcmFloat(params.text, samples, sampleRate, {
+          lang: params.lang || 'ja',
+        });
+        if (aligned.words.length > 0) {
+          wordTimings = aligned.words;
+          spokenDurationSec = aligned.words[aligned.words.length - 1].end;
+        }
+      } catch {
+        // Fallback smoothly to phonetic-weighted caption sync
+      }
       return {
         ...desktopRes,
+        spokenDurationSec,
+        wordTimings,
         source: 'desktop-voicevox',
       };
     } catch (err) {
@@ -392,7 +470,7 @@ export async function synthesizeSingleSceneTtsApi(
       voice: params.voice,
       lang: params.lang || 'ja',
       rate: typeof params.rate === 'number' ? params.rate : 1.0,
-      pauseSeconds: 0.25,
+      pauseSeconds: 0.16,
       ...(params.voicevoxUrl ? { voicevoxUrl: params.voicevoxUrl } : {}),
       ...(keys.elevenlabsApiKey ? { elevenLabsApiKey: keys.elevenlabsApiKey } : {}),
       ...(keys.geminiApiKey ? { geminiApiKey: keys.geminiApiKey } : {}),
@@ -403,6 +481,9 @@ export async function synthesizeSingleSceneTtsApi(
     audioBase64?: string;
     mimeType?: string;
     durationSec?: number;
+    spokenDurations?: number[];
+    hasWordBoundaries?: boolean;
+    cues?: Array<{ words?: WordTiming[]; start?: number; end?: number }>;
     error?: string;
   };
   if (!res.ok || !data.audioBase64) {
@@ -421,10 +502,51 @@ export async function synthesizeSingleSceneTtsApi(
     typeof data.durationSec === 'number' && data.durationSec > 0.2
       ? data.durationSec
       : 4.5;
+
+  let wordTimings: WordTiming[] | undefined =
+    Array.isArray(data.cues?.[0]?.words) && data.cues![0].words!.length > 0
+      ? data.cues![0].words
+      : undefined;
+  let spokenDurationSec =
+    typeof data.spokenDurations?.[0] === 'number' && data.spokenDurations[0] > 0.15
+      ? data.spokenDurations[0]
+      : data.cues?.[0]?.end;
+
+  // When TTS engine did not provide exact word boundaries, run fast offline PCM energy forced alignment
+  if (!data.hasWordBoundaries && params.text.trim().length > 0) {
+    try {
+      const alignRes = await fetch('/api/subtitles/align', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: data.audioBase64,
+          ext: (data.mimeType || '').includes('wav') ? '.wav' : '.mp3',
+          lang: params.lang || 'auto',
+          referenceText: params.text,
+          alignMode: 'fast-forced',
+        }),
+      });
+      if (alignRes.ok) {
+        const alignData = (await alignRes.json().catch(() => ({}))) as {
+          words?: WordTiming[];
+        };
+        if (Array.isArray(alignData.words) && alignData.words.length > 0) {
+          wordTimings = alignData.words;
+          spokenDurationSec = alignData.words[alignData.words.length - 1].end;
+        }
+      }
+    } catch {
+      // Non-fatal fallback: keep TTS interpolation / weighted caption sync
+    }
+  }
+
   return {
     audioBase64: data.audioBase64,
     mimeType: data.mimeType || 'audio/mpeg',
     durationSec: Number(dur.toFixed(2)),
+    spokenDurationSec,
+    wordTimings,
     source: 'server-tts',
   };
 }
@@ -432,18 +554,20 @@ export async function synthesizeSingleSceneTtsApi(
 export async function concatDocumentaryAudiosApi(
   segments: Array<{ sceneId: string; audioBase64: string; mimeType?: string }>,
   signal?: AbortSignal,
+  fps?: number,
 ): Promise<{
   audioBase64: string;
   mimeType: string;
   totalDurationSec: number;
   sceneDurations: number[];
+  spokenDurations?: number[];
 }> {
   checkAborted(signal);
   const res = await fetch('/api/documentary/concat-audio', {
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ segments }),
+    body: JSON.stringify({ segments, ...(typeof fps === 'number' ? { fps } : {}) }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
@@ -451,6 +575,7 @@ export async function concatDocumentaryAudiosApi(
     mimeType?: string;
     totalDurationSec?: number;
     sceneDurations?: number[];
+    spokenDurations?: number[];
     error?: string;
   };
   if (!res.ok || !data.audioBase64) {
@@ -461,7 +586,21 @@ export async function concatDocumentaryAudiosApi(
     mimeType: data.mimeType || 'audio/mpeg',
     totalDurationSec: Number((data.totalDurationSec || 0).toFixed(2)),
     sceneDurations: Array.isArray(data.sceneDurations) ? data.sceneDurations : [],
+    spokenDurations: Array.isArray(data.spokenDurations) ? data.spokenDurations : undefined,
   };
+}
+
+export function buildSceneCaptionTimingsForDuration(
+  narration: string,
+  durationSec: number,
+  aspectRatio: DocumentaryAspectRatio,
+  wordTimings?: WordTiming[],
+  spokenEndSec?: number,
+): DocumentaryCaptionTiming[] {
+  return buildSynchronizedCaptionTimings(narration, durationSec, aspectRatio, {
+    wordTimings,
+    spokenEndSec,
+  });
 }
 
 export async function synthesizeAllDocumentaryScenesTts(
@@ -469,6 +608,7 @@ export async function synthesizeAllDocumentaryScenesTts(
   ttsOpts: { voice: string; provider: string; rate: number; voicevoxUrl?: string },
   onProgress: (doneCount: number, totalCount: number, label: string) => void,
   signal?: AbortSignal,
+  fps = 30,
 ): Promise<{
   storyboard: DocumentaryStoryboard;
   masterAudioBase64: string;
@@ -476,6 +616,8 @@ export async function synthesizeAllDocumentaryScenesTts(
 }> {
   const scenes = [...storyboard.scenes];
   const segments: Array<{ sceneId: string; audioBase64: string; mimeType: string }> = [];
+  const wordTimingsBySceneId: Record<string, WordTiming[] | undefined> = {};
+  const spokenEndBySceneId: Record<string, number | undefined> = {};
 
   for (let i = 0; i < scenes.length; i++) {
     checkAborted(signal);
@@ -496,6 +638,8 @@ export async function synthesizeAllDocumentaryScenesTts(
       },
       signal,
     );
+    wordTimingsBySceneId[sc.id] = ttsRes.wordTimings;
+    spokenEndBySceneId[sc.id] = ttsRes.spokenDurationSec;
     scenes[i] = {
       ...sc,
       audioBase64: ttsRes.audioBase64,
@@ -510,17 +654,33 @@ export async function synthesizeAllDocumentaryScenesTts(
   }
 
   checkAborted(signal);
-  onProgress(scenes.length, scenes.length, 'Đang ghép audio & đo thời lượng thực từng cảnh...');
-  const merged = await concatDocumentaryAudiosApi(segments, signal);
+  onProgress(scenes.length, scenes.length, 'Đang ghép audio & đồng bộ khung hình phụ đề...');
+  const merged = await concatDocumentaryAudiosApi(segments, signal, fps);
 
   const syncedScenes = scenes.map((sc, idx) => {
     const probedDur = merged.sceneDurations[idx];
+    const finalDur =
+      typeof probedDur === 'number' && probedDur > 0.25
+        ? Number(probedDur.toFixed(4))
+        : sc.actualAudioDurationSec || sc.durationSec;
+    const rawSpoken =
+      spokenEndBySceneId[sc.id] ??
+      (merged.spokenDurations && typeof merged.spokenDurations[idx] === 'number'
+        ? merged.spokenDurations[idx]
+        : undefined);
+    const captionTimings = buildSynchronizedCaptionTimings(
+      sc.narration,
+      finalDur,
+      storyboard.aspectRatio,
+      {
+        wordTimings: wordTimingsBySceneId[sc.id],
+        spokenEndSec: rawSpoken,
+      },
+    );
     return {
       ...sc,
-      actualAudioDurationSec:
-        typeof probedDur === 'number' && probedDur > 0.25
-          ? Number(probedDur.toFixed(2))
-          : sc.actualAudioDurationSec,
+      actualAudioDurationSec: finalDur,
+      captionTimings,
     };
   });
   const timed = recalculateDocumentaryTiming(syncedScenes, storyboard.language);
@@ -789,7 +949,11 @@ export async function renderAndVerifyDocumentaryMp4(params: {
           if (scene.templateId === 'archival-photo') {
             const archivalCutout = getArchivalPhotoFrameRect(
               aspectRatio,
-              isDenseDetailScene(scene) ? 0 : getSceneOverlays(scene).length,
+              isDenseDetailScene(scene)
+                ? 0
+                : getSceneOverlays(scene).filter(
+                    (ov) => typeof ov.x !== 'number' || typeof ov.y !== 'number',
+                  ).length,
               scene.layoutMode,
             );
             drawCoverVideoFrame(

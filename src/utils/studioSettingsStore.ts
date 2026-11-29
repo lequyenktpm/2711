@@ -188,6 +188,9 @@ export interface PersistedStudioSettings {
     standaloneTargetLang?: string;
     standaloneBilingual?: boolean;
   };
+  documentary?: {
+    watermarkOutro?: WatermarkOutroConfig;
+  };
 }
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {

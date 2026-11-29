@@ -1,3 +1,5 @@
+import type { WatermarkOutroConfig } from './types';
+
 export type DocumentaryAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 
 export type DocumentaryTemplateId =
@@ -40,7 +42,8 @@ export interface DocumentaryCustomPrimitive {
     | 'text'
     | 'badge'
     | 'progress'
-    | 'card';
+    | 'card'
+    | 'image';
   coordSystem?: 'percent' | 'stage';
   x: number;
   y: number;
@@ -54,11 +57,14 @@ export interface DocumentaryCustomPrimitive {
   points?: Array<[number, number]>;
   fill?: string;
   stroke?: string;
+  textColor?: string;
   lineWidth?: number;
   radius?: number;
+  rotation?: number;
   opacity?: number;
   text?: string;
   subText?: string;
+  bullets?: string[];
   fontSize?: number;
   fontWeight?: number | string;
   fontFamily?: string;
@@ -66,6 +72,11 @@ export interface DocumentaryCustomPrimitive {
   maxLines?: number;
   progressPercent?: number;
   layerOrder?: number;
+  imageUrl?: string;
+  assetId?: string;
+  assetPath?: string;
+  imageFit?: 'cover' | 'contain';
+  pptxShapeName?: string;
   animation?: DocumentaryElementAnimation;
 }
 
@@ -89,7 +100,9 @@ export interface CustomCompositionPayload {
   heading?: string;
   subheading?: string;
   backgroundColor?: string;
+  backgroundGradient?: { from: string; to: string; angle?: number };
   accentColor?: string;
+  pptxNativeSlide?: boolean;
   imagePrompt?: string;
   imageQuery?: string;
   imageUrl?: string;
@@ -208,6 +221,10 @@ export interface DocumentaryComponentOverlay {
   accentColor?: string;
   progressPercent?: number;
   placement?: DocumentaryOverlayPlacement;
+  x?: number; // optional free-position 0..100 % stage width
+  y?: number; // optional free-position 0..100 % stage height
+  w?: number; // optional explicit width 5..100 % stage width
+  h?: number; // optional explicit height 5..100 % stage height
   layerOrder?: number;
   animation?: DocumentaryElementAnimation;
 }
@@ -268,6 +285,12 @@ export type DocumentarySceneLayoutMode =
   | 'overlay-safe'
   | 'grid';
 
+export interface DocumentaryCaptionTiming {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
 export interface DocumentaryScene {
   id: string;
   index: number;
@@ -293,6 +316,11 @@ export interface DocumentaryScene {
   focusCallouts?: DocumentaryFocusCallout[];
   audioBase64?: string;
   audioMimeType?: string;
+  captionTimings?: DocumentaryCaptionTiming[];
+  pptxSlideId?: string;
+  pptxSlideIndex?: number;
+  pptxNativeSlide?: boolean;
+  sourceUrl?: string;
   chapterData?: ChapterCardPayload;
   archivalPhotoData?: ArchivalPhotoPayload;
   documentZoomData?: DocumentZoomPayload;
@@ -310,6 +338,7 @@ export interface DocumentaryAsset {
   name: string;
   url: string;
   assetPath?: string;
+  sourceUrl?: string;
   kind?: 'image' | 'video';
   mimeType?: string;
   source:
@@ -349,6 +378,9 @@ export interface DocumentaryStoryboard {
   language: DocumentaryLanguage;
   aspectRatio: DocumentaryAspectRatio;
   totalDurationSec: number;
+  pptxFileName?: string;
+  sourceFormat?: 'storyboard' | 'presentation-slides';
+  watermarkOutro?: WatermarkOutroConfig;
   assets?: DocumentaryAsset[];
   scenes: DocumentaryScene[];
 }
@@ -440,6 +472,10 @@ const COMPONENT_OVERLAY_SCHEMA = {
       ],
     },
     layerOrder: { type: 'number' },
+    x: { type: 'number', minimum: 0, maximum: 95 },
+    y: { type: 'number', minimum: 0, maximum: 95 },
+    w: { type: 'number', minimum: 8, maximum: 100 },
+    h: { type: 'number', minimum: 8, maximum: 100 },
     animation: ANIMATION_SCHEMA,
   },
 } as const;
@@ -689,7 +725,7 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
                 id: { type: 'string' },
                 shape: {
                   type: 'string',
-                  enum: ['rect', 'pill', 'circle', 'ellipse', 'line', 'arrow', 'polygon', 'text', 'badge', 'progress', 'card'],
+                  enum: ['rect', 'pill', 'circle', 'ellipse', 'line', 'arrow', 'polygon', 'text', 'badge', 'progress', 'card', 'image'],
                 },
                 coordSystem: { type: 'string', enum: ['percent', 'stage'] },
                 x: { type: 'number' },
@@ -704,18 +740,25 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
                 points: { type: 'array' },
                 fill: { type: 'string' },
                 stroke: { type: 'string' },
+                textColor: { type: 'string' },
                 lineWidth: { type: 'number' },
                 radius: { type: 'number' },
+                rotation: { type: 'number' },
                 opacity: { type: 'number', minimum: 0, maximum: 1 },
                 text: { type: 'string' },
                 subText: { type: 'string' },
-                fontSize: { type: 'number', minimum: 10, maximum: 160 },
+                bullets: { type: 'array', items: { type: 'string' } },
+                fontSize: { type: 'number', minimum: 8, maximum: 200 },
                 fontWeight: { type: ['number', 'string'] },
                 fontFamily: { type: 'string' },
                 align: { type: 'string', enum: ['left', 'center', 'right'] },
-                maxLines: { type: 'number', minimum: 1, maximum: 10 },
+                maxLines: { type: 'number', minimum: 1, maximum: 24 },
                 progressPercent: { type: 'number', minimum: 0, maximum: 100 },
                 layerOrder: { type: 'number' },
+                imageUrl: { type: 'string' },
+                assetId: { type: 'string' },
+                assetPath: { type: 'string' },
+                imageFit: { type: 'string', enum: ['cover', 'contain'] },
                 animation: ANIMATION_SCHEMA,
               },
             },
@@ -848,6 +891,10 @@ function normalizeComponentOverlay(
       : 'auto';
   const progressRaw = Number(obj.progressPercent);
   const layerOrderRaw = Number(obj.layerOrder);
+  const num = (v: unknown, min: number, max: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, v))
+      : undefined;
   return {
     variant,
     title,
@@ -864,6 +911,10 @@ function normalizeComponentOverlay(
       ? Math.max(0, Math.min(100, Math.round(progressRaw)))
       : undefined,
     placement,
+    x: num(obj.x, 0, 95),
+    y: num(obj.y, 0, 95),
+    w: num(obj.w, 8, 100),
+    h: num(obj.h, 8, 100),
     layerOrder: Number.isFinite(layerOrderRaw) ? Math.round(layerOrderRaw) : undefined,
     animation: normalizeElementAnimation(obj.animation),
   };
@@ -881,12 +932,13 @@ const VALID_PRIMITIVE_SHAPES = new Set<DocumentaryCustomPrimitive['shape']>([
   'badge',
   'progress',
   'card',
+  'image',
 ]);
 
 function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const out: DocumentaryCustomPrimitive[] = [];
-  for (let i = 0; i < Math.min(raw.length, 48); i++) {
+  for (let i = 0; i < Math.min(raw.length, 96); i++) {
     const item = raw[i];
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const obj = item as Record<string, unknown>;
@@ -897,6 +949,9 @@ function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] |
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
     const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const bullets = Array.isArray(obj.bullets)
+      ? obj.bullets.map((b) => String(b || '').trim()).filter(Boolean).slice(0, 12)
+      : undefined;
     out.push({
       id: str(obj.id) || `prim-${i + 1}`,
       shape: shape as DocumentaryCustomPrimitive['shape'],
@@ -917,11 +972,14 @@ function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] |
         : undefined,
       fill: str(obj.fill),
       stroke: str(obj.stroke),
+      textColor: str(obj.textColor) || str(obj.color),
       lineWidth: num(obj.lineWidth),
       radius: num(obj.radius),
+      rotation: num(obj.rotation),
       opacity: typeof obj.opacity === 'number' && Number.isFinite(obj.opacity) ? Math.max(0, Math.min(1, obj.opacity)) : undefined,
       text: typeof obj.text === 'string' ? obj.text : undefined,
       subText: str(obj.subText),
+      ...(bullets && bullets.length > 0 ? { bullets } : {}),
       fontSize: num(obj.fontSize),
       fontWeight:
         typeof obj.fontWeight === 'number' || typeof obj.fontWeight === 'string'
@@ -935,6 +993,11 @@ function normalizeCustomPrimitives(raw: unknown): DocumentaryCustomPrimitive[] |
       maxLines: num(obj.maxLines),
       progressPercent: num(obj.progressPercent),
       layerOrder: num(obj.layerOrder),
+      imageUrl: str(obj.imageUrl) || str(obj.src),
+      assetId: str(obj.assetId),
+      assetPath: str(obj.assetPath),
+      imageFit: obj.imageFit === 'cover' || obj.imageFit === 'contain' ? obj.imageFit : undefined,
+      pptxShapeName: str(obj.pptxShapeName),
       animation: normalizeElementAnimation(obj.animation),
     });
   }
@@ -1209,12 +1272,16 @@ export function ensureTemplatePayloadDefaults(
     normalizeFocusCallouts(archRaw?.focusCallouts) ||
     normalizeFocusCallouts(docRaw?.focusCallouts) ||
     normalizeFocusCallouts(customRaw?.focusCallouts);
+  const resolvedPptxNative = Boolean(
+    scene.pptxNativeSlide || scene.customCompositionData?.pptxNativeSlide,
+  );
   const resolvedDenseVisual = Boolean(
-    scene.denseVisualContent ||
-      archRaw?.denseVisualContent ||
-      docRaw?.denseVisualContent ||
-      customRaw?.denseVisualContent ||
-      (resolvedCallouts && resolvedCallouts.length > 0),
+    !resolvedPptxNative &&
+      (scene.denseVisualContent ||
+        archRaw?.denseVisualContent ||
+        docRaw?.denseVisualContent ||
+        customRaw?.denseVisualContent ||
+        (resolvedCallouts && resolvedCallouts.length > 0 && !(Array.isArray(scene.customPrimitives) && scene.customPrimitives.length > 0))),
   );
   const resolvedImageFit: 'cover' | 'contain' | undefined =
     scene.imageFit === 'contain' ||
@@ -1259,8 +1326,37 @@ export function ensureTemplatePayloadDefaults(
     ...(resolvedImageFit ? { imageFit: resolvedImageFit } : {}),
     ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
     ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
+    ...(typeof scene.pptxSlideId === 'string' && scene.pptxSlideId.trim()
+      ? { pptxSlideId: scene.pptxSlideId.trim() }
+      : {}),
+    ...(typeof scene.pptxSlideIndex === 'number' && Number.isFinite(scene.pptxSlideIndex)
+      ? { pptxSlideIndex: scene.pptxSlideIndex }
+      : {}),
+    ...(resolvedPptxNative ? { pptxNativeSlide: true } : {}),
+    ...(typeof scene.sourceUrl === 'string' && scene.sourceUrl.trim()
+      ? { sourceUrl: scene.sourceUrl.trim() }
+      : {}),
     audioBase64: typeof scene.audioBase64 === 'string' ? scene.audioBase64 : undefined,
     audioMimeType: typeof scene.audioMimeType === 'string' ? scene.audioMimeType : undefined,
+    captionTimings: Array.isArray(scene.captionTimings)
+      ? scene.captionTimings
+          .filter(
+            (ct): ct is DocumentaryCaptionTiming =>
+              Boolean(
+                ct &&
+                  typeof ct === 'object' &&
+                  typeof ct.text === 'string' &&
+                  ct.text.trim().length > 0 &&
+                  typeof ct.startSec === 'number' &&
+                  typeof ct.endSec === 'number',
+              ),
+          )
+          .map((ct) => ({
+            text: ct.text.trim(),
+            startSec: Math.max(0, Number(ct.startSec)),
+            endSec: Math.max(Number(ct.startSec) + 0.1, Number(ct.endSec)),
+          }))
+      : undefined,
     chapterData: scene.chapterData,
     archivalPhotoData: scene.archivalPhotoData
       ? {
@@ -1290,6 +1386,7 @@ export function ensureTemplatePayloadDefaults(
     customCompositionData: scene.customCompositionData
       ? {
           ...scene.customCompositionData,
+          ...(resolvedPptxNative ? { pptxNativeSlide: true } : {}),
           ...(resolvedImagePrompt && !scene.customCompositionData.imagePrompt ? { imagePrompt: resolvedImagePrompt } : {}),
           ...(resolvedImageQuery && !scene.customCompositionData.imageQuery ? { imageQuery: resolvedImageQuery } : {}),
           ...(resolvedAssetId && !scene.customCompositionData.assetId ? { assetId: resolvedAssetId } : {}),
@@ -1393,6 +1490,62 @@ export function ensureTemplatePayloadDefaults(
       ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
       ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
     };
+  }
+  if (
+    templateId === 'custom-composition' &&
+    (!base.customPrimitives || base.customPrimitives.length === 0) &&
+    !base.componentOverlay &&
+    (!base.componentOverlays || base.componentOverlays.length === 0) &&
+    !base.denseVisualContent
+  ) {
+    const hasBackdropMedia = Boolean(
+      base.imageUrl ||
+        base.videoUrl ||
+        base.imageQuery ||
+        base.imagePrompt ||
+        base.assetId ||
+        base.assetPath ||
+        base.customCompositionData?.imageUrl ||
+        base.customCompositionData?.imageQuery ||
+        base.customCompositionData?.imagePrompt ||
+        (base.focusCallouts && base.focusCallouts.length > 0),
+    );
+    const accent = base.customCompositionData?.accentColor || '#38BDF8';
+    base.customPrimitives = hasBackdropMedia
+      ? [
+          {
+            id: `auto-badge-${index + 1}`,
+            shape: 'badge',
+            coordSystem: 'percent',
+            x: 5,
+            y: 6,
+            fill: accent,
+            text: title.slice(0, 28),
+            fontSize: 18,
+            layerOrder: 1,
+            animation: { entrance: 'slide-down', enterAt: 0.04 },
+          },
+        ]
+      : [
+          {
+            id: `auto-card-${index + 1}`,
+            shape: 'card',
+            coordSystem: 'percent',
+            x: 8,
+            y: 22,
+            w: 84,
+            h: 48,
+            fill: 'rgba(15, 23, 42, 0.92)',
+            stroke: accent,
+            text: base.customCompositionData?.heading || title,
+            subText: (base.customCompositionData?.subheading || base.visualBrief || narration).slice(0, 140),
+            fontSize: 28,
+            align: 'left',
+            maxLines: 2,
+            layerOrder: 1,
+            animation: { entrance: 'slide-up', enterAt: 0.04 },
+          },
+        ];
   }
 
   return base;
@@ -1509,7 +1662,26 @@ export function validateDocumentaryStoryboard(
       const hasOverlays =
         Boolean(s.componentOverlay) ||
         (Array.isArray(s.componentOverlays) && s.componentOverlays.length > 0);
-      if (!hasPrimitives && !hasOverlays) {
+      const customObj =
+        s.customCompositionData && typeof s.customCompositionData === 'object'
+          ? (s.customCompositionData as Record<string, unknown>)
+          : null;
+      const hasCustomContext = Boolean(
+        (customObj &&
+          (typeof customObj.heading === 'string' ||
+            typeof customObj.subheading === 'string' ||
+            typeof customObj.imageUrl === 'string' ||
+            typeof customObj.imageQuery === 'string' ||
+            typeof customObj.imagePrompt === 'string' ||
+            (Array.isArray(customObj.focusCallouts) && customObj.focusCallouts.length > 0))) ||
+          (typeof s.imageUrl === 'string' && s.imageUrl.trim()) ||
+          (typeof s.videoUrl === 'string' && s.videoUrl.trim()) ||
+          (typeof s.imageQuery === 'string' && s.imageQuery.trim()) ||
+          (typeof s.imagePrompt === 'string' && s.imagePrompt.trim()) ||
+          (Array.isArray(s.focusCallouts) && s.focusCallouts.length > 0) ||
+          (typeof s.visualBrief === 'string' && s.visualBrief.trim().length > 4),
+      );
+      if (!hasPrimitives && !hasOverlays && !hasCustomContext) {
         errors.push(
           `${prefix}: mẫu "custom-composition" cần ít nhất customPrimitives hoặc componentOverlays/componentOverlay.`,
         );
@@ -1549,6 +1721,9 @@ export function validateDocumentaryStoryboard(
             name: typeof a.name === 'string' && a.name.trim() ? a.name.trim() : String(a.id).trim(),
             url,
             ...(ap ? { assetPath: ap } : {}),
+            ...(typeof a.sourceUrl === 'string' && a.sourceUrl.trim()
+              ? { sourceUrl: a.sourceUrl.trim() }
+              : {}),
             kind: a.kind === 'video' ? ('video' as const) : ('image' as const),
             mimeType: typeof a.mimeType === 'string' ? a.mimeType : undefined,
             source: (typeof a.source === 'string' ? a.source : 'upload') as DocumentaryAsset['source'],
@@ -1570,56 +1745,88 @@ export function validateDocumentaryStoryboard(
         })
     : undefined;
 
-  // Auto-resolve asset links from storyboard.assets by assetId or assetPath
+  const findUsableAssetUrl = (assetId?: string, assetPath?: string): { matched?: DocumentaryAsset; usableUrl?: string } => {
+    if (!normalizedAssets || normalizedAssets.length === 0) return {};
+    const matched =
+      (assetId && normalizedAssets.find((a) => a.id === assetId)) ||
+      (assetPath &&
+        normalizedAssets.find(
+          (a) => a.assetPath === assetPath || a.url === assetPath,
+        ));
+    if (!matched) return {};
+    const usableUrl =
+      matched.url &&
+      (matched.url.startsWith('/api/') ||
+        matched.url.startsWith('http://') ||
+        matched.url.startsWith('https://') ||
+        matched.url.startsWith('data:'))
+        ? matched.url
+        : undefined;
+    return { matched, usableUrl };
+  };
+
+  // Auto-resolve asset links from storyboard.assets by assetId or assetPath (including image primitives)
   const assetLinkedScenes =
     normalizedAssets && normalizedAssets.length > 0
       ? normalizedScenes.map((sc) => {
-          const matched =
-            (sc.assetId && normalizedAssets.find((a) => a.id === sc.assetId)) ||
-            (sc.assetPath &&
-              normalizedAssets.find(
-                (a) => a.assetPath === sc.assetPath || a.url === sc.assetPath,
-              ));
-          if (!matched) return sc;
-          const usableUrl =
-            matched.url &&
-            (matched.url.startsWith('/api/') ||
-              matched.url.startsWith('http://') ||
-              matched.url.startsWith('https://') ||
-              matched.url.startsWith('data:'))
-              ? matched.url
-              : sc.imageUrl;
+          const { matched, usableUrl } = findUsableAssetUrl(sc.assetId, sc.assetPath);
+          const nextPrimitives = Array.isArray(sc.customPrimitives)
+            ? sc.customPrimitives.map((p) => {
+                if (p.shape !== 'image') return p;
+                const primLookup = findUsableAssetUrl(p.assetId, p.assetPath);
+                if (!primLookup.matched) return p;
+                return {
+                  ...p,
+                  assetId: primLookup.matched.id,
+                  ...(primLookup.matched.assetPath && !p.assetPath ? { assetPath: primLookup.matched.assetPath } : {}),
+                  ...(primLookup.usableUrl && !p.imageUrl ? { imageUrl: primLookup.usableUrl } : {}),
+                };
+              })
+            : sc.customPrimitives;
+
+          if (!matched) {
+            return nextPrimitives !== sc.customPrimitives
+              ? { ...sc, customPrimitives: nextPrimitives }
+              : sc;
+          }
+          const resolvedUrl = usableUrl || sc.imageUrl;
           return {
             ...sc,
             assetId: matched.id,
             ...(matched.assetPath && !sc.assetPath ? { assetPath: matched.assetPath } : {}),
-            ...(usableUrl && !sc.imageUrl ? { imageUrl: usableUrl } : {}),
+            ...(matched.sourceUrl && !sc.sourceUrl ? { sourceUrl: matched.sourceUrl } : {}),
+            ...(resolvedUrl && !sc.imageUrl ? { imageUrl: resolvedUrl } : {}),
             archivalPhotoData: sc.archivalPhotoData
               ? {
                   ...sc.archivalPhotoData,
                   assetId: matched.id,
-                  ...(usableUrl && !sc.archivalPhotoData.imageUrl ? { imageUrl: usableUrl } : {}),
+                  ...(resolvedUrl && !sc.archivalPhotoData.imageUrl ? { imageUrl: resolvedUrl } : {}),
                 }
               : undefined,
             documentZoomData: sc.documentZoomData
               ? {
                   ...sc.documentZoomData,
                   assetId: matched.id,
-                  ...(usableUrl && !sc.documentZoomData.imageUrl ? { imageUrl: usableUrl } : {}),
+                  ...(resolvedUrl && !sc.documentZoomData.imageUrl ? { imageUrl: resolvedUrl } : {}),
                 }
               : undefined,
             customCompositionData: sc.customCompositionData
               ? {
                   ...sc.customCompositionData,
                   assetId: matched.id,
-                  ...(usableUrl && !sc.customCompositionData.imageUrl ? { imageUrl: usableUrl } : {}),
+                  ...(resolvedUrl && !sc.customCompositionData.imageUrl ? { imageUrl: resolvedUrl } : {}),
                 }
               : undefined,
+            ...(nextPrimitives ? { customPrimitives: nextPrimitives } : {}),
           };
         })
       : normalizedScenes;
 
   const timed = recalculateDocumentaryTiming(assetLinkedScenes, language);
+  const rawWatermarkOutro =
+    obj.watermarkOutro && typeof obj.watermarkOutro === 'object' && !Array.isArray(obj.watermarkOutro)
+      ? (obj.watermarkOutro as WatermarkOutroConfig)
+      : undefined;
   return {
     valid: true,
     errors: [],
@@ -1631,6 +1838,13 @@ export function validateDocumentaryStoryboard(
       language,
       aspectRatio,
       totalDurationSec: timed.totalDurationSec,
+      ...(typeof obj.pptxFileName === 'string' && obj.pptxFileName.trim()
+        ? { pptxFileName: obj.pptxFileName.trim() }
+        : {}),
+      ...(obj.sourceFormat === 'storyboard' || obj.sourceFormat === 'presentation-slides'
+        ? { sourceFormat: obj.sourceFormat }
+        : {}),
+      ...(rawWatermarkOutro ? { watermarkOutro: rawWatermarkOutro } : {}),
       ...(normalizedAssets && normalizedAssets.length > 0 ? { assets: normalizedAssets } : {}),
       scenes: timed.scenes,
     },

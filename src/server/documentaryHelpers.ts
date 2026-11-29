@@ -598,15 +598,22 @@ export async function resolveDocumentaryAssetsOnServer(
 
 export async function concatDocumentaryAudioSegments(
   segments: Array<{ sceneId: string; audioBase64: string; mimeType?: string }>,
+  fps?: number,
 ): Promise<{
   audioBase64: string;
   mimeType: string;
   totalDurationSec: number;
   sceneDurations: number[];
+  spokenDurations: number[];
 }> {
   if (!Array.isArray(segments) || segments.length === 0) {
     throw new Error('Không có đoạn audio nào để ghép.');
   }
+
+  const validFps =
+    typeof fps === 'number' && Number.isFinite(fps) && fps >= 12 && fps <= 120
+      ? Math.round(fps)
+      : 30;
 
   const tmpDir = path.resolve('.studio-tmp', `doc-audio-${crypto.randomUUID()}`);
   await fs.promises.mkdir(tmpDir, { recursive: true });
@@ -614,6 +621,7 @@ export async function concatDocumentaryAudioSegments(
   try {
     const segPaths: string[] = [];
     const sceneDurations: number[] = [];
+    const spokenDurations: number[] = [];
 
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
@@ -622,23 +630,42 @@ export async function concatDocumentaryAudioSegments(
       const buf = Buffer.from(seg.audioBase64, 'base64');
       await fs.promises.writeFile(segPath, buf);
       const meta = await probeMediaMeta(segPath);
-      sceneDurations.push(Number(meta.duration.toFixed(2)));
+      const rawDur = Math.max(0.25, Number.isFinite(meta.duration) ? meta.duration : 1);
+      const frames = Math.max(15, Math.round(rawDur * validFps));
+      const alignedDur = Number((frames / validFps).toFixed(4));
+      spokenDurations.push(Number(rawDur.toFixed(3)));
+      sceneDurations.push(alignedDur);
       segPaths.push(segPath);
     }
 
     const outPath = path.join(tmpDir, 'master.mp3');
+    const inputs: string[] = ['-y'];
+    const filterParts: string[] = [];
+    for (let i = 0; i < segPaths.length; i++) {
+      inputs.push('-i', segPaths[i]);
+      const targetDur = sceneDurations[i];
+      filterParts.push(
+        `[${i}:a]aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur=${targetDur},atrim=0:${targetDur},asetpts=PTS-STARTPTS[a${i}]`,
+      );
+    }
+
     if (segPaths.length === 1) {
       await spawnTrackedFfmpeg(
-        ['-y', '-i', segPaths[0], '-ar', '44100', '-ac', '2', '-c:a', 'libmp3lame', '-b:a', '192k', outPath],
+        [
+          ...inputs,
+          '-filter_complex',
+          filterParts[0],
+          '-map',
+          '[a0]',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '192k',
+          outPath,
+        ],
         tmpDir,
       );
     } else {
-      const inputs: string[] = ['-y'];
-      const filterParts: string[] = [];
-      for (let i = 0; i < segPaths.length; i++) {
-        inputs.push('-i', segPaths[i]);
-        filterParts.push(`[${i}:a]aresample=44100,aformat=channel_layouts=stereo[a${i}]`);
-      }
       const concatInputs = segPaths.map((_, i) => `[a${i}]`).join('');
       const filterComplex = `${filterParts.join(';')};${concatInputs}concat=n=${segPaths.length}:v=0:a=1[outa]`;
       await spawnTrackedFfmpeg(
@@ -665,6 +692,7 @@ export async function concatDocumentaryAudioSegments(
       mimeType: 'audio/mpeg',
       totalDurationSec: Number(outMeta.duration.toFixed(2)),
       sceneDurations,
+      spokenDurations,
     };
   } finally {
     await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);

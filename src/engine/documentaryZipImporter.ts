@@ -2,10 +2,20 @@ import {
   DocumentaryAspectRatio,
   DocumentaryAsset,
   DocumentaryAssetResolveItem,
+  DocumentaryCustomPrimitive,
+  DocumentaryLanguage,
   DocumentaryScene,
   DocumentaryStoryboard,
+  ensureTemplatePayloadDefaults,
+  recalculateDocumentaryTiming,
 } from './documentarySchema';
 import { parseAndValidateDocumentaryJson } from './documentaryPromptBuilder';
+import {
+  isPptxZipArchive,
+  parsePptxArchiveEntries,
+  PptxParsedArchive,
+} from './pptxOoxmlParser';
+import { extractFilesFromZipArchive } from '../utils/zipBuilder';
 
 export interface ZipMediaEntry {
   path: string;
@@ -19,6 +29,19 @@ export interface ZipMediaEntry {
   bytes: Uint8Array;
 }
 
+export interface ZipPptxEntry {
+  entryName: string;
+  fileName: string;
+  bytes: Uint8Array;
+}
+
+export interface ZipAudioEntry {
+  entryName: string;
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
 export interface DocumentaryZipImportResult {
   storyboard: DocumentaryStoryboard;
   uploadedAssets: DocumentaryAsset[];
@@ -26,6 +49,8 @@ export interface DocumentaryZipImportResult {
   missingMediaItems: DocumentaryAssetResolveItem[];
   matchedCount: number;
   storyboardEntryName: string;
+  pptxEntry?: ZipPptxEntry;
+  audioEntry?: ZipAudioEntry;
 }
 
 const MEDIA_MIME_BY_EXT: Record<string, { mimeType: string; kind: 'image' | 'video' }> = {
@@ -104,7 +129,7 @@ export function findStoryboardJsonInZipEntries(entries: Record<string, Uint8Arra
     );
   }
 
-  // Prefer exact storyboard.json (root first, then shallowest path), else any non-manifest JSON
+  // Prefer exact storyboard.json or presentation.json (root first, then shallowest path), else any non-manifest JSON
   const scored = jsonEntries
     .map((item) => {
       const lower = item.norm.toLowerCase();
@@ -112,7 +137,8 @@ export function findStoryboardJsonInZipEntries(entries: Record<string, Uint8Arra
       const depth = item.norm.split('/').length;
       let score = 100 - depth * 5;
       if (base === 'storyboard.json') score += 500;
-      else if (base.includes('storyboard')) score += 200;
+      else if (base === 'presentation.json') score += 450;
+      else if (base.includes('storyboard') || base.includes('presentation')) score += 200;
       else if (base === 'manifest.json' || base === 'package.json') score -= 300;
       return { ...item, score };
     })
@@ -249,18 +275,22 @@ export function matchZipMediaEntryForScene(
     const exactStemHit = mediaEntries.find((m) => m.stem === cleanSceneId);
     if (exactStemHit) return exactStemHit;
 
-    // Also allow matching padded scene numbers if exact token matches (e.g., "scene-02" or "scene_02")
-    const numMatch = cleanSceneId.match(/^(?:scene|sc|doc-scene)[-_]?(\d+)/i);
+    // Also allow matching padded scene/slide numbers if exact token matches (e.g., "scene-02", "slide-02", "s02")
+    const numMatch = cleanSceneId.match(/^(?:scene|slide|sc|doc-scene|s)[-_]?(\d+)/i);
     if (numMatch) {
       const numStr = String(Number(numMatch[1]));
       const padded = numStr.padStart(2, '0');
-      const tokenRe = new RegExp(`^(?:scene|sc)[-_]?0*${numStr}(?:[-_.]|$)`, 'i');
+      const tokenRe = new RegExp(`^(?:scene|slide|sc|s)[-_]?0*${numStr}(?:[-_.]|$)`, 'i');
       const numHit = mediaEntries.find(
         (m) =>
           m.stem === `scene-${padded}` ||
           m.stem === `scene-${numStr}` ||
           m.stem === `scene_${padded}` ||
           m.stem === `scene_${numStr}` ||
+          m.stem === `slide-${padded}` ||
+          m.stem === `slide-${numStr}` ||
+          m.stem === `slide_${padded}` ||
+          m.stem === `slide_${numStr}` ||
           tokenRe.test(m.stem),
       );
       if (numHit) return numHit;
@@ -283,6 +313,24 @@ function bindAssetToScene(
       videoUrl: asset.url,
     };
   }
+  const normApath = assetPath ? normalizeZipEntryPath(assetPath).toLowerCase() : '';
+  const updatedPrimitives = Array.isArray(scene.customPrimitives)
+    ? scene.customPrimitives.map((p) => {
+        if (p.shape !== 'image') return p;
+        const pPath = p.assetPath ? normalizeZipEntryPath(p.assetPath).toLowerCase() : '';
+        const matchPrim =
+          (p.assetId && p.assetId === asset.id) ||
+          (pPath && normApath && (pPath === normApath || normApath.endsWith(`/${pPath}`) || getBaseName(pPath) === getBaseName(normApath)));
+        if (!matchPrim) return p;
+        return {
+          ...p,
+          assetId: asset.id,
+          ...(assetPath ? { assetPath } : {}),
+          imageUrl: asset.url,
+        };
+      })
+    : scene.customPrimitives;
+
   return {
     ...scene,
     assetId: asset.id,
@@ -312,6 +360,7 @@ function bindAssetToScene(
           imageUrl: asset.url,
         }
       : undefined,
+    ...(updatedPrimitives ? { customPrimitives: updatedPrimitives } : {}),
   };
 }
 
@@ -339,18 +388,7 @@ export function resolveExistingAssetsForStoryboard(
   const resolvedUrlsBySceneId: Record<string, string> = {};
   let matchedCount = 0;
 
-  const findAssetForScene = (scene: DocumentaryScene): DocumentaryAsset | undefined => {
-    const aid =
-      scene.assetId ||
-      scene.archivalPhotoData?.assetId ||
-      scene.documentZoomData?.assetId ||
-      scene.customCompositionData?.assetId;
-    const apath =
-      scene.assetPath ||
-      scene.archivalPhotoData?.assetPath ||
-      scene.documentZoomData?.assetPath ||
-      scene.customCompositionData?.assetPath;
-
+  const findAssetByRef = (aid?: string, apath?: string): DocumentaryAsset | undefined => {
     if (aid) {
       const byId = allAssets.find((a) => a.id === aid && isUsableResolvedUrl(a.url));
       if (byId) return byId;
@@ -372,31 +410,71 @@ export function resolveExistingAssetsForStoryboard(
     return undefined;
   };
 
+  const findAssetForScene = (scene: DocumentaryScene): DocumentaryAsset | undefined => {
+    const aid =
+      scene.assetId ||
+      scene.archivalPhotoData?.assetId ||
+      scene.documentZoomData?.assetId ||
+      scene.customCompositionData?.assetId;
+    const apath =
+      scene.assetPath ||
+      scene.archivalPhotoData?.assetPath ||
+      scene.documentZoomData?.assetPath ||
+      scene.customCompositionData?.assetPath;
+    return findAssetByRef(aid, apath);
+  };
+
   const nextScenes = board.scenes.map((scene) => {
+    let updatedPrims = scene.customPrimitives;
+    let primMatchedAny = false;
+    if (Array.isArray(scene.customPrimitives)) {
+      updatedPrims = scene.customPrimitives.map((p) => {
+        if (p.shape !== 'image' || isUsableResolvedUrl(p.imageUrl)) {
+          if (p.shape === 'image' && isUsableResolvedUrl(p.imageUrl)) primMatchedAny = true;
+          return p;
+        }
+        const matchedPrimAsset = findAssetByRef(p.assetId, p.assetPath);
+        if (!matchedPrimAsset) return p;
+        primMatchedAny = true;
+        return {
+          ...p,
+          assetId: matchedPrimAsset.id,
+          ...(matchedPrimAsset.assetPath && !p.assetPath ? { assetPath: matchedPrimAsset.assetPath } : {}),
+          imageUrl: matchedPrimAsset.url,
+        };
+      });
+    }
+
+    const sceneWithPrims =
+      updatedPrims !== scene.customPrimitives ? { ...scene, customPrimitives: updatedPrims } : scene;
+
     const existingUrl =
-      scene.archivalPhotoData?.imageUrl ||
-      scene.documentZoomData?.imageUrl ||
-      scene.customCompositionData?.imageUrl ||
-      scene.imageUrl;
+      sceneWithPrims.archivalPhotoData?.imageUrl ||
+      sceneWithPrims.documentZoomData?.imageUrl ||
+      sceneWithPrims.customCompositionData?.imageUrl ||
+      sceneWithPrims.imageUrl;
 
     if (isUsableResolvedUrl(existingUrl)) {
-      resolvedUrlsBySceneId[scene.id] = existingUrl;
+      resolvedUrlsBySceneId[sceneWithPrims.id] = existingUrl;
       matchedCount += 1;
-      return scene;
+      return sceneWithPrims;
     }
-    if (isUsableResolvedUrl(scene.videoUrl)) {
+    if (isUsableResolvedUrl(sceneWithPrims.videoUrl)) {
       matchedCount += 1;
-      return scene;
+      return sceneWithPrims;
     }
 
-    const matched = findAssetForScene(scene);
-    if (!matched) return scene;
+    const matched = findAssetForScene(sceneWithPrims);
+    if (!matched) {
+      if (primMatchedAny) matchedCount += 1;
+      return sceneWithPrims;
+    }
 
     matchedCount += 1;
     if (matched.kind !== 'video') {
-      resolvedUrlsBySceneId[scene.id] = matched.url;
+      resolvedUrlsBySceneId[sceneWithPrims.id] = matched.url;
     }
-    return bindAssetToScene(scene, matched, matched.assetPath || scene.assetPath);
+    return bindAssetToScene(sceneWithPrims, matched, matched.assetPath || sceneWithPrims.assetPath);
   });
 
   return {
@@ -421,6 +499,10 @@ export function findMissingMediaScenes(
   const items: DocumentaryAssetResolveItem[] = [];
   for (const s of board.scenes) {
     if (isUsableResolvedUrl(s.videoUrl)) continue;
+    const hasResolvedImagePrim = Boolean(
+      s.customPrimitives?.some((p) => p.shape === 'image' && isUsableResolvedUrl(p.imageUrl)),
+    );
+    if (hasResolvedImagePrim || s.pptxNativeSlide) continue;
     const candidateUrl =
       resolvedUrlsBySceneId[s.id] ||
       s.archivalPhotoData?.imageUrl ||
@@ -472,13 +554,261 @@ export function findMissingMediaScenes(
   return items;
 }
 
+async function hydratePptxArchiveAssets(
+  parsedPptx: PptxParsedArchive,
+  uploadMediaFile: (file: File) => Promise<DocumentaryAsset>,
+): Promise<{
+  uploadedAssets: DocumentaryAsset[];
+  assetByZipPathLower: Map<string, DocumentaryAsset>;
+}> {
+  const uploadedAssets: DocumentaryAsset[] = [];
+  const assetByZipPathLower = new Map<string, DocumentaryAsset>();
+  const mediaList = Object.values(parsedPptx.mediaByZipPath);
+
+  const CONCURRENCY = 4;
+  for (let i = 0; i < mediaList.length; i += CONCURRENCY) {
+    const batch = mediaList.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (m) => {
+        const bytesCopy = new Uint8Array(m.bytes);
+        const fileObj = new File([bytesCopy], m.fileName, { type: m.mimeType });
+        const uploaded = await uploadMediaFile(fileObj);
+        const enriched: DocumentaryAsset = {
+          ...uploaded,
+          assetPath: m.zipPath,
+          source: 'upload',
+        };
+        return { key: normalizeZipEntryPath(m.zipPath).toLowerCase(), asset: enriched };
+      }),
+    );
+    for (const r of results) {
+      assetByZipPathLower.set(r.key, r.asset);
+      uploadedAssets.push(r.asset);
+    }
+  }
+  return { uploadedAssets, assetByZipPathLower };
+}
+
+function hydratePptxPrimitivesWithAssets(
+  primitives: DocumentaryCustomPrimitive[],
+  assetByZipPathLower: Map<string, DocumentaryAsset>,
+  jsonScene?: DocumentaryScene,
+): DocumentaryCustomPrimitive[] {
+  const jsonPrims = jsonScene?.customPrimitives || [];
+  return primitives.map((prim, pIdx) => {
+    // Preserve matching animation timings from linked JSON if present
+    let mergedAnim = prim.animation;
+    const matchedJsonPrim =
+      jsonPrims.find(
+        (jp) =>
+          (prim.pptxShapeName &&
+            (jp.pptxShapeName === prim.pptxShapeName || jp.id === prim.pptxShapeName)) ||
+          (prim.text &&
+            jp.text &&
+            jp.text.trim().slice(0, 20).toLowerCase() === prim.text.trim().slice(0, 20).toLowerCase()),
+      ) || (prim.shape === 'image' ? jsonPrims.find((jp, ji) => jp.shape === 'image' && ji === pIdx) : undefined);
+
+    if (matchedJsonPrim?.animation) {
+      mergedAnim = {
+        ...prim.animation,
+        ...matchedJsonPrim.animation,
+      };
+    }
+
+    if (prim.shape === 'image' && prim.assetPath) {
+      const key = normalizeZipEntryPath(prim.assetPath).toLowerCase();
+      const asset = assetByZipPathLower.get(key);
+      if (asset) {
+        return {
+          ...prim,
+          assetId: asset.id,
+          assetPath: asset.assetPath || prim.assetPath,
+          imageUrl: asset.url,
+          animation: mergedAnim,
+        };
+      }
+    }
+    return mergedAnim !== prim.animation ? { ...prim, animation: mergedAnim } : prim;
+  });
+}
+
+export async function importStandalonePptxEntries(
+  pptxEntries: Record<string, Uint8Array>,
+  fileName: string,
+  options: {
+    fallbackAspectRatio?: DocumentaryAspectRatio;
+    language?: DocumentaryLanguage;
+    uploadMediaFile: (file: File) => Promise<DocumentaryAsset>;
+    rawPptxBytes?: Uint8Array;
+  },
+): Promise<DocumentaryZipImportResult> {
+  const parsedPptx = parsePptxArchiveEntries(pptxEntries);
+  if (parsedPptx.slides.length === 0) {
+    throw new Error(`Không tìm thấy slide nào bên trong file "${fileName}".`);
+  }
+
+  const { uploadedAssets, assetByZipPathLower } = await hydratePptxArchiveAssets(
+    parsedPptx,
+    options.uploadMediaFile,
+  );
+  const lang: DocumentaryLanguage = options.language || 'vi';
+  const resolvedUrlsBySceneId: Record<string, string> = {};
+
+  const rawScenes = parsedPptx.slides.map((slide, idx) => {
+    const sceneId = `pptx-slide-${idx + 1}`;
+    const bgAsset = slide.backgroundImageZipPath
+      ? assetByZipPathLower.get(normalizeZipEntryPath(slide.backgroundImageZipPath).toLowerCase())
+      : undefined;
+    const primitives = hydratePptxPrimitivesWithAssets(slide.primitives, assetByZipPathLower);
+    const firstImgPrim = primitives.find((p) => p.shape === 'image' && isUsableResolvedUrl(p.imageUrl));
+    const sceneUrl = bgAsset?.url || firstImgPrim?.imageUrl;
+    if (sceneUrl) {
+      resolvedUrlsBySceneId[sceneId] = sceneUrl;
+    }
+
+    const slideTextSummary = primitives
+      .map((p) => p.text)
+      .filter((t): t is string => Boolean(t && t.trim()))
+      .slice(0, 4)
+      .join('. ');
+    const narration = slide.speakerNotes || slideTextSummary || slide.title;
+
+    return ensureTemplatePayloadDefaults(
+      {
+        id: sceneId,
+        index: idx,
+        pptxSlideId: sceneId,
+        pptxSlideIndex: idx,
+        pptxNativeSlide: true,
+        templateId: 'custom-composition',
+        title: slide.title,
+        narration,
+        visualBrief: slide.title,
+        ...(bgAsset?.url ? { imageUrl: bgAsset.url, assetId: bgAsset.id } : {}),
+        customCompositionData: {
+          heading: slide.title,
+          backgroundColor: slide.backgroundColor || '#FFFFFF',
+          ...(slide.backgroundGradient ? { backgroundGradient: slide.backgroundGradient } : {}),
+          accentColor: '#2563EB',
+          pptxNativeSlide: true,
+          ...(bgAsset?.url ? { imageUrl: bgAsset.url, assetId: bgAsset.id } : {}),
+        },
+        customPrimitives: primitives,
+      },
+      idx,
+      lang,
+    );
+  });
+
+  const timed = recalculateDocumentaryTiming(rawScenes, lang);
+  const storyboard: DocumentaryStoryboard = {
+    version: '1.0',
+    title: parsedPptx.title || fileName.replace(/\.pptx$/i, ''),
+    subtitle: `Imported from ${fileName} (${parsedPptx.slides.length} slides)`,
+    topic: parsedPptx.title || fileName,
+    language: lang,
+    aspectRatio: parsedPptx.aspectRatio || options.fallbackAspectRatio || '16:9',
+    totalDurationSec: timed.totalDurationSec,
+    pptxFileName: fileName,
+    sourceFormat: 'presentation-slides',
+    ...(uploadedAssets.length > 0 ? { assets: uploadedAssets } : {}),
+    scenes: timed.scenes,
+  };
+
+  return {
+    storyboard,
+    uploadedAssets,
+    resolvedUrlsBySceneId,
+    missingMediaItems: [],
+    matchedCount: Object.keys(resolvedUrlsBySceneId).length,
+    storyboardEntryName: fileName,
+    ...(options.rawPptxBytes
+      ? { pptxEntry: { entryName: fileName, fileName, bytes: options.rawPptxBytes } }
+      : {}),
+  };
+}
+
 export async function importDocumentaryZipEntries(
   entries: Record<string, Uint8Array>,
   options: {
     fallbackAspectRatio?: DocumentaryAspectRatio;
+    language?: DocumentaryLanguage;
     uploadMediaFile: (file: File) => Promise<DocumentaryAsset>;
+    fileName?: string;
+    rawArchiveBytes?: Uint8Array;
   },
 ): Promise<DocumentaryZipImportResult> {
+  // Handle standalone .pptx archive directly if passed in
+  if (isPptxZipArchive(entries)) {
+    return importStandalonePptxEntries(entries, options.fileName || 'presentation.pptx', {
+      fallbackAspectRatio: options.fallbackAspectRatio,
+      language: options.language,
+      uploadMediaFile: options.uploadMediaFile,
+      rawPptxBytes: options.rawArchiveBytes,
+    });
+  }
+
+  let pptxEntry: ZipPptxEntry | undefined;
+  let audioEntry: ZipAudioEntry | undefined;
+  const AUDIO_MIME_BY_EXT: Record<string, string> = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.ogg': 'audio/ogg',
+  };
+
+  for (const [rawName, bytes] of Object.entries(entries)) {
+    const norm = normalizeZipEntryPath(rawName);
+    if (!norm || norm.startsWith('__MACOSX/')) continue;
+    const base = getBaseName(norm);
+    if (!base || base.startsWith('.')) continue;
+    const lower = norm.toLowerCase();
+    if (!pptxEntry && lower.endsWith('.pptx')) {
+      pptxEntry = {
+        entryName: norm,
+        fileName: base,
+        bytes: new Uint8Array(bytes),
+      };
+    }
+    if (!audioEntry) {
+      const dot = lower.lastIndexOf('.');
+      const ext = dot >= 0 ? lower.slice(dot) : '';
+      if (AUDIO_MIME_BY_EXT[ext]) {
+        audioEntry = {
+          entryName: norm,
+          fileName: base,
+          mimeType: AUDIO_MIME_BY_EXT[ext],
+          bytes: new Uint8Array(bytes),
+        };
+      }
+    }
+  }
+
+  let hasStoryboardJson = false;
+  for (const rawName of Object.keys(entries)) {
+    const norm = normalizeZipEntryPath(rawName).toLowerCase();
+    if (norm && !norm.startsWith('__macosx/') && norm.endsWith('.json')) {
+      hasStoryboardJson = true;
+      break;
+    }
+  }
+
+  // If ZIP contains .pptx without any JSON file, parse standalone .pptx cleanly
+  if (!hasStoryboardJson && pptxEntry) {
+    const pptxInnerEntries = await extractFilesFromZipArchive(pptxEntry.bytes);
+    const res = await importStandalonePptxEntries(pptxInnerEntries, pptxEntry.fileName, {
+      fallbackAspectRatio: options.fallbackAspectRatio,
+      language: options.language,
+      uploadMediaFile: options.uploadMediaFile,
+      rawPptxBytes: pptxEntry.bytes,
+    });
+    return {
+      ...res,
+      pptxEntry,
+      ...(audioEntry ? { audioEntry } : {}),
+    };
+  }
+
   const { entryName, jsonText } = findStoryboardJsonInZipEntries(entries);
   const parsed = parseAndValidateDocumentaryJson(jsonText, {
     fallbackAspectRatio: options.fallbackAspectRatio ?? '16:9',
@@ -516,57 +846,153 @@ export async function importDocumentaryZipEntries(
     }
   }
 
+  // Parse authentic OOXML from linked .pptx if included in ZIP
+  let parsedPptx: PptxParsedArchive | null = null;
+  let pptxAssetByZipPathLower = new Map<string, DocumentaryAsset>();
+  if (pptxEntry) {
+    try {
+      const innerPptxEntries = await extractFilesFromZipArchive(pptxEntry.bytes);
+      if (isPptxZipArchive(innerPptxEntries)) {
+        parsedPptx = parsePptxArchiveEntries(innerPptxEntries);
+        const hydrated = await hydratePptxArchiveAssets(parsedPptx, options.uploadMediaFile);
+        pptxAssetByZipPathLower = hydrated.assetByZipPathLower;
+        uploadedAssets.push(...hydrated.uploadedAssets);
+      }
+    } catch {
+      parsedPptx = null;
+    }
+  }
+
   const resolvedUrlsBySceneId: Record<string, string> = {};
   const boardAssets = [...(parsed.storyboard.assets || [])];
   const matchedAssetIds = new Set<string>();
   let matchedCount = 0;
 
-  const updatedScenes = parsed.storyboard.scenes.map((scene) => {
+  const updatedScenes = parsed.storyboard.scenes.map((scene, sIdx) => {
     const matchedEntry = matchZipMediaEntryForScene(
       scene,
       parsed.storyboard!.assets,
       mediaEntries,
     );
-    if (!matchedEntry) return scene;
 
-    const uploaded = uploadedByPath.get(matchedEntry.lowerPath);
-    if (!uploaded) return scene;
+    let nextScene = scene;
 
-    matchedCount += 1;
-    const origAssetId =
-      scene.assetId ||
-      scene.archivalPhotoData?.assetId ||
-      scene.documentZoomData?.assetId ||
-      scene.customCompositionData?.assetId;
-
-    // Update or insert matching record in board.assets
-    const existingIdx = boardAssets.findIndex(
-      (a) =>
-        (origAssetId && a.id === origAssetId) ||
-        (a.assetPath &&
-          normalizeZipEntryPath(a.assetPath).toLowerCase() === matchedEntry.lowerRelative),
-    );
-    const finalAssetId =
-      existingIdx >= 0 ? boardAssets[existingIdx].id : origAssetId || uploaded.id;
-    const finalAsset: DocumentaryAsset = {
-      ...uploaded,
-      id: finalAssetId,
-      assetPath: matchedEntry.relativeToStoryboard,
-      query: scene.imageQuery || (existingIdx >= 0 ? boardAssets[existingIdx].query : undefined),
-      imagePrompt:
-        scene.imagePrompt || (existingIdx >= 0 ? boardAssets[existingIdx].imagePrompt : undefined),
-    };
-    if (existingIdx >= 0) {
-      boardAssets[existingIdx] = finalAsset;
-    } else {
-      boardAssets.push(finalAsset);
+    // Also resolve image primitives from ZIP mediaEntries
+    if (Array.isArray(scene.customPrimitives)) {
+      const primUpdated = scene.customPrimitives.map((p) => {
+        if (p.shape !== 'image' || isUsableResolvedUrl(p.imageUrl)) return p;
+        const apath = p.assetPath ? normalizeZipEntryPath(p.assetPath).toLowerCase() : '';
+        if (apath) {
+          const hit = mediaEntries.find(
+            (m) => m.lowerRelative === apath || m.lowerPath === apath || m.basename.toLowerCase() === getBaseName(apath),
+          );
+          if (hit) {
+            const up = uploadedByPath.get(hit.lowerPath);
+            if (up) {
+              return { ...p, assetId: up.id, assetPath: hit.relativeToStoryboard, imageUrl: up.url };
+            }
+          }
+        }
+        return p;
+      });
+      nextScene = { ...nextScene, customPrimitives: primUpdated };
     }
-    matchedAssetIds.add(finalAsset.id);
 
-    if (finalAsset.kind !== 'video') {
-      resolvedUrlsBySceneId[scene.id] = finalAsset.url;
+    if (matchedEntry) {
+      const uploaded = uploadedByPath.get(matchedEntry.lowerPath);
+      if (uploaded) {
+        matchedCount += 1;
+        const origAssetId =
+          nextScene.assetId ||
+          nextScene.archivalPhotoData?.assetId ||
+          nextScene.documentZoomData?.assetId ||
+          nextScene.customCompositionData?.assetId;
+
+        const existingIdx = boardAssets.findIndex(
+          (a) =>
+            (origAssetId && a.id === origAssetId) ||
+            (a.assetPath &&
+              normalizeZipEntryPath(a.assetPath).toLowerCase() === matchedEntry.lowerRelative),
+        );
+        const finalAssetId =
+          existingIdx >= 0 ? boardAssets[existingIdx].id : origAssetId || uploaded.id;
+        const finalAsset: DocumentaryAsset = {
+          ...uploaded,
+          id: finalAssetId,
+          assetPath: matchedEntry.relativeToStoryboard,
+          query: nextScene.imageQuery || (existingIdx >= 0 ? boardAssets[existingIdx].query : undefined),
+          imagePrompt:
+            nextScene.imagePrompt || (existingIdx >= 0 ? boardAssets[existingIdx].imagePrompt : undefined),
+        };
+        if (existingIdx >= 0) {
+          boardAssets[existingIdx] = finalAsset;
+        } else {
+          boardAssets.push(finalAsset);
+        }
+        matchedAssetIds.add(finalAsset.id);
+
+        if (finalAsset.kind !== 'video') {
+          resolvedUrlsBySceneId[nextScene.id] = finalAsset.url;
+        }
+        nextScene = bindAssetToScene(nextScene, finalAsset, matchedEntry.relativeToStoryboard);
+      }
     }
-    return bindAssetToScene(scene, finalAsset, matchedEntry.relativeToStoryboard);
+
+    // Merge real OOXML slide geometry/colors/embedded pictures from .pptx when available
+    if (parsedPptx && parsedPptx.slides.length > 0) {
+      const slideIdxCandidate =
+        typeof nextScene.pptxSlideIndex === 'number'
+          ? nextScene.pptxSlideIndex >= 1 && nextScene.pptxSlideIndex <= parsedPptx.slides.length && sIdx === nextScene.pptxSlideIndex - 1
+            ? nextScene.pptxSlideIndex - 1
+            : nextScene.pptxSlideIndex
+          : sIdx;
+      const ooxmlSlide = parsedPptx.slides[slideIdxCandidate] || parsedPptx.slides[sIdx];
+      if (ooxmlSlide && ooxmlSlide.primitives.length > 0) {
+        const bgAsset = ooxmlSlide.backgroundImageZipPath
+          ? pptxAssetByZipPathLower.get(normalizeZipEntryPath(ooxmlSlide.backgroundImageZipPath).toLowerCase())
+          : undefined;
+        const mergedPrimitives = hydratePptxPrimitivesWithAssets(
+          ooxmlSlide.primitives,
+          pptxAssetByZipPathLower,
+          nextScene,
+        );
+        const bgUrl = bgAsset?.url;
+        if (bgUrl) {
+          resolvedUrlsBySceneId[nextScene.id] = bgUrl;
+        } else {
+          const firstImg = mergedPrimitives.find((p) => p.shape === 'image' && isUsableResolvedUrl(p.imageUrl));
+          if (firstImg?.imageUrl) {
+            resolvedUrlsBySceneId[nextScene.id] = firstImg.imageUrl;
+          }
+        }
+        nextScene = ensureTemplatePayloadDefaults(
+          {
+            ...nextScene,
+            templateId: 'custom-composition',
+            pptxNativeSlide: true,
+            denseVisualContent: false,
+            ...(bgUrl ? { imageUrl: bgUrl, assetId: bgAsset?.id } : {}),
+            customCompositionData: {
+              ...(nextScene.customCompositionData || {}),
+              heading: ooxmlSlide.title || nextScene.title,
+              backgroundColor: ooxmlSlide.backgroundColor || '#FFFFFF',
+              ...(ooxmlSlide.backgroundGradient
+                ? { backgroundGradient: ooxmlSlide.backgroundGradient }
+                : {}),
+              accentColor: nextScene.customCompositionData?.accentColor || '#2563EB',
+              pptxNativeSlide: true,
+              denseVisualContent: false,
+              ...(bgUrl ? { imageUrl: bgUrl, assetId: bgAsset?.id } : {}),
+            },
+            customPrimitives: mergedPrimitives,
+          },
+          sIdx,
+          parsed.storyboard!.language,
+        );
+      }
+    }
+
+    return nextScene;
   });
 
   // Also include any uploaded assets from ZIP that were not explicitly bound to a scene
@@ -586,6 +1012,7 @@ export async function importDocumentaryZipEntries(
 
   const nextBoard: DocumentaryStoryboard = {
     ...parsed.storyboard,
+    ...(parsedPptx?.aspectRatio ? { aspectRatio: parsedPptx.aspectRatio } : {}),
     ...(boardAssets.length > 0 ? { assets: boardAssets } : {}),
     scenes: updatedScenes,
   };
@@ -595,12 +1022,18 @@ export async function importDocumentaryZipEntries(
   const mergedUrls = { ...resolvedUrlsBySceneId, ...resolvedPass.resolvedUrlsBySceneId };
   const missingMediaItems = findMissingMediaScenes(resolvedPass.storyboard, mergedUrls);
 
+  const finalStoryboard: DocumentaryStoryboard = pptxEntry
+    ? { ...resolvedPass.storyboard, pptxFileName: pptxEntry.fileName }
+    : resolvedPass.storyboard;
+
   return {
-    storyboard: resolvedPass.storyboard,
+    storyboard: finalStoryboard,
     uploadedAssets: boardAssets,
     resolvedUrlsBySceneId: mergedUrls,
     missingMediaItems,
     matchedCount: Math.max(matchedCount, Object.keys(mergedUrls).length),
     storyboardEntryName: entryName,
+    ...(pptxEntry ? { pptxEntry } : {}),
+    ...(audioEntry ? { audioEntry } : {}),
   };
 }

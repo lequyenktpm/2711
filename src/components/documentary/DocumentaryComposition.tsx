@@ -58,7 +58,11 @@ const SceneTransitionWrapper: React.FC<{
   const hasVideo = Boolean(scene.videoUrl);
   const { width, height } = getDocumentaryDimensions(aspectRatio);
   const isDense = isDenseDetailScene(scene);
-  const overlayCount = isDense ? 0 : getSceneOverlays(scene).length;
+  const overlayCount = isDense
+    ? 0
+    : getSceneOverlays(scene).filter(
+        (ov) => typeof ov.x !== 'number' || typeof ov.y !== 'number',
+      ).length;
   const frameRect = getArchivalPhotoFrameRect(aspectRatio, overlayCount, scene.layoutMode);
 
   const opacity =

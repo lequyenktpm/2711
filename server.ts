@@ -54,6 +54,15 @@ import {
   verifyDocumentaryOutputFile,
 } from './src/server/documentaryHelpers.ts';
 import {
+  buildDocumentaryRepairPrompt,
+  buildDocumentaryStoryboardPrompt,
+  parseAndValidateDocumentaryJson,
+} from './src/engine/documentaryPromptBuilder.ts';
+import {
+  DocumentaryAspectRatio,
+  normalizeDocumentaryLanguage,
+} from './src/engine/documentarySchema.ts';
+import {
   VOICEVOX_DEFAULT_VOICES,
   ensureVoiceGenderLabel,
   formatVoicevoxVoiceLabel,
@@ -3970,11 +3979,113 @@ Return ONLY valid JSON with keys:
   app.post('/api/documentary/concat-audio', express.json({ limit: '120mb' }), async (req, res) => {
     try {
       const segments = Array.isArray(req.body?.segments) ? req.body.segments : [];
-      const merged = await concatDocumentaryAudioSegments(segments);
+      const fps = typeof req.body?.fps === 'number' ? req.body.fps : undefined;
+      const merged = await concatDocumentaryAudioSegments(segments, fps);
       res.json({ ok: true, ...merged });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Lỗi FFmpeg ghép track âm thanh.',
+      });
+    }
+  });
+
+  app.post('/api/documentary/generate-storyboard', express.json({ limit: '1mb' }), async (req, res) => {
+    try {
+      const resolvedKeys = resolveClientAndEnvKeys(req, req.body || {});
+      const apiKey = resolvedKeys.geminiApiKey;
+      if (!apiKey) {
+        res.status(400).json({
+          needsApiKey: true,
+          error:
+            'Chưa có GEMINI_API_KEY để AI tự tạo JSON trực tiếp. Hãy dán Gemini API Key ngay bên dưới (hoặc copy Prompt sang ChatGPT / Gemini Web).',
+        });
+        return;
+      }
+
+      const topicOrSource =
+        typeof req.body?.topicOrSource === 'string' ? req.body.topicOrSource.trim() : '';
+      const language = normalizeDocumentaryLanguage(req.body?.language);
+      const rawAspect = String(req.body?.aspectRatio || '16:9').trim();
+      const aspectRatio: DocumentaryAspectRatio =
+        rawAspect === '9:16' || rawAspect === '1:1' || rawAspect === '4:5' ? rawAspect : '16:9';
+      const targetDurRaw = Number(req.body?.targetDurationMinutes);
+      const targetDurationMinutes =
+        Number.isFinite(targetDurRaw) && targetDurRaw >= 0.4 ? Math.min(60, targetDurRaw) : 1.0;
+
+      const prompt = buildDocumentaryStoryboardPrompt({
+        topicOrSource,
+        language,
+        aspectRatio,
+        targetDurationMinutes,
+      });
+
+      const { GoogleGenAI } = await import('@google/genai');
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+      const modelName = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+        },
+      });
+      let rawJson = (response.text || '').trim();
+      if (!rawJson) {
+        res.status(502).json({ error: 'Gemini không trả về nội dung Storyboard JSON.' });
+        return;
+      }
+
+      let validation = parseAndValidateDocumentaryJson(rawJson, {
+        fallbackAspectRatio: aspectRatio,
+        strictPayloads: true,
+      });
+
+      if (!validation.valid || !validation.storyboard) {
+        const repairPrompt = buildDocumentaryRepairPrompt(
+          rawJson,
+          validation.errors,
+          aspectRatio,
+          language,
+        );
+        const repairRes = await ai.models.generateContent({
+          model: modelName,
+          contents: repairPrompt,
+          config: {
+            responseMimeType: 'application/json',
+          },
+        });
+        const repairedText = (repairRes.text || '').trim();
+        if (repairedText) {
+          rawJson = repairedText;
+          validation = parseAndValidateDocumentaryJson(repairedText, {
+            fallbackAspectRatio: aspectRatio,
+            strictPayloads: true,
+          });
+        }
+      }
+
+      if (!validation.valid || !validation.storyboard) {
+        res.status(422).json({
+          error: `AI tạo JSON chưa vượt qua kiểm tra Schema: ${validation.errors.slice(0, 3).join(' | ')}`,
+          errors: validation.errors,
+          rawJson,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        modelUsed: modelName,
+        storyboard: validation.storyboard,
+        rawJson: JSON.stringify(validation.storyboard, null, 2),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi AI tạo Storyboard JSON.',
       });
     }
   });
@@ -4109,6 +4220,7 @@ Return ONLY valid JSON with keys:
         outputPath,
         audioPath: job.audioPath,
         crf: job.crf,
+        padAudioWithSilence: Boolean(req.body?.padAudioWithSilence),
       });
 
       await new Promise<void>((resolve, reject) => {

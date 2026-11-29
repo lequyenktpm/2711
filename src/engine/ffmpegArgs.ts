@@ -5,6 +5,7 @@ export function buildFfmpegArgs(options: {
   audioPath?: string | null;
   durationSec?: number;
   crf?: number;
+  padAudioWithSilence?: boolean;
 }): string[] {
   const safeFps = Math.max(1, Math.min(60, Math.round(options.fps || 30)));
   const safeCrf = Math.max(16, Math.min(32, Math.round(options.crf ?? 22)));
@@ -22,6 +23,10 @@ export function buildFfmpegArgs(options: {
     args.push('-i', options.audioPath);
   } else {
     args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+  }
+
+  if (options.audioPath && options.padAudioWithSilence) {
+    args.push('-af', 'apad');
   }
 
   args.push(

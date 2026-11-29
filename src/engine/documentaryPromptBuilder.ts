@@ -79,14 +79,10 @@ export function buildDocumentaryStoryboardPrompt(options: DocumentaryPromptOptio
   const sourceSection = isAutonomousTopic
     ? `<<<AUTONOMOUS_TOPIC_DIRECTIVE>>>
 No specific topic or source text was provided by the user.
-YOU MUST AUTONOMOUSLY CHOOSE AND RESEARCH ONE REAL, HIGH-VALUE EDUCATIONAL SUBJECT from verified human knowledge.
-- Domain scope is BROAD — do NOT restrict yourself only to political history. Great choices include:
-  1. Health, daily-life habits (healthy vs. unhealthy routines, sleep science, nutrition, posture, focus), practical psychology, and longevity science.
-  2. An extraordinary biography of a real historical figure, scientist, mathematician, artist, inventor, explorer, or thinker.
-  3. Space, astrophysics, cosmology, astronomy, planetary exploration, or fundamental physics.
-  4. Breakthrough scientific discoveries, medicine, biology, oceanography, earth science, technology, or deep history/civilizations.
-- STRICT FACTUAL INTEGRITY: Choose a subject with solid, well-documented real-world facts. Every date, name, number, physical law, physiological mechanism, and quote MUST be scientifically/historically accurate — NEVER fabricate events, numbers, or quotes.
-- Pick a genuinely meaningful, insightful angle worth watching from start to finish.
+YOU HAVE FULL CREATIVE FREEDOM TO CHOOSE ANY REAL, HIGH-VALUE SUBJECT across all human knowledge, culture, technology, daily life, arts, nature, or human stories.
+- **OPEN ORIENTATION ONLY (NEVER STRICT OR RESTRICTED)**: Example areas like everyday habits, biographies, space, science, psychology, economics, art, architecture, cooking/craft, history, nature, or modern engineering are **merely suggestive orientation examples — NOT mandatory categories or hard constraints**. Pick whichever fascinating, genuinely worthwhile topic you want!
+- STRICT FACTUAL INTEGRITY: Ensure the chosen subject rests on real, verifiable human knowledge (never fabricate dates, measurements, physical laws, or quotes).
+- Pick a genuinely meaningful, intriguing angle worth watching from start to finish.
 <<<END_AUTONOMOUS_TOPIC_DIRECTIVE>>>`
     : `<<<SOURCE_MATERIAL>>>
 ${sourceBlock}
@@ -104,14 +100,16 @@ ${sourceBlock}
 
   const schemaJson = JSON.stringify(DOCUMENTARY_STORYBOARD_JSON_SCHEMA, null, 2);
 
-  return `ROLE: You are a senior documentary filmmaker, investigative writer, cinematographer, ImageGen art director, and 2D motion-graphics director.
-TASK: Follow the Story-First documentary production workflow and deliver a ready-to-render file deliverable:
-  1. [Research & Story-First Structure] → Uncover verifiable facts, narrative tension, unexpected discoveries, and emotional beats BEFORE thinking about visual templates or scene count.
-  2. [Visual Direction, ImageGen & Out-of-Tokens Web Search Fallback] →
-     - TIER 1 (ImageGen): IF you have built-in ImageGen tools (e.g. image_gen / DALL·E / Imagen) and quota/tokens remain: ACTUALLY GENERATE bespoke cinematic images for key scenes (respecting explicit camera angle, focal length, lighting, and texture) and save them into "assets/" (e.g. "assets/cold-open.png").
-     - TIER 2 (ImageGen tokens exhausted → Live Web Image Search): IF you do NOT have ImageGen tools OR you **run out of ImageGen tokens / hit daily quota / rate-limit mid-project**: DO NOT STOP and NEVER invent fake URLs! Automatically switch to your built-in **Web Search / Image Search** tool to find real, verified public-domain/open-license archival images (Wikimedia Commons, Wikipedia, NASA, Library of Congress, Openverse, Pexels, museum archives). If you retrieve/verify a real image, save it into "assets/" (if exporting a ZIP) OR put its verified direct "https://..." URL into "imageUrl".
-     - TIER 3 (Search query & prompt for manual user upload): For ANY remaining scene where you ran out of ImageGen tokens AND could not verify/download a real image URL via search: omit "imageUrl", "assetId", and "assetPath" for that scene, and ALWAYS provide a clean, copy-ready English search command in "imageQuery" (plus full "imagePrompt" and "visualDescription") so the Studio displays the search query on that scene card for 1-click search and manual image upload!
-  3. [Finalize Storyboard JSON] → Attach "assetId", "assetPath" (for generated/saved assets), "imageUrl" (ONLY if directly verified from real search), "imagePrompt", "imageQuery", "visualDescription", and top-level "assets": [...] so the Studio parser automatically resolves all media on import.
+  return `ROLE: You are a senior visual storyteller, subject-matter researcher, art director, and 2D motion-graphics designer.
+TASK: Follow the Story-First production workflow and deliver a strictly validated, ready-to-render JSON deliverable:
+  1. [Research & Story-First Structure] → Uncover verifiable facts, core insights, narrative tension, and logical flow BEFORE choosing templates or scene count.
+  2. [Visual Direction & Search-First Image Strategy (CRITICAL)] →
+     - RULE A — CLEAN / SIMPLE VISUALS (NO EMBEDDED TEXT OR DENSE DIAGRAM INSIDE IMAGE): **ALWAYS prioritize finding real images on the internet FIRST** (Wikimedia Commons, Wikipedia, NASA, Library of Congress, Openverse, Pexels, museum/public archives). Use **Web Search / Image Search** to verify real images OR leave clean English keywords in "imageQuery" so the Studio automatically searches and downloads real internet photos. Do **NOT** prioritize AI ImageGen for ordinary photos or clean real-world subjects!
+     - RULE B — WHEN TO USE ImageGen ("imagePrompt" / "assets/"): **ONLY** generate bespoke AI images when:
+       (1) No matching real image can be found on the internet (or search returns nothing relevant), OR
+       (2) You specifically want an **image with rich multi-element explanatory content inside it** (e.g., an annotated cutaway, comparative visual breakdown, multi-part mechanism, or conceptual scene that photography cannot capture — set "denseVisualContent": true and keep "imageFit": "contain").
+     - RULE C — TOKEN / QUOTA FALLBACK & PARTIAL BUNDLES: IF ImageGen is unavailable or you **run out of ImageGen tokens / hit daily quota mid-project**, NEVER invent fake URLs or abort! Put verified search results in "imageUrl" OR omit "imageUrl"/"assetId"/"assetPath" and always supply clean English keywords in "imageQuery" (ready for Studio auto-search and manual image upload). Partial "assets/" bundles (e.g. 2 custom generated diagrams + 8 internet-searched scenes) are 100% supported!
+  3. [Finalize Strict Storyboard JSON] → Ensure every scene strictly passes schema validation (especially payload matching "templateId", unique scene "id", "custom-composition" MUST include non-empty "customPrimitives" and/or "componentOverlays"). Attach "assetId", "assetPath" (if saved locally), "imageUrl" (ONLY if directly verified from live search), "imageQuery", optional "imagePrompt" (ONLY when ImageGen is needed), "visualDescription", and top-level "assets": [...].
   4. [Deliver as File] →
      - IF generating images + files: Export and provide a downloadable **".zip" file** containing "storyboard.json" at root and images inside "assets/".
      - IF outputting JSON ONLY (without generated images): **YOU MUST WRITE AND DELIVER A DOWNLOADABLE ".json" FILE (e.g. "storyboard.json")** whenever your environment supports creating/saving files! Do NOT dump raw JSON text inside chat if you can export a ".json" file. Only output raw RFC-8259 JSON in chat as a last resort when your environment cannot create or attach files.
@@ -133,46 +131,56 @@ STRICT LANGUAGE PURITY (ZERO FOREIGN-LANGUAGE LEAKAGE — CRITICAL):
 - NEVER leak Vietnamese, random English placeholder headings (such as "BEFORE/AFTER" or "Phase 1" unless language="en"), or any unrelated language into visible text, badges, captions, table headers, or titles when "language" is "${options.language}".
 - ONLY background production fields ("imagePrompt", "imageQuery", "visualDescription") should be written in concise English.
 
-CORE CREATIVE & DOCUMENTARY PRINCIPLES (MANDATORY — FOLLOW EVERY ONE):
+CORE CREATIVE & VISUAL PRINCIPLES (MANDATORY — FOLLOW EVERY ONE):
 1. STORY-FIRST:
-   - Outline the narrative arc, core mystery/thesis, and emotional progression FIRST. Only AFTER each beat's dramatic purpose is clear should you choose its "templateId" ("chapter-card", "archival-photo", "document-zoom", "quote-card", "timeline-comparison", "schematic-diagram", or "custom-composition").
+   - Outline the narrative arc, core insight/thesis, and emotional progression FIRST. Only AFTER each beat's dramatic purpose is clear should you choose its "templateId" ("chapter-card", "archival-photo", "document-zoom", "quote-card", "timeline-comparison", "schematic-diagram", or "custom-composition").
 2. ANTI-FORMULA RULE (NEVER DEFAULT TO 6–7 SCENES IN A FIXED SEQUENCE):
-   - NEVER default every documentary to 6–7 scenes or a predictable template sequence (such as always opening with "chapter-card" → "archival-photo" → "document-zoom" → ...).
-   - Design the opening hook specifically for THIS subject: one documentary should cold-open mid-action on a historical experiment, another with a counter-intuitive scientific paradox, an intimate human portrait, a shocking photograph/artifact, or an unanswered mystery question. Scene count, pacing, and visual treatment MUST be decided by the story.
+   - NEVER default every project to 6–7 scenes or a predictable template sequence (such as always opening with "chapter-card" → "archival-photo" → "document-zoom" → ...).
+   - Design the opening hook specifically for THIS subject: open with an intriguing question, a surprising everyday detail, a bold comparison, a clear schematic, or a vivid scene. Scene count, pacing, and visual treatment MUST be decided by the story.
 3. VISUAL DIVERSITY:
-   - NEVER reuse one visual layout, framing scale, or color mood across the entire video. Alternate intentionally between intimate close-ups, sweeping wide shots, stark dark archival frames, luminous macro diagrams, minimalist typography beats, and breathing space. Vary "accentColor", "sepiaTone", "kenBurnsDirection", and "layoutMode".
+   - NEVER reuse one visual layout, framing scale, or color mood across the entire video. Alternate intentionally between clean visual cards, wide context shots, bright editorial infographics, crisp 2D schematics, minimalist typography beats, and breathing space. Vary "accentColor", "sepiaTone" (keep false unless vintage history!), "kenBurnsDirection", and "layoutMode".
 4. SURPRISE & CURIOSITY:
-   - Every single scene MUST earn its place by introducing a question/hook, revealing an unexpected clue/contrast, deepening tension, or resolving a mystery. Cut filler summary scenes and repetitive transitions.
-5. CINEMATIC DIRECTION:
-   - For every scene's "visualDescription" and "imagePrompt", explicitly specify: camera angle & shot size (e.g. low-angle wide, overhead flat-lay, 85mm shallow-DOF portrait, extreme macro), lens/focal feel (24mm, 50mm, 100mm macro), lighting (chiaroscuro side-light, harsh lab tungsten, golden-hour rim light, overcast museum diffuse), physical texture/grain (35mm silver halide grain, weathered parchment fibers, brushed brass, matte obsidian), and motion ("kenBurnsDirection" / element "animation" choreography).
+   - Every single scene MUST earn its place by introducing a question/hook, revealing an unexpected clue/contrast, clarifying a mechanism, or delivering an insight. Cut filler summary scenes and repetitive transitions.
+5. CREATIVE VISUAL DIRECTION (TOPIC-ADAPTIVE — NO FORCED CINEMATIC OR VINTAGE STYLE):
+   - Do **NOT** force cinematic film grain, dark chiaroscuro, or antique/archival aesthetics onto modern, scientific, health, psychological, technological, or everyday topics!
+   - Choose the tone, lighting, color palette, and graphic style **creatively so it naturally fits the topic** (e.g., clean daylight laboratory visuals for science, crisp modern editorial typography for daily habits/psychology, sleek geometric vector schematics for engineering/software, vibrant warm tones for nature/culture — and vintage archival aesthetics ONLY when the subject is actually historical).
+   - Express your chosen visual intent cleanly in "visualDescription" (subject focus, composition, color tone fitting the topic, motion choreography via "kenBurnsDirection" / element "animation").
 6. CONTENT-DRIVEN GRAPHICS:
    - Only use Bootstrap 5 ("bs-*"), Modern CSS ("css-*"), custom studio components ("p168-*" / custom), "schematic-diagram", or "customPrimitives" when visual structure genuinely clarifies a mechanism, comparison, causal chain, or key metric. Never force UI widgets onto scenes just to look busy.
-7. LESS UI, MORE DOCUMENTARY:
-   - Do NOT clutter every frame with info cards, badges, or dashboard boxes. Pure atmospheric imagery, archival frames, quiet primary quotes, or clean cinematic compositions with ZERO "componentOverlays" are often far stronger. Keep overlays (optional "componentOverlays" up to 4 max, with collision-free "placement" and "layerOrder") strictly purposeful and sparse.
+7. LESS UI, MORE DOCUMENTARY STORYTELLING:
+   - Do NOT clutter every frame with info cards, badges, or dashboard boxes. Clean photography, crisp minimalist quotes, focused diagrams, or bold key stats with ZERO "componentOverlays" are often far stronger. Keep overlays (optional "componentOverlays" up to 4 max, with collision-free "placement" and "layerOrder") strictly purposeful and sparse.
 8. FACTUAL STORYTELLING:
-   - Every significant claim, measurement, date, historical quote, or scientific discovery MUST rest on real, verifiable human knowledge and cite credible provenance in "sourceCredit", "archiveRef", or "roleOrContext" (e.g., NASA/JPL, Royal Society Philosophical Transactions, Smithsonian Archives, peer-reviewed studies). Never fabricate citations or quotes.
+   - Every significant claim, measurement, date, quote, or scientific discovery MUST rest on real, verifiable human knowledge and cite credible provenance in "sourceCredit", "archiveRef", or "roleOrContext" when citing a source. Never fabricate citations or quotes.
 
 DENSE-TEXT, DIAGRAM & MULTI-DETAIL IMAGE RULE (CRITICAL):
-- Whenever an image you generated or sourced contains **dense printed text, labels, charts, infographics, annotated plates, historical documents, maps, or multiple small visual details**:
+- Whenever an image you sourced or generated contains **dense printed text, labels, charts, infographics, annotated plates, documents, maps, or multiple explanatory details**:
   1. **NO ZOOM & NO CROPPING**: Set "denseVisualContent": true, "kenBurnsDirection": "none", and "imageFit": "contain" (both on the scene and inside "archivalPhotoData" / "documentZoomData" / "customCompositionData") so edge text and small illustrations are NEVER clipped or zoomed out of frame.
   2. **ZERO COVERING OVERLAYS**: Do NOT place large title bars, dark gradients, text blocks, or "componentOverlays" on top of that image ("componentOverlays" MUST be omitted on dense-image scenes).
   3. **POINT, CIRCLE & NARRATE**: Explain what is inside the image in "narration", and optionally use lightweight "focusCallouts": [{ "shape": "circle"|"rect"|"arrow", "x": 0..100, "y": 0..100, "r"?: 4..20, "w"?: 10..40, "h"?: 8..30, "fromX"?: 0..100, "fromY"?: 0..100, "label"?: "short pointer label in ${options.language}", "color"?: "#F59E0B", "enterAt"?: 0.1..0.8, "exitAt"?: 0.4..0.98 }] to circle or point to specific regions while speaking!
   4. **EXPLANATORY UI AFTER THE IMAGE**: If you want to show key takeaways, Bootstrap 5 / Modern CSS cards, comparisons, or summary points about that dense image, place them in a **separate follow-up scene AFTER** the dense-image scene — NEVER stacked over the dense image itself.
 
-STRUCTURAL & ENGINE CONSTRAINTS:
+STRUCTURAL & ENGINE CONSTRAINTS (STRICT — VALIDATOR WILL REJECT VIOLATIONS):
+- Every scene MUST have a unique non-empty "id", valid "templateId", non-empty "title", and non-empty "narration" (>= 3 chars).
+- Template payload requirements (MUST MATCH "templateId"):
+  - "timeline-comparison" -> MUST have "timelineComparisonData.items" with >= 2 items.
+  - "schematic-diagram" -> MUST have "schematicDiagramData.nodes" with >= 2 nodes (all "x" inside [5..95], "y" inside [10..90]), and every "edge.from" / "edge.to" MUST match a valid "node.id".
+  - "document-zoom" -> MUST have "documentZoomData.excerptLines" with >= 1 line.
+  - **"custom-composition" (CRITICAL ERROR PREVENTION)**: IF you choose "templateId": "custom-composition", you **MUST** include at least ONE non-empty "customPrimitives": [ ... ] array AND/OR non-empty "componentOverlays": [ ... ] (or "componentOverlay"). NEVER emit "custom-composition" with empty/missing "customPrimitives" and no overlays! If a scene mainly displays a photo + caption/callouts, use "archival-photo" instead.
 - If using "customPrimitives": [ ... ] ("rect", "pill", "circle", "ellipse", "line", "arrow", "polygon", "text", "badge", "progress", "card" with "coordSystem": "percent" 0..100), every text element MUST define explicit typography ("fontSize", "fontWeight", "align"), coordinates ("x", "y"), and box bounds ("w", "h", "maxLines") so nothing collides or clips across "16:9", "9:16", "1:1", and "4:5" (leave bottom caption room on "9:16"/"4:5").
 - Describe intentional motion with "animation": { "entrance": "fade"|"slide-up"|"slide-down"|"slide-left"|"slide-right"|"scale-pop"|"draw"|"none", "exit": "fade"|"slide-down"|"slide-up"|"scale-out"|"none", "enterAt": 0..0.9, "exitAt": 0.1..1, "moveX": number, "moveY": number, "highlightAt": 0..1 } and "layerOrder": number.
 - Never generate arbitrary React or JavaScript source code (no JSX, "<script>", "React.createElement", "eval", etc.) inside the storyboard JSON.
 
-IMAGEGEN, WEB SEARCH FALLBACK & AUTOMATIC ASSET LINKING (ImageGen → Web Search fallback if out of tokens → Search Query for manual upload → Remotion render):
-- For every scene using photography, archival artifacts, historical reconstructions, or scientific macro visuals ("archival-photo", "document-zoom", "custom-composition", etc.):
-  1. "visualDescription": Cinematic art-direction brief (shot scale, lens/focal length, angle, lighting contrast, palette, texture, motion) so either ImageGen or a human researcher knows the exact visual target.
-  2. "imagePrompt" (REQUIRED on "archival-photo", recommended on visual scenes): Bespoke ENGLISH ImageGen prompt incorporating the shot scale, angle, focal length, lighting, material texture, framing tailored for "${options.aspectRatio}", AND ending with "no text, no captions, no watermarks" (unless intentionally generating a labeled scientific plate/diagram that will use "denseVisualContent": true).
-  3. "imageQuery" (REQUIRED on visual scenes — acts as both Studio auto-search query AND user manual search command): Clean, concise, factual ENGLISH search query ready for Google Images, Wikimedia Commons, Wikipedia, NASA, Openverse, and Library of Congress (e.g., "Voyager 1 Golden Record cover NASA"). Avoid broken boolean syntax or fake filenames so the user can search and upload straight into the scene card if ImageGen tokens ran out.
-  4. "assetId", "assetPath" & "imageUrl" (Handle partial ImageGen / token exhaustion gracefully):
-     - Case A (Generated or downloaded file saved into "assets/" e.g. "assets/cold-open.png"): set "assetId": "asset-cold-open", "assetPath": "assets/cold-open.png", and register it in top-level "assets": [{ "id": "asset-cold-open", "name": "cold-open.png", "assetPath": "assets/cold-open.png", "kind": "image", "source": "imagegen", "query": "...", "imagePrompt": "..." }].
-     - Case B (ImageGen quota/tokens exhausted, but your Web Search verified a real public image URL): set "imageUrl": "https://..." ONLY if the exact URL appeared in your live search results (otherwise NEVER guess URLs).
-     - Case C (Out of ImageGen tokens AND no verified image file/URL obtained for this scene): OMIT "imageUrl", "assetId", and "assetPath" on that scene and keep both "imageQuery" (ready-to-use search command) and "imagePrompt" populated. Partial "assets/" bundles (e.g. 3 generated images + 5 search-ready scenes) are 100% supported — NEVER refuse or abort when ImageGen tokens run out!
+IMAGE SOURCING & CONDITIONAL IMAGEGEN LINKING (Search Internet First → ImageGen Only When Search Fails or Rich Multi-Detail Diagram Is Wanted → Remotion render):
+- For every scene using photography, real-world visuals, artifacts, or explanatory illustrations ("archival-photo", "document-zoom", "custom-composition", etc.):
+  1. "visualDescription": Clear English art-direction brief matching the topic's natural tone (subject, framing, lighting, color palette fitting the subject, motion) so either image search or ImageGen knows the exact target.
+  2. "imageQuery" (**PRIMARY & REQUIRED** for photographic / real-world scenes): Clean, concise, factual ENGLISH search query ready for Google Images, Wikimedia Commons, Wikipedia, NASA, Openverse, and Library of Congress (e.g., "circadian rhythm sunlight human eye morning", "Voyager 1 Golden Record cover NASA"). Avoid broken boolean syntax or fake filenames.
+  3. "imagePrompt" (**CONDITIONAL — ONLY WHEN NEEDED**):
+     - If the visual is a **simple, text-free real-world photo/subject** searchable online: **DO NOT prioritize ImageGen** — rely on "imageQuery" / verified Web Search "imageUrl" (only write a fallback "imagePrompt" in case search returns 0 results).
+     - ONLY generate an image via ImageGen when internet search cannot find a matching image OR when you deliberately want a **complex explanatory visual with rich internal details, cutaways, or multi-part concepts** (write a detailed English "imagePrompt" matching "${options.aspectRatio}" framing and the topic's tone, and omit "no text" only when labeled diagrams use "denseVisualContent": true).
+  4. "assetId", "assetPath" & "imageUrl":
+     - Case A (Verified real public image URL found from Web Search): set "imageUrl": "https://..." ONLY if that exact URL came from live search (NEVER invent URLs).
+     - Case B (Generated or saved local file in "assets/" e.g. "assets/diagram-01.png"): set "assetId": "asset-diagram-01", "assetPath": "assets/diagram-01.png", and register it in top-level "assets": [{ "id": "asset-diagram-01", "name": "diagram-01.png", "assetPath": "assets/diagram-01.png", "kind": "image", "source": "imagegen", "query": "...", "imagePrompt": "..." }].
+     - Case C (Relying on Studio auto-search or manual user upload, or out of ImageGen tokens): OMIT "imageUrl", "assetId", and "assetPath" on that scene and keep a crisp English "imageQuery" (plus fallback "imagePrompt" only if needed for manual upload/generation).
 
 AVAILABLE COMPONENT LIBRARY (Use ONLY when content-driven graphics genuinely clarify the story — NEVER spam cards):
 ${fullComponentCatalog}
@@ -187,24 +195,24 @@ STRICT JSON OUTPUT CONTRACT (save as "storyboard.json" file — inside ".zip" wi
    - "topic": string (strictly in "${options.language}")
    - "language": "${options.language}"
    - "aspectRatio": "${options.aspectRatio}"
-   - optional "assets": array of asset records [{ "id", "name", "assetPath"?, "url"?, "kind": "image"|"video", "source": "imagegen"|"upload"|"wikimedia"|"nasa"|"openverse"|"loc", "credit"?, "query"?, "imagePrompt"? }]
+   - optional "assets": array of asset records [{ "id", "name", "assetPath"?, "url"?, "kind": "image"|"video", "source": "wikimedia"|"nasa"|"openverse"|"loc"|"imagegen"|"upload", "credit"?, "query"?, "imagePrompt"? }]
    - "scenes": array of scene objects (1..240, exact count decided organically by the story)
-4. Every item in "scenes" MUST have unique "id", "templateId" ("chapter-card" | "archival-photo" | "document-zoom" | "quote-card" | "timeline-comparison" | "schematic-diagram" | "custom-composition"), "title", "narration" (clean spoken prose in "${options.language}" with NO markdown/brackets/stage cues), "visualBrief", optional "visualDescription", "estimatedDurationSec" (number 3..240), optional "imagePrompt", optional "imageQuery", optional "assetId", optional "assetPath", optional "denseVisualContent", optional "imageFit" ("cover"|"contain"), optional "focusCallouts", optional "layoutMode" ("auto"|"full"|"split-left"|"split-right"|"top-bottom"|"overlay-safe"|"grid"), PLUS the payload matching "templateId":
+4. Every item in "scenes" MUST have unique "id", "templateId" ("chapter-card" | "archival-photo" | "document-zoom" | "quote-card" | "timeline-comparison" | "schematic-diagram" | "custom-composition"), "title", "narration" (clean spoken prose in "${options.language}" with NO markdown/brackets/stage cues), "visualBrief", optional "visualDescription", "estimatedDurationSec" (number 3..240), optional "imageQuery", optional "imagePrompt", optional "assetId", optional "assetPath", optional "denseVisualContent", optional "imageFit" ("cover"|"contain"), optional "focusCallouts", optional "layoutMode" ("auto"|"full"|"split-left"|"split-right"|"top-bottom"|"overlay-safe"|"grid"), PLUS the payload matching "templateId":
    - "chapter-card" -> "chapterData": { "chapterNumber", "eraLabel", "title", "subtitle", "accentColor" }
-   - "archival-photo" -> "archivalPhotoData": { "title", "caption", "yearLabel", "sourceCredit", "imagePrompt", "imageQuery", "assetId"?, "assetPath"?, "kenBurnsDirection": "none"|"zoom-in"|"zoom-out"|"pan-left"|"pan-right", "imageFit"?: "cover"|"contain", "denseVisualContent"?: boolean, "focusCallouts"?: [...], "sepiaTone": boolean }
-   - "document-zoom" -> "documentZoomData": { "documentTitle", "archiveRef", "dateLabel", "excerptLines": string[], "highlightText": string, "annotation", "imagePrompt"?, "imageQuery"?, "assetId"?, "assetPath"?, "denseVisualContent"?: boolean, "imageFit"?: "cover"|"contain", "focusCallouts"?: [...] }
+   - "archival-photo" -> "archivalPhotoData": { "title", "caption", "yearLabel", "sourceCredit", "imageQuery", "imagePrompt"?, "assetId"?, "assetPath"?, "kenBurnsDirection": "none"|"zoom-in"|"zoom-out"|"pan-left"|"pan-right", "imageFit"?: "cover"|"contain", "denseVisualContent"?: boolean, "focusCallouts"?: [...], "sepiaTone": false|true }
+   - "document-zoom" -> "documentZoomData": { "documentTitle", "archiveRef", "dateLabel", "excerptLines": string[], "highlightText": string, "annotation", "imageQuery"?, "imagePrompt"?, "assetId"?, "assetPath"?, "denseVisualContent"?: boolean, "imageFit"?: "cover"|"contain", "focusCallouts"?: [...] }
    - "quote-card" -> "quoteCardData": { "quote", "author", "roleOrContext", "yearLabel" }
    - "timeline-comparison" -> "timelineComparisonData": { "mode": "timeline"|"flowchart"|"comparison", "heading", "subheading", "leftHeader", "rightHeader", "items": [ { "label", "detail", "subDetail" } ] } (>= 2 items)
    - "schematic-diagram" -> "schematicDiagramData": { "heading", "legendLabel", "nodes": [ { "id", "label", "subLabel", "x": 5..95, "y": 10..90, "kind": "primary"|"secondary"|"hub" } ], "edges": [ { "from", "to", "label", "animated": true } ] }
-   - "custom-composition" -> optional "customCompositionData": { "heading", "subheading", "backgroundColor", "accentColor", "imagePrompt"?, "imageQuery"?, "assetId"?, "assetPath"?, "denseVisualContent"?: boolean, "imageFit"?: "cover"|"contain", "focusCallouts"?: [...] } PLUS "customPrimitives" and/or "componentOverlays".
+   - "custom-composition" -> optional "customCompositionData": { "heading", "subheading", "backgroundColor", "accentColor", "imageQuery"?, "imagePrompt"?, "assetId"?, "assetPath"?, "denseVisualContent"?: boolean, "imageFit"?: "cover"|"contain", "focusCallouts"?: [...] } PLUS **REQUIRED non-empty** "customPrimitives": [ ... ] and/or "componentOverlays": [ ... ].
 5. Optional Overlays & Custom Primitives (ONLY when content-driven, and NEVER covering dense-text images):
-   - "componentOverlays": [ { "variant", "title", "subtitle", "badge", "items", "accentColor", "progressPercent", "placement": "auto"|"bottom-right"|"top-right"|"bottom-left"|"top-left"|"center-low"|"left"|"right"|"top"|"bottom", "layerOrder", "animation": { ... } } ] (or legacy single "componentOverlay")
+   - "componentOverlays": [ { "variant", "title", "subtitle", "badge", "items", "accentColor", "progressPercent", "placement": "auto"|"bottom-right"|"top-right"|"bottom-left"|"top-left"|"center-low"|"left"|"right"|"top"|"bottom", "x"?: 0..95, "y"?: 0..95, "w"?: 10..90, "h"?: 10..90, "layerOrder", "animation": { ... } } ] (or legacy single "componentOverlay")
    - "customPrimitives": [ { "id", "shape", "coordSystem": "percent", "x": 0..100, "y": 0..100, "w", "h", "fill", "stroke", "text", "subText", "fontSize", "fontWeight", "align", "maxLines", "progressPercent", "layerOrder", "animation": { ... } } ].
 
 FORMAL JSON SCHEMA REFERENCE:
 ${schemaJson}
 
-STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORDER — let your story decide how the documentary opens and how many scenes it needs):
+STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORDER — let your story decide how to open and how many scenes it needs):
 {
   "version": "1.0",
   "title": "...",
@@ -212,45 +220,74 @@ STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORD
   "topic": "...",
   "language": "${options.language}",
   "aspectRatio": "${options.aspectRatio}",
-  "assets": [
-    {
-      "id": "asset-cold-open",
-      "name": "cold-open.png",
-      "assetPath": "assets/cold-open.png",
-      "kind": "image",
-      "source": "imagegen",
-      "query": "Concise factual archival search keywords",
-      "imagePrompt": "85mm close-up documentary still, moody side-lighting, authentic 35mm film grain matching ${options.aspectRatio} framing, no text, no captions, no watermarks"
-    }
-  ],
   "scenes": [
     {
-      "id": "beat-01-cold-open-hook",
+      "id": "beat-01-hook",
+      "templateId": "custom-composition",
+      "title": "...",
+      "narration": "...",
+      "visualBrief": "...",
+      "visualDescription": "Crisp modern visual composition matched to the subject tone, animated comparison card + metric badge",
+      "imageQuery": "Concise factual English search keywords matching the subject",
+      "estimatedDurationSec": 8.0,
+      "customCompositionData": {
+        "heading": "...",
+        "subheading": "...",
+        "backgroundColor": "#0F172A",
+        "accentColor": "#38BDF8"
+      },
+      "customPrimitives": [
+        {
+          "id": "card-1",
+          "shape": "card",
+          "coordSystem": "percent",
+          "x": 8,
+          "y": 18,
+          "w": 46,
+          "h": 42,
+          "fill": "#1E293B",
+          "stroke": "#38BDF8",
+          "text": "...",
+          "subText": "...",
+          "fontSize": 24,
+          "align": "left",
+          "maxLines": 2,
+          "layerOrder": 1,
+          "animation": { "entrance": "slide-up", "enterAt": 0.05 }
+        }
+      ],
+      "componentOverlays": [
+        {
+          "variant": "css-bento-stats",
+          "title": "...",
+          "badge": "KEY METRIC",
+          "items": ["...", "..."],
+          "placement": "right",
+          "layerOrder": 2
+        }
+      ]
+    },
+    {
+      "id": "beat-02-real-photo",
       "templateId": "archival-photo",
       "title": "...",
       "narration": "...",
       "visualBrief": "...",
-      "visualDescription": "85mm low-angle close-up, chiaroscuro tungsten key light, weathered brass and glass texture, slow zoom-in to spark curiosity",
-      "imagePrompt": "85mm close-up documentary still, moody side-lighting, authentic 35mm film grain matching ${options.aspectRatio} framing, no text, no captions, no watermarks",
-      "imageQuery": "Concise factual archival search keywords",
-      "assetId": "asset-cold-open",
-      "assetPath": "assets/cold-open.png",
+      "visualDescription": "Clean natural photograph highlighting the real-world subject in balanced light matching ${options.aspectRatio} framing",
+      "imageQuery": "Concise factual English internet search keywords",
       "estimatedDurationSec": 9.0,
       "archivalPhotoData": {
         "title": "...",
         "caption": "...",
         "yearLabel": "...",
-        "sourceCredit": "Verified archive / museum / institution",
-        "imagePrompt": "85mm close-up documentary still, moody side-lighting, authentic 35mm film grain matching ${options.aspectRatio} framing, no text, no captions, no watermarks",
-        "imageQuery": "Concise factual archival search keywords",
-        "assetId": "asset-cold-open",
-        "assetPath": "assets/cold-open.png",
+        "sourceCredit": "Verified source / institution",
+        "imageQuery": "Concise factual English internet search keywords",
         "kenBurnsDirection": "zoom-in",
         "sepiaTone": false
       }
     },
     {
-      "id": "beat-02-pivot",
+      "id": "beat-03-pivot",
       "templateId": "chapter-card",
       "title": "...",
       "narration": "...",
@@ -261,13 +298,146 @@ STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORD
         "eraLabel": "...",
         "title": "...",
         "subtitle": "...",
-        "accentColor": "#D97706"
+        "accentColor": "#0EA5E9"
       }
     }
   ]
 }
 
-GENERATE & DELIVER AS A FILE NOW (".zip" containing "storyboard.json" + "assets/" if images were generated, OR a downloadable "storyboard.json" file if exporting JSON only; fall back to raw JSON text only if file export is unsupported):`;
+GENERATE & DELIVER AS A FILE NOW (".zip" containing "storyboard.json" + "assets/" ONLY if you had to generate custom explanatory images, OR a downloadable "storyboard.json" file; fall back to raw JSON text only if file export is unsupported):`;
+}
+
+/**
+ * Generates a comprehensive Web AI prompt requesting a synchronized, Studio-importable .zip bundle:
+ * - Real editable & OOXML-animated PowerPoint ("presentation.pptx")
+ * - 1:1 linked Documentary Studio compatible JSON ("storyboard.json" / "presentation.json")
+ * - Verified internet-sourced images ("assets/*") embedded in PPTX and linked in JSON
+ * Web AI does NOT render MP4/audio; the user imports the .zip into Documentary Studio so the App renders
+ * interactive editable slide previews, TTS audio, synced subtitles, and final MP4 video.
+ */
+export function buildPowerPointJsonVideoPrompt(options: DocumentaryPromptOptions): string {
+  const mins = Math.max(0.5, Math.min(60, Number(options.targetDurationMinutes) || 1.0));
+  const { targetSec, targetScenes } = computeDocumentaryPromptTargets(mins);
+  const langInstruction =
+    LANGUAGE_PROMPT_INSTRUCTIONS[options.language] || LANGUAGE_PROMPT_INSTRUCTIONS.vi;
+  const sourceBlock = String(options.topicOrSource || '')
+    .trim()
+    .slice(0, 14000);
+  const isAutonomousTopic = sourceBlock.length === 0;
+
+  const durationDisplay =
+    mins >= 60
+      ? '~60 minutes (~3600s)'
+      : mins >= 2
+        ? `~${mins} minutes (~${targetSec}s)`
+        : `~${targetSec} seconds`;
+
+  const slideDimensionsByRatio: Record<DocumentaryAspectRatio, string> = {
+    '16:9': '13.333 in × 7.5 in (16:9 Widescreen)',
+    '9:16': '7.5 in × 13.333 in (9:16 Vertical)',
+    '1:1': '10 in × 10 in (1:1 Square)',
+    '4:5': '8 in × 10 in (4:5 Portrait)',
+  };
+  const slideSizeSpec = slideDimensionsByRatio[options.aspectRatio] || slideDimensionsByRatio['16:9'];
+
+  const effectiveCatalog = getEffectiveVectorCatalog();
+  const compactCatalog = effectiveCatalog
+    .slice(0, 20)
+    .map((c) => `"${c.variant}" (${c.label})`)
+    .join(', ');
+
+  const sourceSection = isAutonomousTopic
+    ? `<<<AUTONOMOUS_TOPIC_DIRECTIVE>>>
+No specific topic or source text was provided by the user.
+YOU HAVE FULL CREATIVE FREEDOM TO CHOOSE ANY ENGAGING, FACTUALLY GROUNDED SUBJECT across any field you find compelling (everyday life, culture, design, nature, science, technology, psychology, history, arts, economics, or practical explainers are merely suggestive orientation examples — NOT strict limits!). Ensure the subject has rich visual opportunities, diagrams, comparisons, or concrete details suitable for an animated slide deck + narrated video.
+<<<END_AUTONOMOUS_TOPIC_DIRECTIVE>>>`
+    : `<<<SOURCE_MATERIAL_OR_TOPIC>>>
+${sourceBlock}
+<<<END_SOURCE_MATERIAL_OR_TOPIC>>>`;
+
+  return `ROLE: You are a senior Presentation Architect, Motion-Graphics Designer, Subject Researcher, and OOXML/Python Engineer.
+OBJECTIVE: Build and package ONE complete, downloadable **".zip" archive** (e.g., "pptx-storyboard-bundle.zip") containing:
+  1. **"presentation.pptx"** — A real, fully editable, natively animated PowerPoint file,
+  2. **"storyboard.json"** — A Studio-ready, strictly valid JSON file linked 1:1 with every slide, shape, image, animation, and narration cue in "presentation.pptx",
+  3. **"assets/*"** — Verified real images found on the Internet, saved locally into "assets/", embedded directly into "presentation.pptx", AND referenced by "assetPath" + "sourceUrl" inside "storyboard.json".
+
+IMPORTANT WORKFLOW BOUNDARY (DO NOT RENDER MP4 OR TTS AUDIO YOURSELF):
+- Do **NOT** spend time rendering ".mp4" video or synthesizing TTS audio inside your chat/sandbox!
+- The user will **import your ".zip" directly into our Studio App**, which will automatically:
+  * Preview every slide cleanly and let the user move, resize, scale, and edit every component/callout on the canvas,
+  * Synthesize TTS voiceover (or attach user audio) and measure real speech timestamps,
+  * Synchronize subtitles, slide transitions, object entrance/exit animations, and focus highlights to real audio timestamps,
+  * Render and export the final ".mp4" video inside the App!
+
+${sourceSection}
+
+PRODUCTION PARAMETERS:
+- Language: "${options.language}" (${langInstruction})
+- Slide & Video Aspect Ratio: "${options.aspectRatio}" → ${slideSizeSpec}
+- Target Duration Horizon: ${durationDisplay} (~${targetScenes} slides/scenes as a flexible guideline — let narrative clarity decide the exact slide count and per-slide pacing).
+- Strict Language Purity: ALL viewer-visible text (PPTX slide titles, bullets, diagram labels, callouts, JSON "title", "narration", "customPrimitives[].text/subText", "componentOverlays[]", "focusCallouts[].label") MUST be 100% in "${options.language}" with zero stray foreign placeholder labels.
+
+MANDATORY TECHNICAL SPECIFICATIONS:
+
+1. TẠO POWERPOINT THỰC SỰ ("presentation.pptx") — EDITABLE SHAPES + REAL OOXML ANIMATIONS:
+   - Generate a genuine ".pptx" using "python-pptx" + direct OOXML "<p:timing>" / "<p:bldLst>" animation XML injection (or verified OOXML animation XML).
+   - **NEVER flatten slides into static full-slide PNG/JPEG screenshots.** Every slide MUST contain separate, individually selectable & editable native PowerPoint objects:
+     * Editable text boxes (titles, subtitles, key points, stat cards, citations),
+     * Separate embedded image shapes (real photos/diagrams inserted from "assets/"),
+     * Native editable vector shapes: boxes/cards, arrows, connector lines, highlight circles, and annotation labels.
+   - Assign EVERY shape a deterministic "name" matching the JSON ("pptxShapeName" / "id", e.g., "s01_title", "s01_hero_img", "s01_card_1", "s01_arrow_1").
+   - **REAL OOXML ANIMATIONS**: Text, images, diagrams, arrows, and callout annotations MUST carry real PowerPoint animations (entrance: fade/appear/fly-in, emphasis: grow/zoom/shrink/pulse, motion path move, and exit/disappear) matching the cue timings in JSON.
+
+2. TÌM KIẾM HÌNH ẢNH THỰC TẾ TRÊN INTERNET & KIỂM DUYỆT NỘI DUNG:
+   - Actively search the live Internet for vivid, high-resolution, topic-accurate photographs, illustrations, or plates for each slide.
+   - You are NOT restricted solely to formal archives — any clean public web image is fine PROVIDED you:
+     (a) **Inspect the actual image content** (check relevance, clarity, zero intrusive watermarks, exact match to narration — never insert off-topic images),
+     (b) Download each verified image into "assets/" (e.g., "assets/slide-02.jpg") and insert it directly into "presentation.pptx",
+     (c) Record exact "sourceUrl" and "credit" in "storyboard.json" ("assets[]" and scene "sourceUrl").
+   - Only use AI image generation if live search returns no accurate match or a custom multi-part cutaway diagram is required.
+
+3. TẠO FILE JSON LIÊN KẾT 1:1 VỚI POWERPOINT ("storyboard.json" — STUDIO COMPATIBLE):
+   - Output "storyboard.json" at the root of the ".zip" so BOTH PowerPoint AND our Studio App Preview/Editor read the exact same structure seamlessly:
+   - Top-level fields:
+     * "version": "1.0"
+     * "title", "subtitle", "topic" (in "${options.language}")
+     * "language": "${options.language}"
+     * "aspectRatio": "${options.aspectRatio}"
+     * "pptxFileName": "presentation.pptx"
+     * "assets": [{ "id": "asset-s02", "name": "slide-02.jpg", "assetPath": "assets/slide-02.jpg", "sourceUrl": "https://...", "kind": "image", "source": "external-url", "credit": "...", "query": "..." }]
+     * "scenes": array of slides (1..120), each synced 1:1 with a slide in "presentation.pptx":
+       - "id": e.g. "slide-01"
+       - "pptxSlideId": "slide-01", "pptxSlideIndex": 0
+       - "templateId": Prefer **"custom-composition"** for multi-object animated PowerPoint slides (with non-empty **"customPrimitives"** and/or **"componentOverlays"** + optional backdrop image in "customCompositionData"), OR "archival-photo" / "schematic-diagram" / "timeline-comparison" / "document-zoom" / "quote-card" / "chapter-card" when matching cleanly.
+       - "title": slide title (in "${options.language}")
+       - "narration": clean spoken narration script for this slide (no markdown/stage cues) — our App uses this directly to synthesize TTS audio & auto-sync subtitles!
+       - "visualBrief": concise visual summary
+       - "estimatedDurationSec": target speech duration (3..120s)
+       - "assetId", "assetPath", "sourceUrl", "imageQuery" (concise English search query fallback)
+       - **"customPrimitives"** (1:1 editable PowerPoint shapes in % coordinates 0..100 so the App Preview displays every slide element and allows drag/resize/edit!):
+         [{ "id": "s01_title", "pptxShapeName": "s01_title", "shape": "text"|"card"|"badge"|"rect"|"circle"|"ellipse"|"line"|"arrow"|"polygon"|"progress", "coordSystem": "percent", "x": 6, "y": 10, "w": 52, "h": 18, "fill": "#...", "stroke": "#...", "text": "...", "subText": "...", "fontSize": 26, "fontWeight": 700, "align": "left", "maxLines": 3, "layerOrder": 1, "animation": { "entrance": "fade"|"slide-up"|"slide-down"|"slide-left"|"slide-right"|"scale-pop"|"draw"|"none", "exit": "fade"|"slide-down"|"slide-up"|"scale-out"|"none", "enterAt": 0.05, "exitAt": 0.95, "moveX": 0, "moveY": 0, "highlightAt": 0.45 } }]
+       - **"componentOverlays"** (optional rich visual widgets up to 4 max from catalog: ${compactCatalog}; keep clear of dense photos).
+       - **"focusCallouts"** (smart audio-synced circles, boxes, and arrows pointing out regions as narration speaks):
+         [{ "id": "fc-1", "shape": "circle"|"rect"|"arrow", "x": 54, "y": 44, "r": 12, "w": 24, "h": 18, "fromX": 22, "fromY": 72, "label": "short label in ${options.language}", "color": "#F59E0B", "enterAt": 0.25, "exitAt": 0.65 }]
+
+4. THUYẾT TRÌNH THÔNG MINH & DENSE-IMAGE SAFETY:
+   - Choreograph object timings ("enterAt" / "exitAt" / "highlightAt" in 0..1 scene progress) AND matching PPTX OOXML animation delays so that as narration progresses:
+     * Spoken focus points are circled/arrow-pointed ("focusCallouts") or emphasized ("scale-pop" / "highlightAt"),
+     * Stale/completed items fade/exit ("exitAt" < 0.95) BEFORE new elements enter ("enterAt"), keeping slides clean and dynamic.
+   - If an image contains dense printed text/charts/diagrams, set "denseVisualContent": true, "imageFit": "contain", "kenBurnsDirection": "none", omit covering "componentOverlays", and use "focusCallouts" + narration to highlight regions!
+
+5. STRICT VALIDITY & COMPATIBILITY CONTRACT (CRITICAL):
+   - "storyboard.json" MUST be strictly valid RFC-8259 JSON matching every field above (remember: if "templateId" is "custom-composition", it MUST include non-empty "customPrimitives" and/or "componentOverlays").
+   - "presentation.pptx" and "storyboard.json" MUST stay 100% compatible and linked 1:1 by identical slide index/ID, shape names ("pptxShapeName"), coordinates, image assets ("assets/*"), animations, and narration flow — NEVER create two unrelated files!
+
+6. DELIVERABLE OUTPUT (FILE ZIP):
+   - Build and verify the archive structure locally, then provide ONE downloadable **".zip"** file containing:
+     * "presentation.pptx" (real editable & OOXML-animated PowerPoint)
+     * "storyboard.json" (strictly valid, 1:1 linked with PPTX & ready to import into the Studio App)
+     * "assets/*" (all verified downloaded images)
+   - Also allow downloading "presentation.pptx" and "storyboard.json" separately if convenient.
+
+EXECUTE STEP-BY-STEP, VERIFY PPTX + JSON + ASSETS INSIDE THE ZIP, AND DELIVER THE DOWNLOADABLE ".zip" NOW.`;
 }
 
 /**
@@ -587,9 +757,443 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
   return errors;
 }
 
+function mapSlideAnimationEffectToEntrance(
+  effectRaw: unknown,
+): 'fade' | 'slide-up' | 'slide-down' | 'slide-left' | 'slide-right' | 'scale-pop' | 'draw' | 'none' {
+  const s = typeof effectRaw === 'string' ? effectRaw.toLowerCase().trim() : '';
+  if (s.includes('draw')) return 'draw';
+  if (s.includes('zoom') || s.includes('grow') || s.includes('scale') || s.includes('pop')) return 'scale-pop';
+  if (s.includes('left')) return 'slide-left';
+  if (s.includes('right')) return 'slide-right';
+  if (s.includes('down')) return 'slide-down';
+  if (s.includes('up') || s.includes('fly')) return 'slide-up';
+  if (s === 'none' || s === 'appear') return 'fade';
+  return 'fade';
+}
+
+function mapSlideAnimationEffectToExit(
+  effectRaw: unknown,
+): 'fade' | 'slide-down' | 'slide-up' | 'scale-out' | 'none' {
+  const s = typeof effectRaw === 'string' ? effectRaw.toLowerCase().trim() : '';
+  if (s.includes('shrink') || s.includes('scale-out')) return 'scale-out';
+  if (s.includes('down')) return 'slide-down';
+  if (s.includes('up')) return 'slide-up';
+  if (s === 'none') return 'none';
+  return 'fade';
+}
+
+/**
+ * Converts PowerPoint-linked `slides[]` JSON (`presentation.json` style) into a standard
+ * DocumentaryStoryboard object (`scenes[]`) so it validates, previews interactively, supports
+ * inline/fullscreen component editing, and renders Audio + MP4 cleanly inside Documentary Studio.
+ */
+export function normalizePresentationSlidesPayload(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.scenes) && obj.scenes.length > 0) return raw;
+  if (!Array.isArray(obj.slides) || obj.slides.length === 0) return raw;
+
+  const rawAssets = Array.isArray(obj.assets) ? obj.assets : [];
+  const normalizedAssets = rawAssets.map((aRaw, aIdx) => {
+    const a = (aRaw && typeof aRaw === 'object' ? aRaw : {}) as Record<string, unknown>;
+    const aid =
+      (typeof a.id === 'string' && a.id.trim()) ||
+      (typeof a.assetId === 'string' && a.assetId.trim()) ||
+      `asset-slide-${aIdx + 1}`;
+    const assetPath =
+      typeof a.assetPath === 'string' && a.assetPath.trim()
+        ? a.assetPath.trim()
+        : typeof a.asset_path === 'string' && a.asset_path.trim()
+          ? a.asset_path.trim()
+          : undefined;
+    const sourceUrl =
+      typeof a.sourceUrl === 'string' && a.sourceUrl.trim() ? a.sourceUrl.trim() : undefined;
+    const url =
+      (typeof a.url === 'string' && a.url.trim()) || sourceUrl || assetPath || '';
+    return {
+      ...a,
+      id: aid,
+      name:
+        (typeof a.name === 'string' && a.name.trim()) ||
+        (assetPath ? assetPath.split('/').pop() : undefined) ||
+        aid,
+      url,
+      ...(assetPath ? { assetPath } : {}),
+      ...(sourceUrl ? { sourceUrl } : {}),
+      credit:
+        (typeof a.credit === 'string' && a.credit) ||
+        (typeof a.sourceCredit === 'string' && a.sourceCredit) ||
+        undefined,
+      source: typeof a.source === 'string' ? a.source : sourceUrl ? 'external-url' : 'upload',
+    };
+  });
+
+  const mappedScenes = obj.slides.map((sRaw, idx) => {
+    const s = (sRaw && typeof sRaw === 'object' ? sRaw : {}) as Record<string, unknown>;
+    const slideId =
+      (typeof s.slideId === 'string' && s.slideId.trim()) ||
+      (typeof s.id === 'string' && s.id.trim()) ||
+      `slide-${idx + 1}`;
+    const slideIndex = typeof s.slideIndex === 'number' ? s.slideIndex : idx;
+    const title =
+      (typeof s.title === 'string' && s.title.trim()) || `Slide ${idx + 1}`;
+    const cues = Array.isArray(s.cues) ? s.cues : [];
+    const cueText = cues
+      .map((c) => (c && typeof c === 'object' ? String((c as Record<string, unknown>).text || '').trim() : ''))
+      .filter(Boolean)
+      .join(' ');
+    const narration =
+      (typeof s.narration === 'string' && s.narration.trim()) || cueText || title;
+
+    const startSec = typeof s.startSec === 'number' ? s.startSec : 0;
+    const endSec = typeof s.endSec === 'number' ? s.endSec : 0;
+    const durationSec = Math.max(
+      3,
+      typeof s.durationSec === 'number'
+        ? s.durationSec
+        : typeof s.estimatedDurationSec === 'number'
+          ? s.estimatedDurationSec
+          : endSec > startSec
+            ? endSec - startSec
+            : 8,
+    );
+
+    const rawObjects = Array.isArray(s.objects) ? s.objects : [];
+    let primaryImageObj: Record<string, unknown> | null = null;
+    const customPrimitives: Array<Record<string, unknown>> = [];
+
+    for (let oIdx = 0; oIdx < rawObjects.length; oIdx++) {
+      const oRaw = rawObjects[oIdx];
+      if (!oRaw || typeof oRaw !== 'object') continue;
+      const o = oRaw as Record<string, unknown>;
+      const typeStr = typeof o.type === 'string' ? o.type.toLowerCase().trim() : 'text';
+
+      const shapeMap: Record<string, string> = {
+        text: 'text',
+        title: 'text',
+        subtitle: 'text',
+        callout: 'card',
+        card: 'card',
+        diagram: 'card',
+        badge: 'badge',
+        rect: 'rect',
+        box: 'rect',
+        pill: 'pill',
+        circle: 'circle',
+        ellipse: 'ellipse',
+        line: 'line',
+        arrow: 'arrow',
+        polygon: 'polygon',
+        progress: 'progress',
+        image: 'image',
+      };
+      const mappedShape = shapeMap[typeStr] || 'card';
+      const x = Number(o.xPct ?? o.x ?? 8);
+      const y = Number(o.yPct ?? o.y ?? 16 + oIdx * 12);
+      const w = Number(o.wPct ?? o.w ?? (mappedShape === 'circle' ? 14 : 42));
+      const h = Number(o.hPct ?? o.h ?? (mappedShape === 'circle' ? 14 : 16));
+
+      if (typeStr === 'image' && !primaryImageObj) {
+        primaryImageObj = o;
+      }
+
+      const animList = Array.isArray(o.animations) ? o.animations : [];
+      const entranceAnim = animList.find(
+        (a) => a && typeof a === 'object' && (a as Record<string, unknown>).phase === 'entrance',
+      ) as Record<string, unknown> | undefined;
+      const exitAnim = animList.find(
+        (a) => a && typeof a === 'object' && (a as Record<string, unknown>).phase === 'exit',
+      ) as Record<string, unknown> | undefined;
+      const motionAnim = animList.find(
+        (a) => a && typeof a === 'object' && (a as Record<string, unknown>).phase === 'motion',
+      ) as Record<string, unknown> | undefined;
+      const emphasisAnim = animList.find(
+        (a) => a && typeof a === 'object' && (a as Record<string, unknown>).phase === 'emphasis',
+      ) as Record<string, unknown> | undefined;
+
+      const relEnter =
+        typeof o.enterAtSec === 'number'
+          ? Math.max(0, Math.min(0.9, (o.enterAtSec - startSec) / durationSec))
+          : 0;
+      const relExit =
+        typeof o.exitAtSec === 'number'
+          ? Math.max(0.1, Math.min(1, (o.exitAtSec - startSec) / durationSec))
+          : 1;
+      const relHighlight =
+        emphasisAnim && typeof emphasisAnim.startSec === 'number'
+          ? Math.max(0.05, Math.min(0.95, (emphasisAnim.startSec - startSec) / durationSec))
+          : undefined;
+
+      const moveX =
+        motionAnim &&
+        typeof motionAnim.toXPct === 'number' &&
+        typeof motionAnim.fromXPct === 'number'
+          ? motionAnim.toXPct - motionAnim.fromXPct
+          : undefined;
+      const moveY =
+        motionAnim &&
+        typeof motionAnim.toYPct === 'number' &&
+        typeof motionAnim.fromYPct === 'number'
+          ? motionAnim.toYPct - motionAnim.fromYPct
+          : undefined;
+
+      const primText =
+        (typeof o.text === 'string' && o.text.trim()) ||
+        (typeof o.label === 'string' && o.label.trim()) ||
+        undefined;
+      const objImageUrl =
+        (typeof o.imageUrl === 'string' && o.imageUrl.trim()) ||
+        (typeof o.sourceUrl === 'string' && /^https?:|^data:|^\/api\//i.test(o.sourceUrl) ? o.sourceUrl.trim() : undefined);
+      const objAssetId = typeof o.assetId === 'string' && o.assetId.trim() ? o.assetId.trim() : undefined;
+      const objAssetPath = typeof o.assetPath === 'string' && o.assetPath.trim() ? o.assetPath.trim() : undefined;
+
+      // Only skip adding image primitive if there are ZERO other objects on slide (so archival-photo handles pure single photo)
+      const isPureSingleImageSlide =
+        typeStr === 'image' &&
+        rawObjects.length === 1;
+      if (isPureSingleImageSlide) {
+        continue;
+      }
+
+      customPrimitives.push({
+        id:
+          (typeof o.objectId === 'string' && o.objectId.trim()) ||
+          (typeof o.id === 'string' && o.id.trim()) ||
+          `${slideId}-obj-${oIdx + 1}`,
+        pptxShapeName:
+          (typeof o.pptxShapeName === 'string' && o.pptxShapeName.trim()) ||
+          (typeof o.objectId === 'string' && o.objectId.trim()) ||
+          undefined,
+        shape: mappedShape,
+        coordSystem: 'percent',
+        x: Math.max(0, Math.min(96, x)),
+        y: Math.max(0, Math.min(94, y)),
+        w: Math.max(4, Math.min(100, w)),
+        h: Math.max(4, Math.min(100, h)),
+        ...(mappedShape === 'circle' ? { r: Math.max(3, Math.min(25, w / 2)) } : {}),
+        ...(mappedShape === 'arrow' || mappedShape === 'line'
+          ? {
+              x2: Number(o.x2Pct ?? o.x2 ?? Math.min(96, x + Math.max(10, w))),
+              y2: Number(o.y2Pct ?? o.y2 ?? y),
+            }
+          : {}),
+        ...(mappedShape === 'image'
+          ? {
+              ...(objImageUrl ? { imageUrl: objImageUrl } : {}),
+              ...(objAssetId ? { assetId: objAssetId } : {}),
+              ...(objAssetPath ? { assetPath: objAssetPath } : {}),
+              imageFit: o.imageFit === 'cover' ? 'cover' : 'contain',
+              fill: 'transparent',
+            }
+          : {
+              fill:
+                typeof o.fill === 'string'
+                  ? o.fill
+                  : mappedShape === 'text'
+                    ? 'transparent'
+                    : '#1E293B',
+            }),
+        stroke: typeof o.stroke === 'string' ? o.stroke : mappedShape === 'image' ? 'none' : '#38BDF8',
+        ...(typeof o.textColor === 'string'
+          ? { textColor: o.textColor }
+          : typeof o.color === 'string'
+            ? { textColor: o.color }
+            : {}),
+        ...(primText ? { text: primText } : {}),
+        ...(typeof o.subText === 'string' && o.subText.trim() ? { subText: o.subText.trim() } : {}),
+        fontSize: typeof o.fontSize === 'number' ? o.fontSize : mappedShape === 'text' ? 28 : 20,
+        fontWeight: o.fontWeight ?? (oIdx === 0 ? 700 : 500),
+        align: o.align === 'center' || o.align === 'right' ? o.align : 'left',
+        maxLines: typeof o.maxLines === 'number' ? o.maxLines : 6,
+        layerOrder: typeof o.layerOrder === 'number' ? o.layerOrder : oIdx + 1,
+        animation: {
+          entrance: mapSlideAnimationEffectToEntrance(entranceAnim?.effect),
+          exit: mapSlideAnimationEffectToExit(exitAnim?.effect),
+          enterAt: relEnter,
+          exitAt: relExit,
+          ...(typeof moveX === 'number' ? { moveX } : {}),
+          ...(typeof moveY === 'number' ? { moveY } : {}),
+          ...(typeof relHighlight === 'number' ? { highlightAt: relHighlight } : {}),
+        },
+      });
+    }
+
+    const rawCallouts = Array.isArray(s.focusCallouts) ? s.focusCallouts : [];
+    const focusCallouts = rawCallouts
+      .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+      .map((c, cIdx) => {
+        const rawShape = typeof c.shape === 'string' ? c.shape.toLowerCase() : 'circle';
+        const shape = rawShape === 'arrow' ? 'arrow' : rawShape === 'rect' || rawShape === 'zoom-region' ? 'rect' : 'circle';
+        const cStart =
+          typeof c.enterAt === 'number'
+            ? c.enterAt
+            : typeof c.startSec === 'number'
+              ? Math.max(0, Math.min(0.95, (c.startSec - startSec) / durationSec))
+              : 0.1;
+        const cEnd =
+          typeof c.exitAt === 'number'
+            ? c.exitAt
+            : typeof c.endSec === 'number'
+              ? Math.max(cStart + 0.05, Math.min(1, (c.endSec - startSec) / durationSec))
+              : 0.92;
+        return {
+          id:
+            (typeof c.calloutId === 'string' && c.calloutId.trim()) ||
+            (typeof c.id === 'string' && c.id.trim()) ||
+            `${slideId}-callout-${cIdx + 1}`,
+          shape,
+          x: Number(c.xPct ?? c.x ?? 50),
+          y: Number(c.yPct ?? c.y ?? 50),
+          ...(c.rPct !== undefined || c.r !== undefined ? { r: Number(c.rPct ?? c.r) } : {}),
+          ...(c.wPct !== undefined || c.w !== undefined ? { w: Number(c.wPct ?? c.w) } : {}),
+          ...(c.hPct !== undefined || c.h !== undefined ? { h: Number(c.hPct ?? c.h) } : {}),
+          ...(c.fromXPct !== undefined || c.fromX !== undefined
+            ? { fromX: Number(c.fromXPct ?? c.fromX) }
+            : {}),
+          ...(c.fromYPct !== undefined || c.fromY !== undefined
+            ? { fromY: Number(c.fromYPct ?? c.fromY) }
+            : {}),
+          ...(typeof c.label === 'string' && c.label.trim() ? { label: c.label.trim() } : {}),
+          color: typeof c.color === 'string' ? c.color : '#F59E0B',
+          enterAt: cStart,
+          exitAt: cEnd,
+        };
+      });
+
+    const imgAssetId =
+      (primaryImageObj?.assetId as string | undefined) ||
+      (s.assetId as string | undefined);
+    const imgAssetPath =
+      (primaryImageObj?.assetPath as string | undefined) ||
+      (s.assetPath as string | undefined);
+    const imgSourceUrl =
+      (primaryImageObj?.sourceUrl as string | undefined) ||
+      (s.sourceUrl as string | undefined);
+    const imgQuery =
+      (primaryImageObj?.imageQuery as string | undefined) ||
+      (s.imageQuery as string | undefined) ||
+      title;
+    const denseVisual = Boolean(primaryImageObj?.denseVisualContent ?? s.denseVisualContent);
+
+    if (customPrimitives.length === 0) {
+      customPrimitives.push({
+        id: `${slideId}-title-card`,
+        pptxShapeName: `${slideId}_title`,
+        shape: 'card',
+        coordSystem: 'percent',
+        x: 6,
+        y: 12,
+        w: 88,
+        h: 22,
+        fill: '#0F172A',
+        stroke: '#38BDF8',
+        text: title,
+        subText: narration.slice(0, 120),
+        fontSize: 24,
+        fontWeight: 700,
+        align: 'left',
+        maxLines: 2,
+        layerOrder: 1,
+        animation: { entrance: 'fade', exit: 'fade', enterAt: 0, exitAt: 1 },
+      });
+    }
+
+    const useArchivalPhoto =
+      Boolean(primaryImageObj || imgAssetPath || imgSourceUrl) &&
+      rawObjects.filter((o) => (o as Record<string, unknown>)?.type !== 'image').length === 0;
+    const hasImagePrimitives = customPrimitives.some((p) => p.shape === 'image');
+    const slideBgColor =
+      typeof s.backgroundColor === 'string' && s.backgroundColor.trim()
+        ? s.backgroundColor.trim()
+        : '#0F172A';
+    const slideAccentColor =
+      typeof s.accentColor === 'string' && s.accentColor.trim()
+        ? s.accentColor.trim()
+        : '#38BDF8';
+
+    return {
+      id: slideId,
+      pptxSlideId: slideId,
+      pptxSlideIndex: slideIndex,
+      ...(!useArchivalPhoto ? { pptxNativeSlide: true } : {}),
+      templateId: useArchivalPhoto ? 'archival-photo' : 'custom-composition',
+      title,
+      narration,
+      visualBrief: (typeof s.visualBrief === 'string' && s.visualBrief.trim()) || title,
+      estimatedDurationSec: durationSec,
+      ...(imgAssetId && !hasImagePrimitives ? { assetId: imgAssetId } : {}),
+      ...(imgAssetPath && !hasImagePrimitives ? { assetPath: imgAssetPath } : {}),
+      ...(imgSourceUrl && !hasImagePrimitives && /^https?:/i.test(imgSourceUrl)
+        ? { imageUrl: imgSourceUrl, sourceUrl: imgSourceUrl }
+        : imgSourceUrl
+          ? { sourceUrl: imgSourceUrl }
+          : {}),
+      ...(imgQuery ? { imageQuery: imgQuery } : {}),
+      ...(denseVisual && !hasImagePrimitives ? { denseVisualContent: true, imageFit: 'contain' } : {}),
+      ...(focusCallouts.length > 0 ? { focusCallouts } : {}),
+      ...(useArchivalPhoto
+        ? {
+            archivalPhotoData: {
+              title,
+              caption: narration.slice(0, 140),
+              sourceCredit:
+                (typeof primaryImageObj?.sourceCredit === 'string' && primaryImageObj.sourceCredit) ||
+                imgSourceUrl ||
+                'Web Source',
+              ...(imgAssetId ? { assetId: imgAssetId } : {}),
+              ...(imgAssetPath ? { assetPath: imgAssetPath } : {}),
+              ...(imgSourceUrl && /^https?:/i.test(imgSourceUrl) ? { imageUrl: imgSourceUrl } : {}),
+              imageQuery: imgQuery,
+              kenBurnsDirection: denseVisual ? 'none' : 'zoom-in',
+              ...(denseVisual ? { denseVisualContent: true, imageFit: 'contain' } : {}),
+              ...(focusCallouts.length > 0 ? { focusCallouts } : {}),
+              sepiaTone: false,
+            },
+          }
+        : {
+            customCompositionData: {
+              heading: title,
+              subheading: narration.slice(0, 110),
+              backgroundColor: slideBgColor,
+              accentColor: slideAccentColor,
+              pptxNativeSlide: true,
+              ...(imgAssetId && !hasImagePrimitives ? { assetId: imgAssetId } : {}),
+              ...(imgAssetPath && !hasImagePrimitives ? { assetPath: imgAssetPath } : {}),
+              ...(imgSourceUrl && !hasImagePrimitives && /^https?:/i.test(imgSourceUrl)
+                ? { imageUrl: imgSourceUrl }
+                : {}),
+              imageQuery: imgQuery,
+              ...(denseVisual && !hasImagePrimitives ? { denseVisualContent: true, imageFit: 'contain' } : {}),
+              ...(focusCallouts.length > 0 ? { focusCallouts } : {}),
+            },
+            customPrimitives,
+          }),
+    };
+  });
+
+  return {
+    version: '1.0',
+    title:
+      (typeof obj.title === 'string' && obj.title.trim()) ||
+      (typeof obj.topic === 'string' && obj.topic.trim()) ||
+      'PowerPoint Presentation',
+    subtitle: typeof obj.subtitle === 'string' ? obj.subtitle.trim() : '',
+    topic:
+      (typeof obj.topic === 'string' && obj.topic.trim()) ||
+      (typeof obj.title === 'string' && obj.title.trim()) ||
+      'Presentation',
+    language: obj.language || 'vi',
+    aspectRatio: obj.aspectRatio || '16:9',
+    pptxFileName: typeof obj.pptxFileName === 'string' ? obj.pptxFileName : 'presentation.pptx',
+    sourceFormat: 'presentation-slides',
+    ...(normalizedAssets.length > 0 ? { assets: normalizedAssets } : {}),
+    scenes: mappedScenes,
+  };
+}
+
 /**
  * Parses raw text (from Web AI paste, .json upload, or Gemini API response) and validates it strictly
- * against DocumentaryStoryboard JSON Schema + template payload rules.
+ * against DocumentaryStoryboard JSON Schema + template payload rules (and auto-adapts `slides[]` presentation JSONs).
  */
 export function parseAndValidateDocumentaryJson(
   rawText: string,
@@ -629,11 +1233,13 @@ export function parseAndValidateDocumentaryJson(
     }
   }
 
+  const adapted = normalizePresentationSlidesPayload(parsed);
+
   const baseCheck: StoryboardValidationResult = validateDocumentaryStoryboard(
-    parsed,
+    adapted,
     fallbackAspectRatio,
   );
-  const strictErrors = strictPayloads ? runStrictDocumentaryChecks(parsed) : [];
+  const strictErrors = strictPayloads ? runStrictDocumentaryChecks(adapted) : [];
   const allErrors = [...baseCheck.errors, ...strictErrors];
 
   if (allErrors.length > 0 || !baseCheck.valid || !baseCheck.storyboard) {

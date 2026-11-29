@@ -16,6 +16,7 @@ import {
   Image as ImageIcon,
   Link2,
   Loader2,
+  Maximize2,
   Play,
   Plus,
   RefreshCw,
@@ -33,19 +34,28 @@ import {
   DocumentaryComposition,
 } from './documentary/DocumentaryComposition';
 import { DocumentaryInlinePreviewEditor } from './documentary/DocumentaryInlinePreviewEditor';
+import { FullscreenSceneEditorModal } from './documentary/FullscreenSceneEditorModal';
 import {
   DocumentaryPreviewTarget,
   getDocumentaryDimensions,
 } from './documentary/DocumentarySvgTemplates';
+import { ApiKeyInlineControl } from './ApiKeyInlineControl';
 import { emitOutputUpdated } from './GlobalOutputPanel';
 import { PasteButton } from './PasteButton';
 import {
+  autoIllustrateStoryboardScenes,
+  buildExpandedImageQueries,
+  isFallbackGeneratedPlateUrl,
+} from '../engine/documentaryAutoIllustrate';
+import {
   base64ToFile,
+  buildSceneCaptionTimingsForDuration,
   concatDocumentaryAudiosApi,
   DocumentaryAbortError,
   DocumentaryExportResult,
   DocumentaryPipelineProgress,
   DocumentaryPipelineStage,
+  generateDocumentaryStoryboardApi,
   renderAndVerifyDocumentaryMp4,
   resolveDocumentaryAssetsApi,
   synthesizeAllDocumentaryScenesTts,
@@ -55,6 +65,7 @@ import {
 import {
   buildDocumentaryRepairPrompt,
   buildDocumentaryStoryboardPrompt,
+  buildPowerPointJsonVideoPrompt,
   parseAndValidateDocumentaryJson,
 } from '../engine/documentaryPromptBuilder';
 import {
@@ -154,7 +165,15 @@ export const DocumentaryStudioTab: React.FC = () => {
   const [mediaActionNotice, setMediaActionNotice] = useState<string | null>(null);
   const [assetTargetSceneById, setAssetTargetSceneById] = useState<Record<string, string>>({});
   const [previewSelectedTarget, setPreviewSelectedTarget] = useState<DocumentaryPreviewTarget | null>(null);
+  const [fullscreenEditorOpen, setFullscreenEditorOpen] = useState<boolean>(false);
+  const [fullscreenInitialFrame, setFullscreenInitialFrame] = useState<number>(15);
+  const [isAutoIllustrating, setIsAutoIllustrating] = useState<boolean>(false);
   const uploadTargetSceneIdRef = useRef<string | null>(null);
+
+  // Direct AI JSON generation from topic/source state
+  const [isGeneratingAiJson, setIsGeneratingAiJson] = useState<boolean>(false);
+  const [aiGenerateError, setAiGenerateError] = useState<string | null>(null);
+  const [showGeminiKeyPrompt, setShowGeminiKeyPrompt] = useState<boolean>(false);
 
   // TTS configuration (VOICEVOX for Japanese + Edge / Google / Polly / ElevenLabs / Gemini TTS)
   const [ttsProviders, setTtsProviders] = useState<TtsProviderItem[]>([]);
@@ -182,7 +201,10 @@ export const DocumentaryStudioTab: React.FC = () => {
   const [masterAudioUrl, setMasterAudioUrl] = useState<string | null>(null);
 
   // Web AI Strict Prompt + JSON output state
+  const [promptMode, setPromptMode] = useState<'storyboard-json' | 'pptx-json-video'>('storyboard-json');
+  const [linkedPptxFile, setLinkedPptxFile] = useState<{ fileName: string; bytes: Uint8Array } | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
+  const [copiedPptxPrompt, setCopiedPptxPrompt] = useState<boolean>(false);
   const [copiedRepairPrompt, setCopiedRepairPrompt] = useState<boolean>(false);
   const [copiedSceneImagePrompt, setCopiedSceneImagePrompt] = useState<boolean>(false);
   const [copiedSceneQuery, setCopiedSceneQuery] = useState<boolean>(false);
@@ -227,6 +249,20 @@ export const DocumentaryStudioTab: React.FC = () => {
       }),
     [topicInput, language, aspectRatio, targetDurationMinutes],
   );
+
+  const powerPointVideoPrompt = useMemo(
+    () =>
+      buildPowerPointJsonVideoPrompt({
+        topicOrSource: topicInput,
+        language,
+        aspectRatio,
+        targetDurationMinutes,
+      }),
+    [topicInput, language, aspectRatio, targetDurationMinutes],
+  );
+
+  const activePromptText =
+    promptMode === 'pptx-json-video' ? powerPointVideoPrompt : strictWebAiPrompt;
 
   const availableOverlayComponents = useMemo(() => {
     const all = getEffectiveVectorCatalog();
@@ -833,6 +869,7 @@ export const DocumentaryStudioTab: React.FC = () => {
             updateRenderTaskSlot('documentary', { progress: overall, stageLabel: label });
           },
           controller.signal,
+          fps,
         );
 
         workingStoryboard = ttsResult.storyboard;
@@ -972,6 +1009,7 @@ export const DocumentaryStudioTab: React.FC = () => {
           });
         },
         controller.signal,
+        fps,
       );
 
       setStoryboard(ttsResult.storyboard);
@@ -1050,6 +1088,7 @@ export const DocumentaryStudioTab: React.FC = () => {
             setPipeline({ stage: 'tts', progress: 0.1 + frac * 0.3, stageLabel: label });
           },
           controller.signal,
+          fps,
         );
         workingStoryboard = ttsResult.storyboard;
         setStoryboard(workingStoryboard);
@@ -1137,6 +1176,13 @@ export const DocumentaryStudioTab: React.FC = () => {
         audioBase64: ttsRes.audioBase64,
         audioMimeType: ttsRes.mimeType,
         actualAudioDurationSec: ttsRes.durationSec,
+        captionTimings: buildSceneCaptionTimingsForDuration(
+          selectedScene.narration,
+          ttsRes.durationSec,
+          storyboard.aspectRatio,
+          ttsRes.wordTimings,
+          ttsRes.spokenDurationSec,
+        ),
       };
 
       if (
@@ -1177,12 +1223,28 @@ export const DocumentaryStudioTab: React.FC = () => {
             audioBase64: s.audioBase64!,
             mimeType: s.audioMimeType,
           })),
+          undefined,
+          fps,
         );
         const reTimed = recalculateDocumentaryTiming(
-          timed.scenes.map((s, i) => ({
-            ...s,
-            actualAudioDurationSec: merged.sceneDurations[i] || s.actualAudioDurationSec,
-          })),
+          timed.scenes.map((s, i) => {
+            const nextDur = merged.sceneDurations[i] || s.actualAudioDurationSec || s.durationSec;
+            const spokenDur =
+              i === idx
+                ? ttsRes.spokenDurationSec ?? merged.spokenDurations?.[i]
+                : merged.spokenDurations?.[i];
+            return {
+              ...s,
+              actualAudioDurationSec: nextDur,
+              captionTimings: buildSceneCaptionTimingsForDuration(
+                s.narration,
+                nextDur,
+                storyboard.aspectRatio,
+                i === idx ? ttsRes.wordTimings : undefined,
+                spokenDur,
+              ),
+            };
+          }),
           storyboard.language,
         );
         setStoryboard({
@@ -1234,6 +1296,13 @@ export const DocumentaryStudioTab: React.FC = () => {
               audioBase64: ttsRes.audioBase64,
               audioMimeType: ttsRes.mimeType,
               actualAudioDurationSec: ttsRes.durationSec,
+              captionTimings: buildSceneCaptionTimingsForDuration(
+                s.narration,
+                ttsRes.durationSec,
+                storyboard.aspectRatio,
+                ttsRes.wordTimings,
+                ttsRes.spokenDurationSec,
+              ),
             }
           : s,
       );
@@ -1246,12 +1315,28 @@ export const DocumentaryStudioTab: React.FC = () => {
             audioBase64: s.audioBase64!,
             mimeType: s.audioMimeType,
           })),
+          undefined,
+          fps,
         );
         const reTimed = recalculateDocumentaryTiming(
-          timed.scenes.map((s, i) => ({
-            ...s,
-            actualAudioDurationSec: merged.sceneDurations[i] || s.actualAudioDurationSec,
-          })),
+          timed.scenes.map((s, i) => {
+            const nextDur = merged.sceneDurations[i] || s.actualAudioDurationSec || s.durationSec;
+            const spokenDur =
+              i === idx
+                ? ttsRes.spokenDurationSec ?? merged.spokenDurations?.[i]
+                : merged.spokenDurations?.[i];
+            return {
+              ...s,
+              actualAudioDurationSec: nextDur,
+              captionTimings: buildSceneCaptionTimingsForDuration(
+                s.narration,
+                nextDur,
+                storyboard.aspectRatio,
+                i === idx ? ttsRes.wordTimings : undefined,
+                spokenDur,
+              ),
+            };
+          }),
           storyboard.language,
         );
         setStoryboard({
@@ -1290,9 +1375,33 @@ export const DocumentaryStudioTab: React.FC = () => {
   };
 
   const handlePreviewSelectTarget = useCallback((target: DocumentaryPreviewTarget) => {
+    playerRef.current?.pause();
     setPreviewSelectedTarget(target);
     setSelectedSceneId(target.sceneId);
   }, []);
+
+  const openFullscreenEditor = useCallback(
+    (explicitSceneId?: string) => {
+      playerRef.current?.pause();
+      const targetId = explicitSceneId || previewSelectedTarget?.sceneId || selectedScene?.id;
+      const targetSc = storyboard.scenes.find((s) => s.id === targetId) || selectedScene;
+      if (targetSc) {
+        setSelectedSceneId(targetSc.id);
+        const curGlobalFrame = playerRef.current?.getCurrentFrame?.() ?? Math.round(targetSc.startSec * fps);
+        const sceneStartFrame = Math.round(targetSc.startSec * fps);
+        const sceneFrames = Math.max(15, Math.round(targetSc.durationSec * fps));
+        const rel = curGlobalFrame - sceneStartFrame;
+        setFullscreenInitialFrame(
+          rel >= 0 && rel < sceneFrames ? rel : Math.min(18, Math.floor(sceneFrames / 3)),
+        );
+        if (!previewSelectedTarget || previewSelectedTarget.sceneId !== targetSc.id) {
+          setPreviewSelectedTarget({ kind: 'main', sceneId: targetSc.id });
+        }
+      }
+      setFullscreenEditorOpen(true);
+    },
+    [fps, previewSelectedTarget, selectedScene, storyboard.scenes],
+  );
 
   const handleInlineUpdateScene = useCallback(
     (sceneId: string, patch: Partial<DocumentaryScene>) => {
@@ -1532,13 +1641,22 @@ export const DocumentaryStudioTab: React.FC = () => {
     applyJsonTextToStoryboard(jsonDraft, false, true);
   };
 
-  const handleCopyStrictPrompt = async () => {
+  const handleCopyStrictPrompt = async (modeOverride?: 'storyboard-json' | 'pptx-json-video') => {
+    const targetMode = modeOverride ?? promptMode;
+    const textToCopy =
+      targetMode === 'pptx-json-video' ? powerPointVideoPrompt : strictWebAiPrompt;
     try {
-      await navigator.clipboard.writeText(strictWebAiPrompt);
-      setCopiedPrompt(true);
-      setTimeout(() => setCopiedPrompt(false), 2000);
+      await navigator.clipboard.writeText(textToCopy);
+      if (targetMode === 'pptx-json-video' && modeOverride === 'pptx-json-video') {
+        setCopiedPptxPrompt(true);
+        setTimeout(() => setCopiedPptxPrompt(false), 2000);
+      } else {
+        setCopiedPrompt(true);
+        setTimeout(() => setCopiedPrompt(false), 2000);
+      }
     } catch {
       setCopiedPrompt(false);
+      setCopiedPptxPrompt(false);
     }
   };
 
@@ -1616,7 +1734,12 @@ export const DocumentaryStudioTab: React.FC = () => {
   };
 
   const handleDownloadStrictPrompt = () => {
-    downloadTextAsPlainFile(strictWebAiPrompt, 'documentary-strict-prompt.txt');
+    downloadTextAsPlainFile(
+      activePromptText,
+      promptMode === 'pptx-json-video'
+        ? 'pptx-json-video-prompt.txt'
+        : 'documentary-strict-prompt.txt',
+    );
   };
 
   const handleDownloadStoryboardJson = () => {
@@ -1667,13 +1790,191 @@ export const DocumentaryStudioTab: React.FC = () => {
       } else {
         setSceneStatusMsg(
           item?.error ||
-            'Không tìm thấy ảnh phù hợp từ nguồn mở — hãy copy ImagePrompt để tạo ảnh hoặc tự upload ảnh vào cảnh.',
+            'Không tìm thấy ảnh phù hợp từ nguồn mở — hãy bấm "Tự minh họa" hoặc copy ImagePrompt / tự upload ảnh vào cảnh.',
         );
       }
     } catch (err) {
       setPipelineError(err instanceof Error ? err.message : 'Lỗi tìm ảnh cho cảnh.');
     } finally {
       setIsFindingSceneMedia(false);
+    }
+  };
+
+  // Real "Dùng minh họa tự động": retry internet search with broadened keywords, then synthesize vector components for any remaining scenes
+  const handleAutoIllustrateMissing = async (singleSceneId?: string) => {
+    if (!storyboard || storyboard.scenes.length === 0) return;
+    setIsAutoIllustrating(true);
+    setPipelineError(null);
+    setMediaActionNotice(null);
+
+    try {
+      const targetIds = new Set<string>();
+      if (singleSceneId) {
+        targetIds.add(singleSceneId);
+      } else {
+        for (const item of mediaReportItems) {
+          if (item.status !== 'downloaded') {
+            targetIds.add(item.sceneId);
+          }
+        }
+        for (const miss of findMissingMediaScenes(storyboard, resolvedAssetsBySceneId)) {
+          targetIds.add(miss.sceneId);
+        }
+        for (const sc of storyboard.scenes) {
+          const curUrl = resolvedAssetsBySceneId[sc.id] || sc.imageUrl || sc.archivalPhotoData?.imageUrl;
+          if (isFallbackGeneratedPlateUrl(curUrl)) {
+            targetIds.add(sc.id);
+          }
+        }
+      }
+
+      if (targetIds.size === 0) {
+        setMediaReportItems([]);
+        setMediaActionNotice('Các cảnh hiện tại đã có ảnh hoặc minh họa đầy đủ.');
+        return;
+      }
+
+      // Clean out static plate-*.svg placeholders first
+      let workingMap: Record<string, string> = { ...resolvedAssetsBySceneId };
+      for (const scId of Object.keys(workingMap)) {
+        if (isFallbackGeneratedPlateUrl(workingMap[scId])) {
+          delete workingMap[scId];
+        }
+      }
+
+      let workingBoard: DocumentaryStoryboard = {
+        ...storyboard,
+        scenes: storyboard.scenes.map((sc) => ({
+          ...sc,
+          imageUrl: isFallbackGeneratedPlateUrl(sc.imageUrl) ? undefined : sc.imageUrl,
+          archivalPhotoData: sc.archivalPhotoData
+            ? {
+                ...sc.archivalPhotoData,
+                imageUrl: isFallbackGeneratedPlateUrl(sc.archivalPhotoData.imageUrl)
+                  ? undefined
+                  : sc.archivalPhotoData.imageUrl,
+              }
+            : undefined,
+          customCompositionData: sc.customCompositionData
+            ? {
+                ...sc.customCompositionData,
+                imageUrl: isFallbackGeneratedPlateUrl(sc.customCompositionData.imageUrl)
+                  ? undefined
+                  : sc.customCompositionData.imageUrl,
+              }
+            : undefined,
+        })),
+      };
+
+      // Step 1: Attempt broadened internet search for scenes missing a real photo (capped at 6 scenes to stay responsive)
+      const searchCandidates = workingBoard.scenes
+        .filter((sc) => targetIds.has(sc.id) && !sc.videoUrl && !workingMap[sc.id] && !sc.imageUrl)
+        .slice(0, 6)
+        .map((sc) => {
+          const altQueries = buildExpandedImageQueries(sc, workingBoard.title);
+          const broadenedQuery = altQueries[1] || altQueries[0] || sc.title;
+          return {
+            ...sc,
+            imageQuery: broadenedQuery,
+            archivalPhotoData: sc.archivalPhotoData
+              ? { ...sc.archivalPhotoData, imageQuery: broadenedQuery, imageUrl: undefined }
+              : undefined,
+          };
+        });
+
+      let downloadedFromSearch = 0;
+      const downloadedIds = new Set<string>();
+      if (searchCandidates.length > 0) {
+        try {
+          const assetRes = await resolveDocumentaryAssetsApi(searchCandidates);
+          if (assetRes.assets.length > 0) {
+            setAssets((prev) => [...assetRes.assets, ...prev]);
+          }
+          for (const it of assetRes.items) {
+            const url = assetRes.assetsBySceneId[it.sceneId];
+            if (it.status === 'downloaded' && url && !isFallbackGeneratedPlateUrl(url)) {
+              workingMap[it.sceneId] = url;
+              downloadedFromSearch += 1;
+              downloadedIds.add(it.sceneId);
+            }
+          }
+          if (downloadedFromSearch > 0) {
+            const downloadedUrls: Record<string, string> = {};
+            const downloadedAidMap: Record<string, string> = {};
+            for (const scId of downloadedIds) {
+              downloadedUrls[scId] = workingMap[scId];
+              if (assetRes.assetIdsBySceneId[scId]) {
+                downloadedAidMap[scId] = assetRes.assetIdsBySceneId[scId];
+              }
+            }
+            workingBoard = mergeAssetsIntoStoryboard(
+              workingBoard,
+              assetRes.assets,
+              downloadedUrls,
+              downloadedAidMap,
+            );
+          }
+        } catch {
+          // Proceed directly to vector component synthesis
+        }
+      }
+
+      // Step 2: Synthesize rich interactive vector primitives & overlays for target scenes (and enrich newly found photos)
+      const illustrated = autoIllustrateStoryboardScenes(workingBoard, {
+        targetSceneIds: targetIds,
+        resolvedAssetsBySceneId: workingMap,
+      });
+
+      workingMap = illustrated.cleanedAssetsBySceneId;
+      setResolvedAssetsBySceneId(workingMap);
+      setStoryboard(illustrated.storyboard);
+      setMediaReportItems([]);
+
+      const synthesizedCount = illustrated.updatedSceneIds.filter((id) => !downloadedIds.has(id)).length;
+      const summaryMsg =
+        downloadedFromSearch > 0 && synthesizedCount > 0
+          ? `Đã tìm được ${downloadedFromSearch} ảnh liên quan trên internet & tạo bộ minh họa vector sinh động cho ${synthesizedCount} cảnh.`
+          : downloadedFromSearch > 0
+            ? `Đã tìm được ${downloadedFromSearch} ảnh liên quan trên internet & bổ sung thẻ minh họa trực quan.`
+            : `Đã tự tạo thành phần minh họa vector & đồ họa trực quan cho ${illustrated.updatedSceneIds.length} cảnh (có thể bấm "Sửa toàn màn hình" để chỉnh tiếp).`;
+      setMediaActionNotice(summaryMsg);
+      if (singleSceneId) {
+        setSceneStatusMsg(summaryMsg);
+      }
+    } finally {
+      setIsAutoIllustrating(false);
+    }
+  };
+
+  // Direct AI JSON generation from "Chủ đề, bài viết hoặc tư liệu gốc" (also supports empty topic!)
+  const handleGenerateAiStoryboard = async () => {
+    setIsGeneratingAiJson(true);
+    setAiGenerateError(null);
+    setPipelineError(null);
+    setMediaActionNotice(null);
+    setShowGeminiKeyPrompt(false);
+
+    try {
+      const res = await generateDocumentaryStoryboardApi({
+        topicOrSource: topicInput,
+        language,
+        aspectRatio,
+        targetDurationMinutes,
+      });
+      const ok = applyJsonTextToStoryboard(res.rawJson, true, true);
+      if (ok) {
+        setJsonApplyNotice(
+          `AI (${res.modelUsed || 'Gemini'}) đã tạo & nạp ${res.storyboard.scenes.length} cảnh (${res.storyboard.totalDurationSec.toFixed(1)}s).`,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi khi gọi AI tạo Storyboard JSON.';
+      setAiGenerateError(msg);
+      if ((err as Error & { needsApiKey?: boolean })?.needsApiKey) {
+        setShowGeminiKeyPrompt(true);
+      }
+    } finally {
+      setIsGeneratingAiJson(false);
     }
   };
 
@@ -1697,6 +1998,22 @@ export const DocumentaryStudioTab: React.FC = () => {
 
         setJsonValidationOk(true);
         setJsonValidationErrors([]);
+        setLinkedPptxFile(
+          imported.pptxEntry
+            ? { fileName: imported.pptxEntry.fileName, bytes: imported.pptxEntry.bytes }
+            : null,
+        );
+        if (imported.audioEntry) {
+          const audioBytes = new Uint8Array(imported.audioEntry.bytes);
+          const audioFile = new File([audioBytes], imported.audioEntry.fileName, {
+            type: imported.audioEntry.mimeType,
+          });
+          setMasterAudioFile(audioFile);
+          setMasterAudioUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return URL.createObjectURL(audioFile);
+          });
+        }
         applyLoadedStoryboardState(
           imported.storyboard,
           imported.resolvedUrlsBySceneId,
@@ -1704,7 +2021,9 @@ export const DocumentaryStudioTab: React.FC = () => {
         );
         setMediaReportItems(imported.missingMediaItems);
 
-        const summary = `Đã nhập gói ZIP (${imported.storyboardEntryName}): ${imported.storyboard.scenes.length} cảnh · giải nén ${imported.uploadedAssets.length} tệp & tự khớp ${imported.matchedCount} cảnh.`;
+        const pptxNote = imported.pptxEntry ? ` · kèm PowerPoint (${imported.pptxEntry.fileName})` : '';
+        const audioNote = imported.audioEntry ? ` · kèm Audio (${imported.audioEntry.fileName})` : '';
+        const summary = `Đã nhập gói ZIP (${imported.storyboardEntryName}): ${imported.storyboard.scenes.length} slide/cảnh${pptxNote}${audioNote} · giải nén ${imported.uploadedAssets.length} tệp & tự khớp ${imported.matchedCount} cảnh.`;
         setJsonApplyNotice(summary);
         setMediaActionNotice(
           imported.missingMediaItems.length > 0
@@ -1734,9 +2053,25 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
   };
 
+  const handleDownloadLinkedPptx = () => {
+    if (!linkedPptxFile) return;
+    const blob = new Blob([new Uint8Array(linkedPptxFile.bytes)], {
+      type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = linkedPptxFile.fileName || 'presentation.pptx';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
   const handleResetStarter = () => {
     const starter = createStarterDocumentaryStoryboard(aspectRatio);
     setStoryboard(starter);
+    setLinkedPptxFile(null);
     setLanguage(starter.language);
     setSelectedSceneId(starter.scenes[0]?.id || '');
     setMasterAudioFile(null);
@@ -1850,17 +2185,48 @@ export const DocumentaryStudioTab: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Chủ đề, bài viết hoặc tư liệu gốc (để trống nếu muốn AI Web tự chọn đề tài học thuật)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-medium text-slate-700">
+                  Chủ đề, bài viết hoặc tư liệu gốc (để trống nếu muốn AI Web tự chọn đề tài học thuật)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowGeminiKeyPrompt((v) => !v)}
+                  data-testid="doc-toggle-gemini-key-btn"
+                  className="text-[11px] font-medium text-indigo-700 hover:underline"
+                >
+                  {showGeminiKeyPrompt ? 'Ẩn Gemini API Key' : 'Cấu hình Gemini API Key'}
+                </button>
+              </div>
               <textarea
                 rows={3}
                 value={topicInput}
                 onChange={(e) => setTopicInput(e.target.value)}
                 data-testid="doc-topic-textarea"
-                placeholder="Nhập chủ đề (vũ trụ, tiểu sử nhân vật, khoa học, lịch sử...) hoặc ĐỂ TRỐNG để AI Web tự chọn 1 kiến thức có thật, sâu sắc & giàu giá trị học hỏi."
+                placeholder="Nhập chủ đề (vũ trụ, tiểu sử nhân vật, khoa học, kinh tế, văn hóa...) hoặc ĐỂ TRỐNG để AI tự chọn 1 kiến thức có thật, sâu sắc & giàu giá trị học hỏi."
                 className="w-full px-3 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500"
               />
+              {(showGeminiKeyPrompt || aiGenerateError) && (
+                <div className="mt-2 space-y-2">
+                  {aiGenerateError && (
+                    <div
+                      data-testid="doc-ai-generate-error"
+                      className="text-xs bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-3 py-2"
+                    >
+                      {aiGenerateError}
+                    </div>
+                  )}
+                  {showGeminiKeyPrompt && (
+                    <ApiKeyInlineControl
+                      provider="gemini"
+                      compact
+                      onSaved={() => {
+                        setAiGenerateError(null);
+                      }}
+                    />
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -2132,12 +2498,42 @@ export const DocumentaryStudioTab: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void handleCopyStrictPrompt()}
+                  disabled={isGeneratingAiJson || isRunningPipeline}
+                  onClick={() => void handleGenerateAiStoryboard()}
+                  data-testid="doc-ai-generate-json-btn"
+                  title="Tự động gọi AI tạo kịch bản Storyboard JSON ngay từ ô Chủ đề/tư liệu (hoặc để trống để AI tự chọn chủ đề)"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isGeneratingAiJson ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isGeneratingAiJson ? 'AI đang tạo JSON...' : 'AI tạo JSON'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyStrictPrompt('storyboard-json')}
                   data-testid="doc-copy-prompt-quick-btn"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   {copiedPrompt ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedPrompt ? 'Đã copy Prompt' : 'Copy Prompt'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPromptMode('pptx-json-video');
+                    void handleCopyStrictPrompt('pptx-json-video');
+                  }}
+                  data-testid="doc-copy-pptx-prompt-btn"
+                  title="Copy Prompt yêu cầu Web AI xuất gói ZIP gồm PowerPoint (.pptx) có animation + JSON liên kết + Ảnh Internet để import lại vào App chỉnh sửa & render Video + Audio"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {copiedPptxPrompt ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedPptxPrompt ? 'Đã copy Prompt PPTX' : 'Copy Prompt PPTX + JSON'}</span>
                 </button>
 
                 <button
@@ -2230,6 +2626,23 @@ export const DocumentaryStudioTab: React.FC = () => {
                 )}
               </div>
 
+              {linkedPptxFile && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2">
+                  <span>
+                    Đã liên kết PowerPoint: <strong className="font-mono">{linkedPptxFile.fileName}</strong> — Preview đang hiển thị từng slide và bạn có thể chỉnh sửa component, khoanh vùng hoặc render Audio + MP4 trực tiếp.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleDownloadLinkedPptx}
+                    data-testid="doc-download-linked-pptx-btn"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-sky-900 bg-white hover:bg-sky-100 border border-sky-300 rounded-md whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Tải lại .pptx</span>
+                  </button>
+                </div>
+              )}
+
               {mediaActionNotice && (
                 <div
                   className={`text-xs rounded-lg px-3 py-2 border ${
@@ -2255,10 +2668,17 @@ export const DocumentaryStudioTab: React.FC = () => {
                     </div>
                     <button
                       type="button"
-                      onClick={() => setMediaReportItems([])}
-                      className="text-[11px] font-medium text-rose-700 hover:underline whitespace-nowrap shrink-0"
+                      disabled={isAutoIllustrating}
+                      data-testid="doc-auto-illustrate-btn"
+                      onClick={() => void handleAutoIllustrateMissing()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded whitespace-nowrap shrink-0"
                     >
-                      Dùng minh họa tự động
+                      {isAutoIllustrating ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      <span>{isAutoIllustrating ? 'Đang tạo minh họa...' : 'Dùng minh họa tự động'}</span>
                     </button>
                   </div>
                   <div className="space-y-1.5">
@@ -2765,6 +3185,20 @@ export const DocumentaryStudioTab: React.FC = () => {
                                   <Download className="w-3 h-3" />
                                 )}
                                 <span>Tìm ảnh cảnh này</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isAutoIllustrating}
+                                data-testid="doc-scene-auto-illustrate-btn"
+                                onClick={() => void handleAutoIllustrateMissing(selectedScene.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded whitespace-nowrap"
+                              >
+                                {isAutoIllustrating ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="w-3 h-3" />
+                                )}
+                                <span>Tự minh họa</span>
                               </button>
                               <button
                                 type="button"
@@ -3400,24 +3834,63 @@ export const DocumentaryStudioTab: React.FC = () => {
             {/* SUBTAB 2: Strict Web AI Prompt Generator & Quick JSON Paste */}
             {editorSubTab === 'prompt' && (
               <div className="p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setPromptMode('storyboard-json')}
+                      data-testid="doc-prompt-mode-storyboard"
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        promptMode === 'storyboard-json'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Storyboard Video JSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPromptMode('pptx-json-video')}
+                      data-testid="doc-prompt-mode-pptx"
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        promptMode === 'pptx-json-video'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      PowerPoint (PPTX) + JSON (ZIP)
+                    </button>
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="space-y-0.5">
                     <h3 className="text-xs font-bold text-slate-900">
-                      Prompt chuẩn hóa ép xuất đúng file JSON Storyboard
+                      {promptMode === 'pptx-json-video'
+                        ? 'Prompt yêu cầu Web AI xuất gói ZIP gồm PowerPoint (.pptx) + JSON liên kết'
+                        : 'Prompt chuẩn hóa ép xuất đúng file JSON Storyboard'}
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      Tự động đồng bộ theo chủ đề, ngôn ngữ ({language}), tỉ lệ ({aspectRatio}) và thời lượng tham khảo ({targetDurationMinutes} phút). Copy sang ChatGPT / Gemini Web / Claude rồi nhập file <span className="font-mono">.json</span> / <span className="font-mono">.zip</span> hoặc dán JSON kết quả vào bên dưới.
+                      {promptMode === 'pptx-json-video'
+                        ? `Tự động đồng bộ theo chủ đề, ngôn ngữ (${language}), tỉ lệ (${aspectRatio}) và thời lượng (${targetDurationMinutes} phút). Copy sang ChatGPT / Gemini Web / Claude để AI xuất gói .zip gồm file PowerPoint có animation + file JSON + ảnh Internet; sau đó bạn dùng "Nhập .zip / .json" để preview từng slide, sửa component và để App render Audio + MP4.`
+                        : `Tự động đồng bộ theo chủ đề, ngôn ngữ (${language}), tỉ lệ (${aspectRatio}) và thời lượng tham khảo (${targetDurationMinutes} phút). Copy sang ChatGPT / Gemini Web / Claude rồi nhập file .json / .zip hoặc dán JSON kết quả vào bên dưới.`}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => void handleCopyStrictPrompt()}
+                      onClick={() => void handleCopyStrictPrompt(promptMode)}
                       data-testid="doc-copy-prompt-btn"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg whitespace-nowrap shrink-0"
                     >
-                      {copiedPrompt ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedPrompt ? 'Đã sao chép Prompt' : 'Copy Prompt'}</span>
+                      {copiedPrompt || copiedPptxPrompt ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {copiedPrompt || copiedPptxPrompt ? 'Đã sao chép Prompt' : 'Copy Prompt'}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -3432,8 +3905,8 @@ export const DocumentaryStudioTab: React.FC = () => {
 
                 <textarea
                   readOnly
-                  rows={12}
-                  value={strictWebAiPrompt}
+                  rows={14}
+                  value={activePromptText}
                   data-testid="doc-strict-prompt-textarea"
                   className="w-full px-3 py-2.5 text-[11px] leading-relaxed font-mono bg-slate-950 text-slate-100 rounded-lg border border-slate-800 focus:outline-none"
                 />
@@ -3730,15 +4203,26 @@ export const DocumentaryStudioTab: React.FC = () => {
                   {stageDims.width}×{stageDims.height} · {fps}fps · {totalFrames} frames · Click vào thành phần để sửa/xóa
                 </p>
               </div>
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={showNarrationCaption}
-                  onChange={(e) => setShowNarrationCaption(e.target.checked)}
-                  className="rounded border-slate-300"
-                />
-                <span>Phụ đề lời bình</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="doc-open-fullscreen-editor-btn"
+                  onClick={() => openFullscreenEditor()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md whitespace-nowrap"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>Sửa toàn màn hình</span>
+                </button>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showNarrationCaption}
+                    onChange={(e) => setShowNarrationCaption(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Phụ đề lời bình</span>
+                </label>
+              </div>
             </div>
 
             <div
@@ -3800,6 +4284,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                     onClearSceneMedia={handleClearSceneMedia}
                     onToggleCaption={setShowNarrationCaption}
                     onSelectTarget={setPreviewSelectedTarget}
+                    onOpenFullscreen={() => openFullscreenEditor(targetScene.id)}
                   />
                 );
               })()}
@@ -4068,6 +4553,23 @@ export const DocumentaryStudioTab: React.FC = () => {
           e.target.value = '';
         }}
       />
+
+      {fullscreenEditorOpen && selectedScene && (
+        <FullscreenSceneEditorModal
+          scene={selectedScene}
+          aspectRatio={aspectRatio}
+          language={language}
+          fps={fps}
+          resolvedImageUrl={resolvedAssetsBySceneId[selectedScene.id]}
+          showNarrationCaption={showNarrationCaption}
+          initialTarget={previewSelectedTarget}
+          initialLocalFrame={fullscreenInitialFrame}
+          onSelectTarget={setPreviewSelectedTarget}
+          onUpdateScene={handleInlineUpdateScene}
+          onToggleCaption={setShowNarrationCaption}
+          onClose={() => setFullscreenEditorOpen(false)}
+        />
+      )}
     </div>
   );
 };

@@ -9,9 +9,11 @@ import {
   DocumentaryLanguage,
   DocumentaryScene,
   DocumentarySceneLayoutMode,
+  TimelineComparisonPayload,
   getDocumentaryTemplateFallbackLabels,
   getSceneOverlays,
 } from '../../engine/documentarySchema';
+import { resolveActiveCaptionTextAtTime } from '../../engine/documentaryCaptionSync';
 import { getCustomComponentByVariant } from '../../engine/customComponentStore';
 import type { VectorPrimitive } from '../../engine/customComponentTypes';
 
@@ -2482,7 +2484,7 @@ const CustomCompositionSvg: React.FC<{
           width={region.w}
           height={region.h}
           preserveAspectRatio={isDense || data.imageFit === 'contain' || scene.imageFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice'}
-          opacity={isDense ? 1 : hasPrimitives ? 0.16 : 0.34}
+          opacity={isDense || scene.pptxSlideId ? 1 : hasPrimitives ? 0.16 : 0.34}
         />
       )}
 
@@ -2493,7 +2495,7 @@ const CustomCompositionSvg: React.FC<{
         width={region.w}
         height={region.h}
         rx={14}
-        fill={isDense ? 'none' : imgSrc ? 'rgba(9, 13, 22, 0.48)' : 'rgba(15, 23, 42, 0.36)'}
+        fill={isDense || scene.pptxSlideId ? 'none' : imgSrc ? 'rgba(9, 13, 22, 0.48)' : 'rgba(15, 23, 42, 0.36)'}
         stroke="rgba(148, 163, 184, 0.18)"
         strokeWidth={1.5}
       />
@@ -2539,7 +2541,7 @@ const CustomCompositionSvg: React.FC<{
         />
       )}
 
-      {!isDense && hasPrimitives && scene.customPrimitives && (
+      {hasPrimitives && scene.customPrimitives && (!isDense || Boolean(scene.pptxSlideId)) && (
         <CustomPrimitivesLayer
           primitives={scene.customPrimitives}
           region={primitivesRegion}
@@ -3112,40 +3114,24 @@ const ComponentOverlaySvg: React.FC<{
 // ── Lower-Third Synchronized Narration Caption ───────────────────────────────
 
 const NarrationCaptionOverlay: React.FC<{
-  narration: string;
-  progress: number;
+  scene: DocumentaryScene;
+  localSec: number;
+  durationSec: number;
   width: number;
   height: number;
   aspectRatio: DocumentaryAspectRatio;
-  sceneId: string;
   isSelected?: boolean;
   onSelect?: (target: DocumentaryPreviewTarget) => void;
-}> = ({ narration, progress, width, height, aspectRatio, sceneId, isSelected, onSelect }) => {
-  const clean = String(narration || '').replace(/\s+/g, ' ').trim();
+}> = ({ scene, localSec, durationSec, width, height, aspectRatio, isSelected, onSelect }) => {
+  const clean = String(scene.narration || '').replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
   const isPortrait = aspectRatio === '9:16' || aspectRatio === '4:5';
   const isCompact = aspectRatio !== '16:9';
-  const hasWideChars = RE_WIDE_CHAR.test(clean);
-  const spaceCount = (clean.match(/ /g) || []).length;
+  const lineText = resolveActiveCaptionTextAtTime(scene, localSec, durationSec, aspectRatio);
+  if (!lineText) return null;
 
-  let lineText = '';
-  if (hasWideChars || (spaceCount === 0 && clean.length > 24)) {
-    const chars = Array.from(clean);
-    const pageBudgetChars = isCompact ? 26 : 44;
-    const totalPages = Math.max(1, Math.ceil(chars.length / pageBudgetChars));
-    const pageIdx = Math.min(totalPages - 1, Math.floor(progress * totalPages));
-    const start = pageIdx * pageBudgetChars;
-    lineText = chars.slice(start, start + pageBudgetChars).join('').trim();
-  } else {
-    const words = clean.split(' ').filter(Boolean);
-    const activeIdx = Math.min(words.length - 1, Math.floor(progress * words.length));
-    const windowSize = isCompact ? 9 : 16;
-    const pageIdx = Math.floor(activeIdx / windowSize);
-    lineText = words.slice(pageIdx * windowSize, (pageIdx + 1) * windowSize).join(' ');
-  }
-
-  const lines = wrapSvgLines(lineText, isCompact ? 32 : 72, 2);
+  const lines = wrapSvgLines(lineText, isCompact ? 42 : 90, 2);
   if (lines.length === 0) return null;
 
   const boxW = isCompact ? width - 84 : width - 320;
@@ -3161,7 +3147,7 @@ const NarrationCaptionOverlay: React.FC<{
         onSelect
           ? (e) => {
               e.stopPropagation();
-              onSelect({ kind: 'caption', sceneId });
+              onSelect({ kind: 'caption', sceneId: scene.id });
             }
           : undefined
       }
@@ -3201,6 +3187,7 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
   scene,
   localFrame,
   durationFrames,
+  fps = 30,
   aspectRatio,
   language,
   resolvedImageUrl,
@@ -3211,21 +3198,47 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
 }) => {
   const { width, height } = getDocumentaryDimensions(aspectRatio);
   const safeDurFrames = Math.max(1, durationFrames);
+  const safeFps = Math.max(1, fps || 30);
   const progress = clamp01(localFrame / safeDurFrames);
+  const localSec = Math.max(0, localFrame / safeFps);
+  const durationSec = Math.max(0.5, safeDurFrames / safeFps);
   const effectiveLang = inferSceneLanguage(scene, language);
   const isDense = isDenseDetailScene(scene);
 
   const overlays = isDense ? [] : getSceneOverlays(scene);
+  const autoSlottedIndices = overlays
+    .map((ov, idx) => (typeof ov.x === 'number' && typeof ov.y === 'number' ? -1 : idx))
+    .filter((idx) => idx >= 0);
   const layoutMode: DocumentarySceneLayoutMode = scene.layoutMode || 'auto';
   const { primaryRect, overlayRects } = computeSceneLayoutRegions(
     aspectRatio,
-    overlays.length,
+    autoSlottedIndices.length,
     layoutMode,
   );
 
+  const autoSlotLookup = new Map<number, SceneRegionRect>();
+  autoSlottedIndices.forEach((origIdx, autoOrder) => {
+    const assigned = overlayRects[autoOrder] || overlayRects[0];
+    if (assigned) autoSlotLookup.set(origIdx, assigned);
+  });
+
   const sortedOverlays = overlays
-    .map((overlay, idx) => ({ overlay, slot: overlayRects[idx] || overlayRects[0], idx }))
-    .filter((x) => Boolean(x.slot))
+    .map((overlay, idx) => {
+      let slot: SceneRegionRect | undefined;
+      if (typeof overlay.x === 'number' && typeof overlay.y === 'number') {
+        const wPct = Math.max(14, Math.min(92, overlay.w ?? 32));
+        const hPct = Math.max(12, Math.min(88, overlay.h ?? 26));
+        const sw = (wPct / 100) * width;
+        const sh = (hPct / 100) * height;
+        const sx = Math.max(0, Math.min(width - sw, (overlay.x / 100) * width));
+        const sy = Math.max(0, Math.min(height - sh, (overlay.y / 100) * height));
+        slot = { x: sx, y: sy, w: sw, h: sh };
+      } else {
+        slot = autoSlotLookup.get(idx);
+      }
+      return { overlay, slot, idx };
+    })
+    .filter((x): x is { overlay: DocumentaryComponentOverlay; slot: SceneRegionRect; idx: number } => Boolean(x.slot))
     .sort((a, b) => (a.overlay.layerOrder ?? a.idx) - (b.overlay.layerOrder ?? b.idx));
 
   return (
@@ -3280,7 +3293,7 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           width={width}
           height={height}
           aspectRatio={aspectRatio}
-          overlayCount={overlays.length}
+          overlayCount={autoSlottedIndices.length}
           layoutMode={layoutMode}
           region={primaryRect}
           language={effectiveLang}
@@ -3377,12 +3390,12 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
 
       {showNarrationCaption && (
         <NarrationCaptionOverlay
-          narration={scene.narration}
-          progress={progress}
+          scene={scene}
+          localSec={localSec}
+          durationSec={durationSec}
           width={width}
           height={height}
           aspectRatio={aspectRatio}
-          sceneId={scene.id}
           isSelected={
             selectedTarget?.kind === 'caption' && selectedTarget.sceneId === scene.id
           }

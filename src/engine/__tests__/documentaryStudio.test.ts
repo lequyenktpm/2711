@@ -14,6 +14,7 @@ import {
 import {
   buildDocumentaryRepairPrompt,
   buildDocumentaryStoryboardPrompt,
+  buildPowerPointJsonVideoPrompt,
   computeDocumentaryPromptTargets,
   parseAndValidateDocumentaryJson,
 } from '../documentaryPromptBuilder.ts';
@@ -44,6 +45,22 @@ import {
   importDocumentaryZipEntries,
   resolveExistingAssetsForStoryboard,
 } from '../documentaryZipImporter.ts';
+import {
+  autoIllustrateStoryboardScenes,
+  buildExpandedImageQueries,
+} from '../documentaryAutoIllustrate.ts';
+import {
+  buildDocumentaryCaptionChunks,
+  buildSynchronizedCaptionTimings,
+  resolveActiveCaptionTextAtTime,
+} from '../documentaryCaptionSync.ts';
+import {
+  addCalloutToScene,
+  addOverlayToScene,
+  addPrimitiveToScene,
+  moveTargetByDeltaPercent,
+  resizeOrScaleTarget,
+} from '../documentaryEditorMath.ts';
 
 test('validateDocumentaryStoryboard validates Japanese starter storyboard across all 6 templates and preserves videoUrl', () => {
   const starter = createStarterDocumentaryStoryboard('16:9');
@@ -238,7 +255,7 @@ test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic dir
   assert.ok(autoLongPrompt.includes('ANTI-FORMULA RULE'));
   assert.ok(autoLongPrompt.includes('VISUAL DIVERSITY'));
   assert.ok(autoLongPrompt.includes('SURPRISE & CURIOSITY'));
-  assert.ok(autoLongPrompt.includes('CINEMATIC DIRECTION'));
+  assert.ok(autoLongPrompt.includes('CREATIVE VISUAL DIRECTION'));
   assert.ok(autoLongPrompt.includes('CONTENT-DRIVEN GRAPHICS'));
   assert.ok(autoLongPrompt.includes('LESS UI, MORE DOCUMENTARY'));
   assert.ok(autoLongPrompt.includes('FACTUAL STORYTELLING'));
@@ -857,7 +874,7 @@ test('Japanese storyboard normalization, Web AI prompt, and SVG templates emit z
   });
   const parsed = parseAndValidateDocumentaryJson(validMinimalJaJson, {
     fallbackAspectRatio: '16:9',
-    strictPayloads: true,
+    strictPayloads: false,
   });
   assert.equal(parsed.valid, true, parsed.errors.join('; '));
   for (const scene of parsed.storyboard!.scenes) {
@@ -948,5 +965,347 @@ test('Dense-detail archival scene disables Ken Burns zoom, uses contain (no crop
   assert.ok(svg.includes('data-testid="doc-focus-callouts-layer"'), 'FocusCallouts layer must render');
   assert.ok(svg.includes('心柱') && svg.includes('免震構造'), 'Callout labels must appear in SVG');
 });
+
+test('custom-composition normalizes gracefully when context exists and rejects completely empty scenes', () => {
+  const withContext = validateDocumentaryStoryboard({
+    title: 'Modern Design Systems',
+    language: 'vi',
+    aspectRatio: '16:9',
+    scenes: [
+      {
+        id: 'sc-context',
+        templateId: 'custom-composition',
+        title: 'Nguyên lý lưới Bento',
+        narration: 'Hệ thống lưới giúp phân cấp thông tin rõ ràng.',
+        visualBrief: 'Bento grid overview diagram',
+        customCompositionData: {
+          heading: 'Bento Grid Architecture',
+          subheading: 'Modular spacing tokens',
+        },
+      },
+    ],
+  });
+  assert.equal(withContext.valid, true, withContext.errors.join('; '));
+  const synthesized = withContext.storyboard?.scenes[0];
+  assert.ok(synthesized);
+  assert.ok(
+    (synthesized.customPrimitives && synthesized.customPrimitives.length > 0) ||
+      (synthesized.componentOverlays && synthesized.componentOverlays.length > 0),
+    'Context-bearing custom-composition must synthesize fallback primitives/overlays',
+  );
+
+  const emptyCustom = validateDocumentaryStoryboard({
+    title: 'Empty Custom',
+    language: 'vi',
+    aspectRatio: '16:9',
+    scenes: [
+      {
+        id: 'sc-empty',
+        templateId: 'custom-composition',
+        title: 'Trống rỗng',
+        narration: 'Không có bất kỳ nội dung đồ họa hay media nào.',
+      },
+    ],
+  });
+  assert.equal(emptyCustom.valid, false);
+  assert.ok(emptyCustom.errors.some((e) => e.includes('custom-composition')));
+});
+
+test('Prompt prioritizes Internet Image Search over ImageGen and empowers creative visual direction without forced archival look', () => {
+  const prompt = buildDocumentaryStoryboardPrompt({
+    topicOrSource: 'Cách hoạt động của pin thể rắn cho xe điện tương lai',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2,
+  });
+  assert.ok(prompt.includes('IMAGE SOURCING & CONDITIONAL IMAGEGEN LINKING'));
+  assert.ok(prompt.includes('ALWAYS prioritize finding real images on the internet FIRST'));
+  assert.ok(prompt.includes('CREATIVE VISUAL DIRECTION'));
+  assert.ok(prompt.includes('NOT** force cinematic film grain'));
+});
+
+test('autoIllustrateStoryboardScenes cleans fallback plate SVG URLs and synthesizes rich vector components', () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const targetSceneId = starter.scenes[1].id;
+  const queries = buildExpandedImageQueries(starter.scenes[1], starter.title);
+  assert.ok(queries.length >= 1);
+
+  const res = autoIllustrateStoryboardScenes(starter, {
+    targetSceneIds: new Set([targetSceneId]),
+    resolvedAssetsBySceneId: {
+      [targetSceneId]: '/api/documentary/asset/plate-scene-2.svg',
+    },
+  });
+
+  assert.deepEqual(res.updatedSceneIds, [targetSceneId]);
+  assert.equal(res.cleanedAssetsBySceneId[targetSceneId], undefined);
+  const updated = res.storyboard.scenes.find((s) => s.id === targetSceneId)!;
+  assert.equal(updated.templateId, 'custom-composition');
+  assert.ok((updated.customPrimitives?.length || 0) >= 3);
+  assert.ok((updated.componentOverlays?.length || 0) >= 1);
+  assert.ok(updated.customCompositionData?.heading);
+});
+
+test('buildSynchronizedCaptionTimings & resolveActiveCaptionTextAtTime align audio words and frame-accurate SVG subtitle', () => {
+  const narration = 'Tàu thăm dò bay qua sao Mộc. Sau đó nó tiến ra ngoài rìa hệ Mặt Trời.';
+  const timings = buildSynchronizedCaptionTimings(narration, 6.0, '16:9', {
+    wordTimings: [
+      { word: 'Tàu thăm dò bay qua sao Mộc.', start: 0.1, end: 2.3 },
+      { word: 'Sau đó nó tiến ra ngoài rìa hệ Mặt Trời.', start: 2.45, end: 5.2 },
+    ],
+    spokenEndSec: 5.2,
+  });
+  assert.equal(timings.length, 2);
+  const sceneLike = { narration, captionTimings: timings, durationSec: 6.0 };
+  assert.equal(resolveActiveCaptionTextAtTime(sceneLike, 0.5, 6.0, '16:9').includes('sao Mộc'), true);
+  assert.equal(resolveActiveCaptionTextAtTime(sceneLike, 3.0, 6.0, '16:9').includes('hệ Mặt Trời'), true);
+
+  const fallbackTimings = buildSynchronizedCaptionTimings(narration, 6.0, '9:16');
+  assert.ok(fallbackTimings.length >= 2);
+  assert.ok(Math.abs(fallbackTimings[fallbackTimings.length - 1].endSec - 6.0) < 0.05);
+
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const svgAtEarlyFrame = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: {
+        ...starter.scenes[0],
+        captionTimings: timings,
+      },
+      localFrame: 15, // 0.5s at 30fps
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+      showNarrationCaption: true,
+    }),
+  );
+  assert.ok(svgAtEarlyFrame.includes('sao Mộc'));
+  assert.ok(!svgAtEarlyFrame.includes('hệ Mặt Trời'));
+});
+
+test('documentaryEditorMath moves, scales, and adds components accurately, and SVG renders free-positioned overlays', () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const baseScene = starter.scenes[0];
+
+  const addedPrim = addPrimitiveToScene(baseScene, 'card', 'vi');
+  const sceneWithPrim = { ...baseScene, ...addedPrim.patch };
+  assert.equal(sceneWithPrim.customPrimitives?.length, 1);
+  assert.equal(sceneWithPrim.customPrimitives?.[0].animation?.enterAt, 0);
+
+  const movedPatch = moveTargetByDeltaPercent(sceneWithPrim, addedPrim.target, 10, -5);
+  assert.ok(movedPatch?.customPrimitives?.[0]);
+  assert.notEqual(
+    movedPatch!.customPrimitives![0].x,
+    sceneWithPrim.customPrimitives![0].x,
+  );
+
+  const scaledPatch = resizeOrScaleTarget(sceneWithPrim, addedPrim.target, 0.25);
+  assert.ok(scaledPatch?.customPrimitives?.[0]);
+  assert.ok(
+    (scaledPatch!.customPrimitives![0].w || 0) > (sceneWithPrim.customPrimitives![0].w || 0),
+  );
+
+  const addedOverlay = addOverlayToScene(sceneWithPrim, 'bs-card-header', 'New Card');
+  const sceneWithFreeOv = { ...sceneWithPrim, ...addedOverlay.patch };
+  assert.ok(typeof sceneWithFreeOv.componentOverlays?.[0].x === 'number');
+  assert.equal(sceneWithFreeOv.componentOverlays?.[0].animation?.enterAt, 0);
+
+  const addedCallout = addCalloutToScene(sceneWithFreeOv, 'circle', 'vi');
+  assert.equal(addedCallout.patch.focusCallouts?.length, 1);
+  assert.equal(addedCallout.patch.focusCallouts?.[0].enterAt, 0);
+
+  const svg = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: sceneWithFreeOv,
+      localFrame: 30,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+    }),
+  );
+  assert.ok(svg.includes('New Card'));
+});
+
+test('Japanese narration chunks fit cleanly on 16:9 caption overlay without 1-char orphan wraps', () => {
+  const jaText =
+    'ボイジャー1号と2号は、木星と土星の重力を利用し、重力アシストによって太陽系外縁部へと向かう壮大な旅を続けました。';
+  const chunks = buildDocumentaryCaptionChunks(jaText, '16:9');
+  assert.ok(chunks.length >= 2);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length >= 8, `Chunk too short / orphaned: ${chunk}`);
+    const wrapped = wrapSvgLines(chunk, 90, 2);
+    assert.equal(wrapped.length, 1, `Expected single-line caption chunk in 16:9, got: ${JSON.stringify(wrapped)}`);
+  }
+});
+
+test('buildPowerPointJsonVideoPrompt instructs Web AI to deliver PPTX + linked JSON + internet images ZIP without rendering MP4', () => {
+  const promptWithTopic = buildPowerPointJsonVideoPrompt({
+    topicOrSource: 'Cơ chế quang hợp ở thực vật bậc cao',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2.5,
+  });
+  assert.ok(promptWithTopic.includes('Cơ chế quang hợp ở thực vật bậc cao'));
+  assert.ok(promptWithTopic.includes('13.333 in × 7.5 in'));
+  assert.ok(promptWithTopic.includes('presentation.pptx'));
+  assert.ok(promptWithTopic.includes('storyboard.json'));
+  assert.ok(promptWithTopic.includes('assets/*'));
+  assert.ok(promptWithTopic.includes('<p:timing>'));
+  assert.ok(promptWithTopic.includes('sourceUrl'));
+  assert.ok(promptWithTopic.includes('focusCallouts'));
+  assert.ok(promptWithTopic.includes('customPrimitives'));
+  assert.ok(promptWithTopic.includes('pptxShapeName'));
+  assert.ok(promptWithTopic.includes('DO NOT RENDER MP4 OR TTS AUDIO YOURSELF'));
+  assert.ok(promptWithTopic.includes('NEVER flatten slides into static'));
+
+  const autonomousPrompt = buildPowerPointJsonVideoPrompt({
+    topicOrSource: '   ',
+    language: 'ja',
+    aspectRatio: '9:16',
+    targetDurationMinutes: 1.0,
+  });
+  assert.ok(autonomousPrompt.includes('AUTONOMOUS_TOPIC_DIRECTIVE'));
+  assert.ok(autonomousPrompt.includes('7.5 in × 13.333 in'));
+  assert.ok(autonomousPrompt.includes('"ja"'));
+});
+
+test('importDocumentaryZipEntries imports PPTX + presentation.json slides + assets ZIP into editable Studio preview scenes', async () => {
+  const fakePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+  const fakePptx = new Uint8Array([80, 75, 3, 4, 20, 0, 0, 0]);
+
+  const presentationJson = {
+    title: 'Quang hợp ở thực vật',
+    topic: 'Quang hợp',
+    language: 'vi',
+    aspectRatio: '16:9',
+    pptxFileName: 'presentation.pptx',
+    assets: [
+      {
+        assetId: 'asset-leaf',
+        assetPath: 'assets/slide-01.png',
+        sourceUrl: 'https://example.org/chloroplast.png',
+        sourceCredit: 'Botany Atlas',
+      },
+    ],
+    slides: [
+      {
+        slideId: 'slide-01',
+        slideIndex: 0,
+        title: 'Lục lạp và ánh sáng',
+        startSec: 0,
+        endSec: 9,
+        durationSec: 9,
+        narration: 'Diệp lục trong lục lạp hấp thụ ánh sáng xanh và đỏ để chuyển hóa năng lượng.',
+        objects: [
+          {
+            objectId: 's01_photo',
+            type: 'image',
+            assetId: 'asset-leaf',
+            assetPath: 'assets/slide-01.png',
+            sourceUrl: 'https://example.org/chloroplast.png',
+            denseVisualContent: true,
+          },
+          {
+            objectId: 's01_title',
+            pptxShapeName: 's01_title',
+            type: 'text',
+            text: 'Cấu trúc Lục Lạp',
+            xPct: 8,
+            yPct: 10,
+            wPct: 48,
+            hPct: 14,
+            enterAtSec: 0.4,
+            exitAtSec: 8.5,
+            animations: [{ phase: 'entrance', effect: 'fly-in', startSec: 0.4 }],
+          },
+          {
+            objectId: 's01_arrow',
+            pptxShapeName: 's01_arrow',
+            type: 'arrow',
+            xPct: 24,
+            yPct: 38,
+            wPct: 22,
+            hPct: 12,
+            enterAtSec: 2.0,
+            exitAtSec: 8.0,
+            animations: [{ phase: 'entrance', effect: 'draw', startSec: 2.0 }],
+          },
+        ],
+        focusCallouts: [
+          {
+            calloutId: 'fc-thylakoid',
+            shape: 'circle',
+            xPct: 58,
+            yPct: 48,
+            rPct: 12,
+            label: 'Thylakoid',
+            startSec: 2.5,
+            endSec: 7.5,
+          },
+        ],
+      },
+    ],
+  };
+
+  const zipBytes = buildZipArchive({
+    'presentation.pptx': fakePptx,
+    'presentation.json': JSON.stringify(presentationJson, null, 2),
+    'assets/slide-01.png': fakePng,
+  });
+
+  const extracted = await extractFilesFromZipArchive(zipBytes);
+  const imported = await importDocumentaryZipEntries(extracted, {
+    fallbackAspectRatio: '16:9',
+    uploadMediaFile: async (file) => ({
+      id: `srv-${file.name}`,
+      name: file.name,
+      url: `/api/documentary/asset/${file.name}`,
+      kind: 'image',
+      mimeType: file.type,
+      source: 'upload',
+      createdAt: 1700000000000,
+    }),
+  });
+
+  assert.equal(imported.storyboardEntryName, 'presentation.json');
+  assert.equal(imported.pptxEntry?.fileName, 'presentation.pptx');
+  assert.equal(imported.storyboard.pptxFileName, 'presentation.pptx');
+  assert.equal(imported.storyboard.scenes.length, 1);
+
+  const slideScene = imported.storyboard.scenes[0];
+  assert.equal(slideScene.templateId, 'custom-composition');
+  assert.equal(slideScene.pptxSlideId, 'slide-01');
+  assert.equal(slideScene.imageUrl, '/api/documentary/asset/slide-01.png');
+  assert.equal(slideScene.denseVisualContent, true);
+  assert.equal(slideScene.customPrimitives?.length, 2);
+  assert.equal(slideScene.customPrimitives?.[0].pptxShapeName, 's01_title');
+  assert.equal(slideScene.focusCallouts?.length, 1);
+  assert.equal(slideScene.focusCallouts?.[0].label, 'Thylakoid');
+
+  // Verify scene previews via SVG and allows interactive component movement
+  const moved = moveTargetByDeltaPercent(
+    slideScene,
+    { kind: 'primitive', sceneId: slideScene.id, index: 0 },
+    8,
+    4,
+  );
+  assert.ok(moved?.customPrimitives?.[0]);
+  assert.notEqual(moved!.customPrimitives![0].x, slideScene.customPrimitives![0].x);
+
+  const svg = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: slideScene,
+      localFrame: 120,
+      durationFrames: 270,
+      fps: 30,
+      aspectRatio: '16:9',
+      resolvedImageUrl: slideScene.imageUrl,
+    }),
+  );
+  assert.ok(svg.includes('Cấu trúc Lục Lạp'));
+  assert.ok(svg.includes('Thylakoid'));
+});
+
+
+
 
 

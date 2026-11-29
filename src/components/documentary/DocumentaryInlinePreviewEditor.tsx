@@ -1,5 +1,5 @@
 import React from 'react';
-import { Trash2, X } from 'lucide-react';
+import { Maximize2, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   DocumentaryComponentOverlay,
   DocumentaryCustomPrimitive,
@@ -8,6 +8,7 @@ import {
   DocumentaryScene,
   getSceneOverlays,
 } from '../../engine/documentarySchema';
+import { resizeOrScaleTarget } from '../../engine/documentaryEditorMath';
 import {
   DocumentaryPreviewTarget,
   getSceneFocusCallouts,
@@ -20,6 +21,7 @@ interface DocumentaryInlinePreviewEditorProps {
   onClearSceneMedia: (sceneId: string) => void;
   onToggleCaption: (visible: boolean) => void;
   onSelectTarget: (next: DocumentaryPreviewTarget | null) => void;
+  onOpenFullscreen?: () => void;
 }
 
 const OVERLAY_PLACEMENTS: Array<{ id: DocumentaryOverlayPlacement; label: string }> = [
@@ -41,10 +43,28 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
   onClearSceneMedia,
   onToggleCaption,
   onSelectTarget,
+  onOpenFullscreen,
 }) => {
   const overlays = getSceneOverlays(scene);
   const primitives = Array.isArray(scene.customPrimitives) ? scene.customPrimitives : [];
   const callouts = getSceneFocusCallouts(scene);
+
+  const scaleCurrentTarget = (delta: number) => {
+    const patch = resizeOrScaleTarget(scene, target, delta);
+    if (patch) onUpdateScene(scene.id, patch);
+  };
+
+  const FullscreenBtn = onOpenFullscreen ? (
+    <button
+      type="button"
+      data-testid="doc-inline-open-fullscreen-btn"
+      onClick={onOpenFullscreen}
+      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md whitespace-nowrap"
+    >
+      <Maximize2 className="w-3 h-3" />
+      <span>Sửa toàn màn hình</span>
+    </button>
+  ) : null;
 
   const commitOverlaysList = (nextList: DocumentaryComponentOverlay[]) => {
     onUpdateScene(scene.id, {
@@ -91,6 +111,23 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
             </span>
           </div>
           <div className="flex items-center gap-1.5">
+            {FullscreenBtn}
+            <button
+              type="button"
+              onClick={() => scaleCurrentTarget(-0.12)}
+              title="Thu nhỏ component"
+              className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+            >
+              <ZoomOut className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => scaleCurrentTarget(0.12)}
+              title="Phóng to component"
+              className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+            >
+              <ZoomIn className="w-3 h-3" />
+            </button>
             <button
               type="button"
               data-testid="doc-inline-delete-btn"
@@ -208,6 +245,23 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
             </span>
           </div>
           <div className="flex items-center gap-1.5">
+            {FullscreenBtn}
+            <button
+              type="button"
+              onClick={() => scaleCurrentTarget(-0.12)}
+              title="Thu nhỏ"
+              className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+            >
+              <ZoomOut className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => scaleCurrentTarget(0.12)}
+              title="Phóng to"
+              className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+            >
+              <ZoomIn className="w-3 h-3" />
+            </button>
             <button
               type="button"
               data-testid="doc-inline-delete-btn"
@@ -323,6 +377,7 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
             </span>
           </div>
           <div className="flex items-center gap-1.5">
+            {FullscreenBtn}
             <button
               type="button"
               data-testid="doc-inline-delete-btn"
@@ -660,6 +715,7 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
           <span className="font-semibold text-slate-900 truncate">{scene.title}</span>
         </div>
         <div className="flex items-center gap-1.5">
+          {FullscreenBtn}
           {hasImageOrVideo && (
             <button
               type="button"
