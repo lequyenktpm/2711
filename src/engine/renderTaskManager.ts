@@ -8,7 +8,8 @@ export type RenderTaskSlotId =
   | 'edu:reading'
   | 'edu:merge'
   | 'edu:karaoke'
-  | 'batch';
+  | 'batch'
+  | 'documentary';
 
 export type RenderTaskStatus =
   | 'idle'
@@ -48,6 +49,7 @@ const SLOT_LABELS: Record<RenderTaskSlotId, string> = {
   'edu:merge': 'Hậu Kỳ · Ghép Video & Audio',
   'edu:karaoke': 'Hậu Kỳ · Karaoke & Mix',
   batch: 'Chạy Batch Hàng Loạt',
+  documentary: 'Documentary Studio',
 };
 
 export function getRenderSlotLabel(slotId: RenderTaskSlotId): string {
@@ -56,8 +58,9 @@ export function getRenderSlotLabel(slotId: RenderTaskSlotId): string {
 
 export function getAppTabForSlot(
   slotId: RenderTaskSlotId,
-): { activeTab: 'studio' | 'reels' | 'edu-studio'; reelsMode?: 'source' | 'creator' | 'translation'; openBatch?: boolean } {
+): { activeTab: 'studio' | 'reels' | 'edu-studio' | 'documentary'; reelsMode?: 'source' | 'creator' | 'translation'; openBatch?: boolean } {
   if (slotId === 'studio') return { activeTab: 'studio' };
+  if (slotId === 'documentary') return { activeTab: 'documentary' };
   if (slotId === 'reels:source') return { activeTab: 'reels', reelsMode: 'source' };
   if (slotId === 'reels:creator') return { activeTab: 'reels', reelsMode: 'creator' };
   if (slotId === 'reels:translation') return { activeTab: 'reels', reelsMode: 'translation' };

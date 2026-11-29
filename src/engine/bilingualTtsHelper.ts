@@ -1,4 +1,4 @@
-export type SupportedTtsLang = 'en' | 'vi' | 'ja' | 'zh' | 'ko' | 'fr' | 'es';
+export type SupportedTtsLang = 'en' | 'vi' | 'ja' | 'zh' | 'ko' | 'fr' | 'es' | 'de';
 
 export interface TtsLanguageSpan {
   text: string;
@@ -14,6 +14,7 @@ const DEFAULT_EDGE_VOICE_BY_LANG: Record<SupportedTtsLang, string> = {
   ko: 'ko-KR-SunHiNeural',
   fr: 'fr-FR-DeniseNeural',
   es: 'es-ES-ElviraNeural',
+  de: 'de-DE-KatjaNeural',
 };
 
 const RE_HAS_KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff65-\uff9f]/;
@@ -550,6 +551,7 @@ export function normalizeTtsLangCode(raw?: string, learningLangFallback?: string
   if (low.startsWith('ko') || low.includes('kor') || low.includes('hàn') || low.includes('한국')) return 'ko';
   if (low.startsWith('fr') || low.includes('fren') || low.includes('pháp') || low.includes('fran')) return 'fr';
   if (low.startsWith('es') || low.includes('span') || low.includes('tây ban nha') || low.includes('espa')) return 'es';
+  if (low.startsWith('de') || low.includes('germ') || low.includes('đức') || low.includes('deut')) return 'de';
   return 'en';
 }
 
@@ -561,6 +563,7 @@ const LOCALE_BY_TTS_LANG: Record<SupportedTtsLang, string> = {
   ko: 'ko-KR',
   fr: 'fr-FR',
   es: 'es-ES',
+  de: 'de-DE',
 };
 
 export function isMultilingualVoiceId(voiceId?: string): boolean {
@@ -577,11 +580,21 @@ export function detectVoiceLangCode(voiceId?: string): SupportedTtsLang | null {
   if (!v) return null;
   const low = v.toLowerCase();
   if (low.startsWith('vi-') || low === 'vi') return 'vi';
-  if (low.startsWith('ja-') || low === 'ja' || low === 'mizuki' || low === 'takumi') return 'ja';
+  if (
+    low.startsWith('ja-') ||
+    low === 'ja' ||
+    low === 'mizuki' ||
+    low === 'takumi' ||
+    low.startsWith('voicevox:') ||
+    /^\d{1,4}$/.test(low)
+  ) {
+    return 'ja';
+  }
   if (low.startsWith('zh-') || low.startsWith('zh')) return 'zh';
   if (low.startsWith('ko-') || low === 'ko') return 'ko';
   if (low.startsWith('fr-') || low === 'fr') return 'fr';
   if (low.startsWith('es-') || low === 'es') return 'es';
+  if (low.startsWith('de-') || low === 'de') return 'de';
   if (low.startsWith('en-') || low === 'en' || low === 'joanna' || low === 'matthew' || low === 'amy' || low === 'brian') {
     return 'en';
   }

@@ -102,6 +102,8 @@ export async function fetchTtsVoicesCatalog(): Promise<{
   providers: TtsProviderItem[];
   hasGeminiKey: boolean;
   hasElevenLabsKey: boolean;
+  hasVoicevoxLocal?: boolean;
+  voicevoxUrl?: string;
 }> {
   const res = await fetch('/api/tts/voices', {
     headers: buildApiKeyHeaders(),
@@ -110,11 +112,15 @@ export async function fetchTtsVoicesCatalog(): Promise<{
     providers?: TtsProviderItem[];
     hasGeminiKey?: boolean;
     hasElevenLabsKey?: boolean;
+    hasVoicevoxLocal?: boolean;
+    voicevoxUrl?: string;
   };
   return {
     providers: Array.isArray(data.providers) ? data.providers : [],
     hasGeminiKey: Boolean(data.hasGeminiKey),
     hasElevenLabsKey: Boolean(data.hasElevenLabsKey),
+    hasVoicevoxLocal: Boolean(data.hasVoicevoxLocal),
+    voicevoxUrl: typeof data.voicevoxUrl === 'string' ? data.voicevoxUrl : undefined,
   };
 }
 

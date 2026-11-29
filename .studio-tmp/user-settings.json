@@ -1,5 +1,5 @@
 {
-  "activeTab": "reels",
+  "activeTab": "documentary",
   "studio": {
     "aspectRatio": "9:16",
     "resolution": "540p",
@@ -39,7 +39,7 @@
     "inlineRate": 1,
     "inlineWhisperSync": true
   },
-  "updatedAt": 1795882325743,
+  "updatedAt": 1795910762627,
   "reels": {
     "reelCreationMode": "source",
     "creatorTopicHint": "",

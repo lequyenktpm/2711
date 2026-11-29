@@ -45,6 +45,14 @@ import {
   synthesizeElevenLabsTtsBuffer,
   translateLinesWithGeminiOrFree,
 } from './src/server/mediaHelpers.ts';
+import {
+  concatDocumentaryAudioSegments,
+  resolveDocumentaryAssetFile,
+  resolveDocumentaryAssetsOnServer,
+  saveUploadedDocumentaryAsset,
+  saveUploadedDocumentaryBinaryAsset,
+  verifyDocumentaryOutputFile,
+} from './src/server/documentaryHelpers.ts';
 
 const PERSISTED_API_KEYS_FILE = path.resolve('.studio-tmp', 'api-keys.json');
 const PERSISTED_USER_SETTINGS_FILE = path.resolve('.studio-tmp', 'user-settings.json');
@@ -682,6 +690,7 @@ function pickEdgeVoiceForLang(
   if (low.startsWith('ko')) return 'ko-KR-SunHiNeural';
   if (low.startsWith('fr')) return 'fr-FR-DeniseNeural';
   if (low.startsWith('es')) return 'es-ES-ElviraNeural';
+  if (low.startsWith('de')) return 'de-DE-KatjaNeural';
   if (low.includes('en-gb') || low === 'uk') return 'en-GB-SoniaNeural';
   if (low.includes('en-au')) return 'en-AU-NatashaNeural';
   return 'en-US-JennyNeural';
@@ -1037,6 +1046,324 @@ async function synthesizeGeminiTtsMp3(
   await fs.promises.writeFile(wavPath, Buffer.from(base64, 'base64'));
   await runProcess('ffmpeg', ['-y', '-i', wavPath, '-c:a', 'libmp3lame', '-ar', '24000', '-ac', '1', '-b:a', '64k', mp3Path]);
   return fs.promises.readFile(mp3Path);
+}
+
+const VOICEVOX_DEFAULT_VOICES: Array<{ id: string; label: string; lang: string }> = [
+  { id: '3', label: 'ずんだもん (ノーマル · ID 3)', lang: 'ja-JP' },
+  { id: '1', label: 'ずんだもん (あまあま · ID 1)', lang: 'ja-JP' },
+  { id: '2', label: '四国めたん (ノーマル · ID 2)', lang: 'ja-JP' },
+  { id: '0', label: '四国めたん (あまあま · ID 0)', lang: 'ja-JP' },
+  { id: '8', label: '春日部つむぎ (ノーマル · ID 8)', lang: 'ja-JP' },
+  { id: '10', label: '雨晴はう (ノーマル · ID 10)', lang: 'ja-JP' },
+  { id: '9', label: '波音リツ (ノーマル · ID 9)', lang: 'ja-JP' },
+  { id: '11', label: '玄野武宏 (ノーマル · ID 11)', lang: 'ja-JP' },
+  { id: '13', label: '青山龍星 (ノーマル · ID 13)', lang: 'ja-JP' },
+  { id: '14', label: '冥鳴ひまり (ノーマル · ID 14)', lang: 'ja-JP' },
+  { id: '20', label: 'もち子さん (ノーマル · ID 20)', lang: 'ja-JP' },
+  { id: '23', label: 'WhiteCUL (ノーマル · ID 23)', lang: 'ja-JP' },
+];
+
+function resolveSafeVoicevoxBaseUrl(rawUrl?: string): { baseUrl: string; isCustom: boolean } {
+  const envDefault = String(process.env.VOICEVOX_URL || 'http://127.0.0.1:50021').trim();
+  const candidate = String(rawUrl || '').trim();
+  const target = candidate || envDefault;
+  try {
+    const u = new URL(target);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      throw new Error('URL VOICEVOX phải dùng http:// hoặc https://');
+    }
+    const host = u.hostname.toLowerCase();
+    // Block cloud metadata IP range explicitly
+    if (host.startsWith('169.254.') || host === 'metadata.google.internal') {
+      throw new Error('Địa chỉ VOICEVOX không hợp lệ.');
+    }
+    return {
+      baseUrl: `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`,
+      isCustom: Boolean(candidate && candidate !== envDefault),
+    };
+  } catch (err) {
+    if (candidate) {
+      throw new Error(
+        err instanceof Error ? err.message : 'VOICEVOX Engine URL không hợp lệ.',
+      );
+    }
+    return { baseUrl: 'http://127.0.0.1:50021', isCustom: false };
+  }
+}
+
+async function fetchVoicevoxLiveSpeakers(
+  baseUrl: string,
+): Promise<{ online: boolean; voices: Array<{ id: string; label: string; lang: string }> }> {
+  try {
+    const res = await fetch(`${baseUrl}/speakers`, {
+      signal: AbortSignal.timeout(950),
+    });
+    if (!res.ok) {
+      return { online: false, voices: VOICEVOX_DEFAULT_VOICES };
+    }
+    const list = (await res.json()) as Array<{
+      name?: string;
+      styles?: Array<{ id?: number; name?: string }>;
+    }>;
+    if (!Array.isArray(list) || list.length === 0) {
+      return { online: false, voices: VOICEVOX_DEFAULT_VOICES };
+    }
+    const parsed: Array<{ id: string; label: string; lang: string }> = [];
+    for (const sp of list) {
+      const charName = String(sp?.name || '').trim();
+      for (const st of sp?.styles || []) {
+        if (typeof st?.id === 'number') {
+          const styleName = String(st?.name || 'ノーマル').trim();
+          parsed.push({
+            id: String(st.id),
+            label: `${charName} (${styleName} · ID ${st.id})`,
+            lang: 'ja-JP',
+          });
+        }
+      }
+    }
+    return {
+      online: parsed.length > 0,
+      voices: parsed.length > 0 ? parsed : VOICEVOX_DEFAULT_VOICES,
+    };
+  } catch {
+    return { online: false, voices: VOICEVOX_DEFAULT_VOICES };
+  }
+}
+
+let voicevoxPublicQueue: Promise<unknown> = Promise.resolve();
+let lastVoicevoxPublicCallMs = 0;
+
+function enqueueVoicevoxPublicTask<T>(fn: () => Promise<T>): Promise<T> {
+  const next = voicevoxPublicQueue.then(async () => {
+    const waitMs = Math.max(0, 2200 - (Date.now() - lastVoicevoxPublicCallMs));
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    try {
+      return await fn();
+    } finally {
+      lastVoicevoxPublicCallMs = Date.now();
+    }
+  });
+  voicevoxPublicQueue = next.catch(() => undefined);
+  return next;
+}
+
+async function synthesizeVoicevoxTtsBuffer(
+  text: string,
+  speakerVoice: string,
+  rate: number,
+  tmpDir: string,
+  prefix: string,
+  voicevoxUrlOverride?: string,
+): Promise<{ buffer: Buffer; rateHandled: boolean }> {
+  const cleaned = sanitizeTtsSegmentText(text);
+  const chunks = splitTextForTtsChunks(cleaned, 180);
+  if (chunks.length === 0) {
+    throw new Error('VOICEVOX TTS: Nội dung rỗng.');
+  }
+  const speakerNumMatch = String(speakerVoice || '3')
+    .replace(/^voicevox:/i, '')
+    .trim()
+    .match(/^\d{1,5}$/);
+  const speakerId = speakerNumMatch ? Number(speakerNumMatch[0]) : 3;
+  const speedScale = Number(Math.max(0.5, Math.min(2.0, rate || 1.0)).toFixed(2));
+  const { baseUrl, isCustom } = resolveSafeVoicevoxBaseUrl(voicevoxUrlOverride);
+
+  const synthChunkViaEngine = async (chunkText: string, idx: number): Promise<{ filePath: string; rateHandled: boolean }> => {
+    const qUrl = `${baseUrl}/audio_query?text=${encodeURIComponent(chunkText)}&speaker=${speakerId}`;
+    const qRes = await fetch(qUrl, {
+      method: 'POST',
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!qRes.ok) {
+      throw new Error(`VOICEVOX /audio_query HTTP ${qRes.status}`);
+    }
+    const audioQuery = (await qRes.json()) as Record<string, unknown>;
+    audioQuery.speedScale = speedScale;
+
+    const sUrl = `${baseUrl}/synthesis?speaker=${speakerId}`;
+    const sRes = await fetch(sUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(audioQuery),
+      signal: AbortSignal.timeout(45000),
+    });
+    if (!sRes.ok) {
+      throw new Error(`VOICEVOX /synthesis HTTP ${sRes.status}`);
+    }
+    const wavBuf = Buffer.from(await sRes.arrayBuffer());
+    if (wavBuf.length < 128) {
+      throw new Error('VOICEVOX trả về buffer WAV rỗng.');
+    }
+    const wavPath = path.join(tmpDir, `${prefix}_vv_${idx}.wav`);
+    await fs.promises.writeFile(wavPath, wavBuf);
+    return { filePath: wavPath, rateHandled: true };
+  };
+
+  const synthChunkViaPublicWeb = (chunkText: string, idx: number): Promise<{ filePath: string; rateHandled: boolean }> =>
+    enqueueVoicevoxPublicTask(async () => {
+      const webKey = String(process.env.VOICEVOX_WEB_API_KEY || '').trim();
+      const apiUrl = `https://api.tts.quest/v3/voicevox/synthesis?text=${encodeURIComponent(chunkText)}&speaker=${speakerId}${webKey ? `&key=${encodeURIComponent(webKey)}` : ''}`;
+      let payload: {
+        success?: boolean;
+        wavDownloadUrl?: string;
+        mp3DownloadUrl?: string;
+        mp3StreamingUrl?: string;
+        audioStatusUrl?: string;
+        retryAfter?: number;
+        errorMessage?: string | number;
+      } = {};
+
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const res = await fetch(apiUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(20000),
+        });
+        const parsed = (await res.json().catch(() => ({}))) as typeof payload;
+        if (res.status === 429 || (Number(parsed.retryAfter || 0) > 0 && !parsed.success)) {
+          const waitMs = Math.min(6000, Math.max(1500, Number(parsed.retryAfter || 2) * 1000 + 350));
+          await new Promise((r) => setTimeout(r, waitMs));
+          lastVoicevoxPublicCallMs = Date.now();
+          continue;
+        }
+        if (!res.ok) {
+          throw new Error(`VOICEVOX Web API HTTP ${res.status}`);
+        }
+        payload = parsed;
+        break;
+      }
+
+      const audioUrl = payload.wavDownloadUrl || payload.mp3DownloadUrl || payload.mp3StreamingUrl;
+      if (!payload.success || !audioUrl) {
+        throw new Error(
+          payload.errorMessage
+            ? `VOICEVOX Web API: ${String(payload.errorMessage)}`
+            : 'VOICEVOX Web API không trả về URL âm thanh.',
+        );
+      }
+
+      if (payload.audioStatusUrl) {
+        for (let pollIdx = 0; pollIdx < 40; pollIdx++) {
+          const stRes = await fetch(payload.audioStatusUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
+          if (stRes && stRes.ok) {
+            const stJson = (await stRes.json().catch(() => ({}))) as {
+              isAudioReady?: boolean;
+              isAudioError?: boolean;
+            };
+            if (stJson.isAudioError) {
+              throw new Error('VOICEVOX Web API báo lỗi khi tổng hợp đoạn âm thanh.');
+            }
+            if (stJson.isAudioReady) {
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+
+      let audioRes: Response | null = null;
+      for (let dlTry = 0; dlTry < 6; dlTry++) {
+        const candidateRes = await fetch(audioUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(25000),
+        });
+        if (candidateRes.ok) {
+          audioRes = candidateRes;
+          break;
+        }
+        if (candidateRes.status === 404 && dlTry < 5) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        throw new Error(`Không tải được audio VOICEVOX (HTTP ${candidateRes.status}).`);
+      }
+      if (!audioRes || !audioRes.ok) {
+        throw new Error('Không tải được audio VOICEVOX từ Web API.');
+      }
+
+      const buf = Buffer.from(await audioRes.arrayBuffer());
+      if (buf.length < 128) {
+        throw new Error('Audio VOICEVOX Web API bị rỗng.');
+      }
+      const ext = payload.wavDownloadUrl ? 'wav' : 'mp3';
+      const rawPath = path.join(tmpDir, `${prefix}_vvweb_${idx}.${ext}`);
+      await fs.promises.writeFile(rawPath, buf);
+      return { filePath: rawPath, rateHandled: false };
+    });
+
+  const partFiles: string[] = [];
+  let rateHandledAll = true;
+  let engineErrMsg = '';
+  let useEngine = true;
+
+  for (let i = 0; i < chunks.length; i++) {
+    let chunkResult: { filePath: string; rateHandled: boolean } | null = null;
+    if (useEngine) {
+      try {
+        chunkResult = await synthChunkViaEngine(chunks[i], i);
+      } catch (err) {
+        engineErrMsg = err instanceof Error ? err.message : String(err);
+        useEngine = false;
+        if (isCustom) {
+          throw new Error(
+            `Không kết nối được VOICEVOX Engine tại ${baseUrl} (${engineErrMsg}). Hãy mở VOICEVOX trước khi tổng hợp.`,
+          );
+        }
+      }
+    }
+    if (!chunkResult) {
+      try {
+        chunkResult = await synthChunkViaPublicWeb(chunks[i], i);
+        rateHandledAll = false;
+      } catch (webErr) {
+        const webMsg = webErr instanceof Error ? webErr.message : String(webErr);
+        throw new Error(
+          `Không thể tạo giọng VOICEVOX (Local ${baseUrl}: ${engineErrMsg || 'offline'}; Public API: ${webMsg}). Hãy mở VOICEVOX Engine tại http://127.0.0.1:50021 hoặc đặt biến VOICEVOX_URL.`,
+        );
+      }
+    }
+    partFiles.push(chunkResult.filePath);
+    if (!chunkResult.rateHandled) rateHandledAll = false;
+  }
+
+  const outMp3 = path.join(tmpDir, `${prefix}_vv_out.mp3`);
+  if (partFiles.length === 1) {
+    await runProcess('ffmpeg', ['-y', '-i', partFiles[0], '-c:a', 'libmp3lame', '-ar', '24000', '-ac', '1', '-b:a', '96k', outMp3]);
+  } else {
+    const concatTxt = path.join(tmpDir, `${prefix}_vv_concat.txt`);
+    await fs.promises.writeFile(
+      concatTxt,
+      partFiles.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'),
+      'utf8',
+    );
+    await runProcess('ffmpeg', [
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      concatTxt,
+      '-c:a',
+      'libmp3lame',
+      '-ar',
+      '24000',
+      '-ac',
+      '1',
+      '-b:a',
+      '96k',
+      outMp3,
+    ]);
+  }
+  return {
+    buffer: await fs.promises.readFile(outMp3),
+    rateHandled: rateHandledAll,
+  };
 }
 
 function cuesToSrt(cues: Array<{ start: number; end: number; text: string }>): string {
@@ -1664,17 +1991,31 @@ async function startServer(): Promise<void> {
       loadedInMemory: [] as string[],
     }));
 
+    const { baseUrl: defaultVoicevoxUrl } = resolveSafeVoicevoxBaseUrl(
+      typeof req.query?.voicevoxUrl === 'string' ? req.query.voicevoxUrl : undefined,
+    );
+    const voicevoxCatalog = await fetchVoicevoxLiveSpeakers(defaultVoicevoxUrl);
+
     res.json({
       ok: true,
       hasGeminiKey: Boolean(geminiKey),
       hasElevenLabsKey: Boolean(elevenLabsKey),
       hasWhisperLocal: true,
+      hasVoicevoxLocal: voicevoxCatalog.online,
+      voicevoxUrl: defaultVoicevoxUrl,
       fasterWhisperAvailable: whisperStatus.fasterWhisperAvailable,
       whisperStatus,
       providers: [
         {
+          id: 'voicevox',
+          name: voicevoxCatalog.online
+            ? 'VOICEVOX Engine (Local · Tiếng Nhật chất lượng cao)'
+            : 'VOICEVOX TTS (voicevox.hiroshiba.jp · Tiếng Nhật)',
+          voices: voicevoxCatalog.voices,
+        },
+        {
           id: 'edge',
-          name: 'Microsoft Edge Neural TTS (Miễn phí · Chất lượng cao)',
+          name: 'Microsoft Edge Neural TTS (Miễn phí · Đa ngôn ngữ)',
           voices: [
             { id: 'en-US-AvaMultilingualNeural', label: 'Ava Multilingual (1 giọng đọc mọi ngôn ngữ · Nữ)', lang: 'multi' },
             { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew Multilingual (1 giọng đọc mọi ngôn ngữ · Nam)', lang: 'multi' },
@@ -1682,6 +2023,8 @@ async function startServer(): Promise<void> {
             { id: 'en-US-BrianMultilingualNeural', label: 'Brian Multilingual (1 giọng đọc mọi ngôn ngữ · Nam)', lang: 'multi' },
             { id: 'fr-FR-VivienneMultilingualNeural', label: 'Vivienne Multilingual (1 giọng Pháp/Anh/Việt/Nhật · Nữ)', lang: 'multi' },
             { id: 'ko-KR-HyunsuMultilingualNeural', label: 'Hyunsu Multilingual (1 giọng Hàn/Anh/Việt · Nam)', lang: 'multi' },
+            { id: 'ja-JP-NanamiNeural', label: 'Nanami (日本語 Nữ)', lang: 'ja-JP' },
+            { id: 'ja-JP-KeitaNeural', label: 'Keita (日本語 Nam)', lang: 'ja-JP' },
             { id: 'en-US-JennyNeural', label: 'Jenny (US Female · Tự nhiên)', lang: 'en-US' },
             { id: 'en-US-GuyNeural', label: 'Guy (US Male · Rõ ràng)', lang: 'en-US' },
             { id: 'en-US-AriaNeural', label: 'Aria (US Female · Biểu cảm)', lang: 'en-US' },
@@ -1689,8 +2032,6 @@ async function startServer(): Promise<void> {
             { id: 'en-AU-NatashaNeural', label: 'Natasha (AU Female)', lang: 'en-AU' },
             { id: 'vi-VN-HoaiMyNeural', label: 'Hoài My (Tiếng Việt Nữ)', lang: 'vi-VN' },
             { id: 'vi-VN-NamMinhNeural', label: 'Nam Minh (Tiếng Việt Nam)', lang: 'vi-VN' },
-            { id: 'ja-JP-NanamiNeural', label: 'Nanami (日本語 Nữ)', lang: 'ja-JP' },
-            { id: 'ja-JP-KeitaNeural', label: 'Keita (日本語 Nam)', lang: 'ja-JP' },
             { id: 'zh-CN-XiaoxiaoNeural', label: 'Xiaoxiao (中文 Nữ)', lang: 'zh-CN' },
             { id: 'zh-CN-YunxiNeural', label: 'Yunxi (中文 Nam)', lang: 'zh-CN' },
             { id: 'ko-KR-SunHiNeural', label: 'SunHi (한국어 Nữ)', lang: 'ko-KR' },
@@ -1699,6 +2040,8 @@ async function startServer(): Promise<void> {
             { id: 'fr-FR-HenriNeural', label: 'Henri (Français Nam)', lang: 'fr-FR' },
             { id: 'es-ES-ElviraNeural', label: 'Elvira (Español Nữ)', lang: 'es-ES' },
             { id: 'es-ES-AlvaroNeural', label: 'Alvaro (Español Nam)', lang: 'es-ES' },
+            { id: 'de-DE-KatjaNeural', label: 'Katja (Deutsch Nữ)', lang: 'de-DE' },
+            { id: 'de-DE-ConradNeural', label: 'Conrad (Deutsch Nam)', lang: 'de-DE' },
           ],
         },
         {
@@ -1712,13 +2055,14 @@ async function startServer(): Promise<void> {
           id: 'google',
           name: 'Google Translate TTS (Miễn phí · Đa ngôn ngữ)',
           voices: [
+            { id: 'ja', label: '日本語 (Google)', lang: 'ja' },
             { id: 'en', label: 'English (Google)', lang: 'en' },
             { id: 'vi', label: 'Tiếng Việt (Google)', lang: 'vi' },
-            { id: 'ja', label: '日本語 (Google)', lang: 'ja' },
             { id: 'zh-CN', label: '中文 (Google)', lang: 'zh-CN' },
             { id: 'ko', label: '한국어 (Google)', lang: 'ko' },
             { id: 'fr', label: 'Français (Google)', lang: 'fr' },
             { id: 'es', label: 'Español (Google)', lang: 'es' },
+            { id: 'de', label: 'Deutsch (Google)', lang: 'de' },
           ],
         },
         {
@@ -1758,6 +2102,7 @@ async function startServer(): Promise<void> {
     await fs.promises.mkdir(tmpDir, { recursive: true });
     try {
       const providerReq = typeof body?.provider === 'string' ? body.provider : 'auto';
+      const voicevoxUrlReq = typeof body?.voicevoxUrl === 'string' ? body.voicevoxUrl.trim() : '';
       const voice = typeof body?.voice === 'string' ? body.voice : 'en-US-JennyNeural';
       const lang = typeof body?.lang === 'string' ? body.lang : 'en';
       const secondaryVoice = typeof body?.secondaryVoice === 'string' ? body.secondaryVoice.trim() : '';
@@ -1884,13 +2229,14 @@ async function startServer(): Promise<void> {
         spanProvider: string,
         spanRate: number,
         tag: string,
-      ): Promise<{ buffer: Buffer; wordBoundaries: EdgeWordBoundary[]; provider: string }> => {
+      ): Promise<{ buffer: Buffer; wordBoundaries: EdgeWordBoundary[]; provider: string; rateHandled?: boolean }> => {
         let buf: Buffer | null = null;
         let wordBoundaries: EdgeWordBoundary[] = [];
         let used = spanProvider;
+        let rateHandled = false;
         const attemptOrder = Array.from(
           new Set(
-            strictProvider && spanProvider !== 'auto'
+            (strictProvider && spanProvider !== 'auto') || spanProvider === 'voicevox'
               ? [spanProvider]
               : spanProvider === 'auto'
                 ? ['edge', 'google', 'streamelements', ...(elevenLabsKey ? ['elevenlabs'] : []), ...(geminiKey ? ['gemini'] : [])]
@@ -1919,7 +2265,20 @@ async function startServer(): Promise<void> {
 
         for (const p of attemptOrder) {
           try {
-            if (p === 'elevenlabs') {
+            if (p === 'voicevox') {
+              const vvOut = await synthesizeVoicevoxTtsBuffer(
+                spanText,
+                safeSpanVoice || voice || '3',
+                spanRate,
+                tmpDir,
+                tag,
+                voicevoxUrlReq,
+              );
+              buf = vvOut.buffer;
+              rateHandled = vvOut.rateHandled;
+              used = 'voicevox';
+              break;
+            } else if (p === 'elevenlabs') {
               if (!elevenLabsKey) continue;
               buf = await synthesizeElevenLabsTtsBuffer(spanText, safeSpanVoice || voice, elevenLabsKey);
               used = 'elevenlabs';
@@ -1953,6 +2312,7 @@ async function startServer(): Promise<void> {
               }
               buf = edgeOut.buffer;
               wordBoundaries = edgeOut.wordBoundaries;
+              rateHandled = true;
               used = 'edge';
               break;
             } else if (p === 'google') {
@@ -1963,7 +2323,7 @@ async function startServer(): Promise<void> {
               }
               break;
             } else if (p === 'streamelements') {
-              // StreamElements only supports English & Japanese Polly voices; skip for vi/zh/ko/fr/es so it never misreads them
+              // StreamElements only supports English & Japanese Polly voices; skip for vi/zh/ko/fr/es/de so it never misreads them
               if (langCode !== 'en' && langCode !== 'ja') continue;
               const seVoice =
                 langCode === 'ja'
@@ -1999,7 +2359,7 @@ async function startServer(): Promise<void> {
           );
         }
         providersUsedSet.add(used);
-        return { buffer: buf, wordBoundaries, provider: used };
+        return { buffer: buf, wordBoundaries, provider: used, rateHandled };
       };
 
       for (let i = 0; i < rawSegments.length; i++) {
@@ -2118,7 +2478,8 @@ async function startServer(): Promise<void> {
           const spanNormPath = path.join(tmpDir, `seg_norm_${i}_${sIdx}.wav`);
           await fs.promises.writeFile(spanRawPath, synth.buffer);
           const safeAtempo = Number(Math.max(0.5, Math.min(2.0, segRate)).toFixed(3));
-          const applyAtempo = synth.provider !== 'edge' && Math.abs(safeAtempo - 1) >= 0.02;
+          const applyAtempo =
+            synth.provider !== 'edge' && !synth.rateHandled && Math.abs(safeAtempo - 1) >= 0.02;
           await runProcess('ffmpeg', [
             '-y',
             '-i',
@@ -3535,6 +3896,84 @@ Return ONLY valid JSON with keys:
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Lỗi AI tạo bài đọc.',
+      });
+    }
+  });
+
+  // ── Documentary Studio Routes ──────────────────────────────────────────────
+  app.post('/api/documentary/resolve-assets', express.json({ limit: '4mb' }), async (req, res) => {
+    try {
+      const queries = Array.isArray(req.body?.queries) ? req.body.queries : [];
+      const result = await resolveDocumentaryAssetsOnServer(queries);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi tìm kiếm ảnh tư liệu.',
+      });
+    }
+  });
+
+  app.post('/api/documentary/upload-asset', express.raw({ type: () => true, limit: '125mb' }), async (req, res) => {
+    try {
+      const ctype = String(req.headers['content-type'] || '').toLowerCase();
+      if (ctype.includes('application/json')) {
+        const rawText = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '{}');
+        const parsed = JSON.parse(rawText) as { fileName?: string; dataUrl?: string };
+        const fileName = typeof parsed?.fileName === 'string' ? parsed.fileName : 'upload.png';
+        const dataUrl = typeof parsed?.dataUrl === 'string' ? parsed.dataUrl : '';
+        const asset = await saveUploadedDocumentaryAsset(fileName, dataUrl);
+        res.json({ ok: true, asset });
+        return;
+      }
+      const headerName = req.headers['x-file-name'];
+      const decodedName = typeof headerName === 'string' ? decodeURIComponent(headerName) : 'upload.bin';
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      const asset = await saveUploadedDocumentaryBinaryAsset(decodedName, ctype, buf);
+      res.json({ ok: true, asset });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không tải ảnh hoặc video lên được.',
+      });
+    }
+  });
+
+  app.get('/api/documentary/asset/:fileName', async (req, res) => {
+    const filePath = resolveDocumentaryAssetFile(req.params.fileName);
+    if (!filePath) {
+      res.status(400).json({ error: 'Tên file không hợp lệ.' });
+      return;
+    }
+    try {
+      await fs.promises.access(filePath);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.sendFile(filePath);
+    } catch {
+      res.status(404).json({ error: 'Không tìm thấy tài nguyên.' });
+    }
+  });
+
+  app.post('/api/documentary/concat-audio', express.json({ limit: '120mb' }), async (req, res) => {
+    try {
+      const segments = Array.isArray(req.body?.segments) ? req.body.segments : [];
+      const merged = await concatDocumentaryAudioSegments(segments);
+      res.json({ ok: true, ...merged });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi FFmpeg ghép track âm thanh.',
+      });
+    }
+  });
+
+  app.post('/api/documentary/verify-output', express.json({ limit: '256kb' }), async (req, res) => {
+    try {
+      const relativePath = typeof req.body?.relativePath === 'string' ? req.body.relativePath : '';
+      const verified = await verifyDocumentaryOutputFile(relativePath);
+      res.json({ ok: true, ...verified });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        verified: false,
+        error: err instanceof Error ? err.message : 'Xác minh MP4 thất bại.',
       });
     }
   });

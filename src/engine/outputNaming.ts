@@ -5,6 +5,7 @@ export const TAB_OUTPUT_SUBFOLDERS = {
   karaoke: 'Edu Karaoke',
   reading: 'Reading Along',
   batch: 'Batch',
+  documentary: 'Documentary Studio',
 } as const;
 
 const SOURCE_TAB_TO_SUBFOLDER: Record<string, string> = {
@@ -17,6 +18,7 @@ const SOURCE_TAB_TO_SUBFOLDER: Record<string, string> = {
   'Reading Along': TAB_OUTPUT_SUBFOLDERS.reading,
   Batch: TAB_OUTPUT_SUBFOLDERS.batch,
   'Batch Queue': TAB_OUTPUT_SUBFOLDERS.batch,
+  'Documentary Studio': TAB_OUTPUT_SUBFOLDERS.documentary,
 };
 
 /**

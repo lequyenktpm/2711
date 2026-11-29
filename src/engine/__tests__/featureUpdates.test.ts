@@ -1820,6 +1820,7 @@ Answer: C`,
   });
 
   const parsed = parseEnglishReelsAiJson(pastedN1Json);
+  assert.ok(parsed);
   assert.equal(parsed.cards.length, 3);
   assert.equal(parsed.cards[1].translation, undefined, 'Quiz translation should be stripped');
 

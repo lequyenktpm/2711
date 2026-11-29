@@ -1,0 +1,808 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { buildApiKeyHeaders, loadClientApiKeys } from '../utils/apiKeysStore';
+import {
+  DocumentaryAspectRatio,
+  DocumentaryAsset,
+  DocumentaryScene,
+  DocumentaryStoryboard,
+  recalculateDocumentaryTiming,
+  validateDocumentaryStoryboard,
+} from './documentarySchema';
+import {
+  DocumentarySceneSvg,
+  getArchivalPhotoFrameRect,
+  getDocumentaryDimensions,
+} from '../components/documentary/DocumentarySvgTemplates';
+import { cleanOutputTitleStem } from './outputNaming';
+
+export type DocumentaryPipelineStage =
+  | 'idle'
+  | 'scripting'
+  | 'assets'
+  | 'tts'
+  | 'rendering'
+  | 'verifying'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface DocumentaryPipelineProgress {
+  stage: DocumentaryPipelineStage;
+  progress: number; // 0..1 overall
+  stageLabel: string;
+}
+
+export interface DocumentaryExportResult {
+  fileName: string;
+  relativePath: string;
+  savedPath: string;
+  bytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  verified: boolean;
+}
+
+export class DocumentaryAbortError extends Error {
+  constructor(message = 'Đã hủy quá trình tạo video.') {
+    super(message);
+    this.name = 'DocumentaryAbortError';
+  }
+}
+
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DocumentaryAbortError();
+  }
+}
+
+export function base64ToFile(base64: string, fileName: string, mimeType = 'audio/mpeg'): File {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new File([bytes], fileName, { type: mimeType });
+}
+
+export function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Không đọc được tệp ảnh.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read blob as data URL'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function preloadImageAsDataUrl(url: string, signal?: AbortSignal): Promise<string | undefined> {
+  const clean = String(url || '').trim();
+  if (!clean) return undefined;
+  if (clean.startsWith('data:')) return clean;
+  try {
+    const res = await fetch(clean, { signal, credentials: 'same-origin' });
+    if (!res.ok) return undefined;
+    const blob = await res.blob();
+    return await blobToDataUrl(blob);
+  } catch (err) {
+    if (signal?.aborted) throw new DocumentaryAbortError();
+    return undefined;
+  }
+}
+
+async function preloadVideoHandle(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ video: HTMLVideoElement; objectUrl: string } | undefined> {
+  const clean = String(url || '').trim();
+  if (!clean) return undefined;
+  try {
+    const res = await fetch(clean, { signal, credentials: 'same-origin' });
+    if (!res.ok) return undefined;
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.src = objectUrl;
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        video.removeEventListener('loadeddata', onLoad);
+        video.removeEventListener('error', onErr);
+      };
+      const onLoad = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error('Video load error'));
+      };
+      video.addEventListener('loadeddata', onLoad);
+      video.addEventListener('error', onErr);
+      setTimeout(() => {
+        cleanup();
+        resolve();
+      }, 6000);
+    });
+    return { video, objectUrl };
+  } catch (err) {
+    if (signal?.aborted) throw new DocumentaryAbortError();
+    return undefined;
+  }
+}
+
+async function seekVideoToTime(video: HTMLVideoElement, targetSec: number): Promise<void> {
+  const dur = Number.isFinite(video.duration) && video.duration > 0.1 ? video.duration : 1;
+  const wrapped = Math.max(0, Math.min(dur - 0.03, targetSec % dur));
+  if (Math.abs(video.currentTime - wrapped) < 0.012) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      video.removeEventListener('seeked', finish);
+      resolve();
+    };
+    video.addEventListener('seeked', finish);
+    try {
+      video.currentTime = wrapped;
+    } catch {
+      finish();
+    }
+    setTimeout(finish, 450);
+  });
+}
+
+function drawCoverVideoFrame(
+  ctx: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+): void {
+  const vw = video.videoWidth || 1280;
+  const vh = video.videoHeight || 720;
+  const srcRatio = vw / vh;
+  const dstRatio = dw / dh;
+  let sx = 0;
+  let sy = 0;
+  let sw = vw;
+  let sh = vh;
+  if (srcRatio > dstRatio) {
+    sw = vh * dstRatio;
+    sx = (vw - sw) / 2;
+  } else {
+    sh = vw / dstRatio;
+    sy = (vh - sh) / 2;
+  }
+  ctx.drawImage(video, sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+export async function resolveDocumentaryAssetsApi(
+  scenes: DocumentaryScene[],
+  signal?: AbortSignal,
+): Promise<{
+  assetsBySceneId: Record<string, string>;
+  assets: DocumentaryAsset[];
+}> {
+  checkAborted(signal);
+  const queries = scenes
+    .filter((s) => s.templateId === 'archival-photo' || s.templateId === 'document-zoom')
+    .filter((s) => !s.archivalPhotoData?.imageUrl && !s.documentZoomData?.imageUrl)
+    .map((s) => ({
+      sceneId: s.id,
+      query: s.archivalPhotoData?.imageQuery || s.visualBrief || s.title,
+      title: s.title,
+      yearLabel: s.archivalPhotoData?.yearLabel || s.documentZoomData?.dateLabel || '',
+    }));
+
+  if (queries.length === 0) {
+    return { assetsBySceneId: {}, assets: [] };
+  }
+
+  const res = await fetch('/api/documentary/resolve-assets', {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ queries }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    assetsBySceneId?: Record<string, string>;
+    assets?: DocumentaryAsset[];
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Lỗi tìm kiếm tài nguyên ảnh (HTTP ${res.status}).`);
+  }
+  return {
+    assetsBySceneId: data.assetsBySceneId || {},
+    assets: Array.isArray(data.assets) ? data.assets : [],
+  };
+}
+
+export async function uploadDocumentaryAssetApi(
+  file: File,
+  signal?: AbortSignal,
+): Promise<DocumentaryAsset> {
+  checkAborted(signal);
+  const res = await fetch('/api/documentary/upload-asset', {
+    method: 'POST',
+    signal,
+    headers: {
+      'Content-Type': file.type || 'application/octet-stream',
+      'x-file-name': encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    asset?: DocumentaryAsset;
+    error?: string;
+  };
+  if (!res.ok || !data.asset) {
+    throw new Error(data.error || `Lỗi tải ảnh/video lên (HTTP ${res.status}).`);
+  }
+  return data.asset;
+}
+
+export async function synthesizeSingleSceneTtsApi(
+  params: {
+    text: string;
+    voice: string;
+    provider?: string;
+    rate?: number;
+    lang?: string;
+    voicevoxUrl?: string;
+  },
+  signal?: AbortSignal,
+): Promise<{ audioBase64: string; mimeType: string; durationSec: number }> {
+  checkAborted(signal);
+  const keys = loadClientApiKeys();
+  const res = await fetch('/api/tts/synthesize', {
+    method: 'POST',
+    signal,
+    headers: buildApiKeyHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      text: params.text,
+      provider: params.provider || 'edge',
+      voice: params.voice,
+      lang: params.lang || 'ja',
+      rate: typeof params.rate === 'number' ? params.rate : 1.0,
+      pauseSeconds: 0.25,
+      ...(params.voicevoxUrl ? { voicevoxUrl: params.voicevoxUrl } : {}),
+      ...(keys.elevenlabsApiKey ? { elevenLabsApiKey: keys.elevenlabsApiKey } : {}),
+      ...(keys.geminiApiKey ? { geminiApiKey: keys.geminiApiKey } : {}),
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    audioBase64?: string;
+    mimeType?: string;
+    durationSec?: number;
+    error?: string;
+  };
+  if (!res.ok || !data.audioBase64) {
+    throw new Error(data.error || `Lỗi tạo giọng đọc TTS (HTTP ${res.status}).`);
+  }
+  const dur =
+    typeof data.durationSec === 'number' && data.durationSec > 0.2
+      ? data.durationSec
+      : 4.5;
+  return {
+    audioBase64: data.audioBase64,
+    mimeType: data.mimeType || 'audio/mpeg',
+    durationSec: Number(dur.toFixed(2)),
+  };
+}
+
+export async function concatDocumentaryAudiosApi(
+  segments: Array<{ sceneId: string; audioBase64: string; mimeType?: string }>,
+  signal?: AbortSignal,
+): Promise<{
+  audioBase64: string;
+  mimeType: string;
+  totalDurationSec: number;
+  sceneDurations: number[];
+}> {
+  checkAborted(signal);
+  const res = await fetch('/api/documentary/concat-audio', {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ segments }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    audioBase64?: string;
+    mimeType?: string;
+    totalDurationSec?: number;
+    sceneDurations?: number[];
+    error?: string;
+  };
+  if (!res.ok || !data.audioBase64) {
+    throw new Error(data.error || `Lỗi ghép âm thanh các cảnh (HTTP ${res.status}).`);
+  }
+  return {
+    audioBase64: data.audioBase64,
+    mimeType: data.mimeType || 'audio/mpeg',
+    totalDurationSec: Number((data.totalDurationSec || 0).toFixed(2)),
+    sceneDurations: Array.isArray(data.sceneDurations) ? data.sceneDurations : [],
+  };
+}
+
+export async function synthesizeAllDocumentaryScenesTts(
+  storyboard: DocumentaryStoryboard,
+  ttsOpts: { voice: string; provider: string; rate: number; voicevoxUrl?: string },
+  onProgress: (doneCount: number, totalCount: number, label: string) => void,
+  signal?: AbortSignal,
+): Promise<{
+  storyboard: DocumentaryStoryboard;
+  masterAudioBase64: string;
+  masterAudioMimeType: string;
+}> {
+  const scenes = [...storyboard.scenes];
+  const segments: Array<{ sceneId: string; audioBase64: string; mimeType: string }> = [];
+
+  for (let i = 0; i < scenes.length; i++) {
+    checkAborted(signal);
+    const sc = scenes[i];
+    onProgress(
+      i,
+      scenes.length,
+      `Đang đọc TTS cảnh ${i + 1}/${scenes.length}: ${sc.title}...`,
+    );
+    const ttsRes = await synthesizeSingleSceneTtsApi(
+      {
+        text: sc.narration,
+        voice: ttsOpts.voice,
+        provider: ttsOpts.provider,
+        rate: ttsOpts.rate,
+        lang: storyboard.language,
+        voicevoxUrl: ttsOpts.voicevoxUrl,
+      },
+      signal,
+    );
+    scenes[i] = {
+      ...sc,
+      audioBase64: ttsRes.audioBase64,
+      audioMimeType: ttsRes.mimeType,
+      actualAudioDurationSec: ttsRes.durationSec,
+    };
+    segments.push({
+      sceneId: sc.id,
+      audioBase64: ttsRes.audioBase64,
+      mimeType: ttsRes.mimeType,
+    });
+  }
+
+  checkAborted(signal);
+  onProgress(scenes.length, scenes.length, 'Đang ghép audio & đo thời lượng thực từng cảnh...');
+  const merged = await concatDocumentaryAudiosApi(segments, signal);
+
+  const syncedScenes = scenes.map((sc, idx) => {
+    const probedDur = merged.sceneDurations[idx];
+    return {
+      ...sc,
+      actualAudioDurationSec:
+        typeof probedDur === 'number' && probedDur > 0.25
+          ? Number(probedDur.toFixed(2))
+          : sc.actualAudioDurationSec,
+    };
+  });
+  const timed = recalculateDocumentaryTiming(syncedScenes, storyboard.language);
+
+  return {
+    storyboard: {
+      ...storyboard,
+      totalDurationSec: timed.totalDurationSec,
+      scenes: timed.scenes,
+    },
+    masterAudioBase64: merged.audioBase64,
+    masterAudioMimeType: merged.mimeType,
+  };
+}
+
+function renderSvgMarkupToCanvas(
+  svgMarkup: string,
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  opacity: number,
+  preserveBackdrop = false,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        ctx.save();
+        if (!preserveBackdrop) {
+          ctx.fillStyle = '#0B0E14';
+          ctx.fillRect(0, 0, width, height);
+        }
+        ctx.globalAlpha = opacity;
+        ctx.drawImage(img, 0, 0, width, height);
+        ctx.restore();
+        URL.revokeObjectURL(url);
+        resolve();
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Không thể raster hóa khung hình SVG sang Canvas.'));
+    };
+    img.src = url;
+  });
+}
+
+function resolveExportSize(
+  aspectRatio: DocumentaryAspectRatio,
+  resolution: '720p' | '1080p',
+): { width: number; height: number } {
+  if (aspectRatio === '9:16') {
+    return resolution === '1080p'
+      ? { width: 1080, height: 1920 }
+      : { width: 720, height: 1280 };
+  }
+  return resolution === '1080p'
+    ? { width: 1920, height: 1080 }
+    : { width: 1280, height: 720 };
+}
+
+export async function renderAndVerifyDocumentaryMp4(params: {
+  storyboard: DocumentaryStoryboard;
+  aspectRatio: DocumentaryAspectRatio;
+  resolution: '720p' | '1080p';
+  fps: number;
+  resolvedAssetsBySceneId: Record<string, string>;
+  audioFile: File | null;
+  showNarrationCaption?: boolean;
+  onProgress: (info: { stage: 'rendering' | 'verifying'; progress: number; stageLabel: string }) => void;
+  signal?: AbortSignal;
+}): Promise<DocumentaryExportResult> {
+  const {
+    storyboard,
+    aspectRatio,
+    resolution,
+    fps,
+    resolvedAssetsBySceneId,
+    audioFile,
+    showNarrationCaption = true,
+    onProgress,
+    signal,
+  } = params;
+
+  checkAborted(signal);
+  const { width, height } = resolveExportSize(aspectRatio, resolution);
+  const stageDims = getDocumentaryDimensions(aspectRatio);
+
+  onProgress({
+    stage: 'rendering',
+    progress: 0.02,
+    stageLabel: 'Đang nạp ảnh & video tư liệu vào bộ nhớ render...',
+  });
+
+  // Preload all scene images as inlined data: URLs and scene videos into seekable HTMLVideoElements
+  const inlinedDataUrls: Record<string, string> = {};
+  const videoHandles: Record<string, { video: HTMLVideoElement; objectUrl: string }> = {};
+  const archivalCutout = getArchivalPhotoFrameRect(aspectRatio);
+  const scaleX = width / stageDims.width;
+  const scaleY = height / stageDims.height;
+
+  for (const sc of storyboard.scenes) {
+    checkAborted(signal);
+    const rawUrl =
+      resolvedAssetsBySceneId[sc.id] ||
+      sc.archivalPhotoData?.imageUrl ||
+      sc.documentZoomData?.imageUrl;
+    if (rawUrl) {
+      const dataUrl = await preloadImageAsDataUrl(rawUrl, signal);
+      if (dataUrl) inlinedDataUrls[sc.id] = dataUrl;
+    }
+    if (sc.videoUrl) {
+      const handle = await preloadVideoHandle(sc.videoUrl, signal);
+      if (handle) videoHandles[sc.id] = handle;
+    }
+  }
+
+  // Start Server FFmpeg Render Job
+  const startRes = await fetch('/api/render/start', {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fps, crf: 21 }),
+  });
+  const startJson = (await startRes.json().catch(() => ({}))) as {
+    jobId?: string;
+    error?: string;
+  };
+  if (!startRes.ok || !startJson.jobId) {
+    throw new Error(startJson.error || 'Không khởi tạo được job render FFmpeg.');
+  }
+  const jobId = startJson.jobId;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Không khởi tạo được Canvas 2D để render khung hình.');
+  }
+
+  try {
+    // Upload audio if available
+    if (audioFile) {
+      checkAborted(signal);
+      onProgress({
+        stage: 'rendering',
+        progress: 0.06,
+        stageLabel: 'Đang nạp track giọng đọc vào FFmpeg...',
+      });
+      const extMatch = audioFile.name.match(/\.[a-z0-9]+$/i);
+      const audioBuf = new Uint8Array(await audioFile.arrayBuffer());
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      for (let off = 0; off < audioBuf.byteLength; off += CHUNK_SIZE) {
+        checkAborted(signal);
+        const slice = audioBuf.subarray(off, Math.min(audioBuf.byteLength, off + CHUNK_SIZE));
+        const upRes = await fetch(
+          `/api/render/${jobId}/audio${off > 0 ? '?append=1' : ''}`,
+          {
+            method: 'POST',
+            signal,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Audio-Ext': extMatch ? extMatch[0] : '.mp3',
+            },
+            body: slice,
+          },
+        );
+        if (!upRes.ok) {
+          throw new Error(`Không tải lên được âm thanh (HTTP ${upRes.status}).`);
+        }
+      }
+    }
+
+    // Build exact frame schedule matching DocumentaryComposition
+    const sceneSchedule = storyboard.scenes.map((scene) => ({
+      scene,
+      durationFrames: Math.max(15, Math.round(scene.durationSec * fps)),
+    }));
+    const totalFrames = sceneSchedule.reduce((acc, s) => acc + s.durationFrames, 0);
+
+    const BATCH_MAX_BYTES = 5 * 1024 * 1024;
+    let batchChunks: BlobPart[] = [];
+    let batchBytes = 0;
+
+    const flushBatch = async () => {
+      if (batchChunks.length === 0) return;
+      const body = new Blob(batchChunks, { type: 'application/octet-stream' });
+      batchChunks = [];
+      batchBytes = 0;
+      const res = await fetch(`/api/render/${jobId}/frames`, {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body,
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || `Lỗi gửi khung hình FFmpeg (HTTP ${res.status}).`);
+      }
+    };
+
+    let globalFrame = 0;
+    for (const item of sceneSchedule) {
+      const { scene, durationFrames } = item;
+      const fadeFrames = Math.min(10, Math.floor(durationFrames / 5));
+
+      for (let localFrame = 0; localFrame < durationFrames; localFrame++) {
+        checkAborted(signal);
+
+        let opacity = 1;
+        if (fadeFrames > 1) {
+          if (localFrame < fadeFrames) {
+            opacity = 0.25 + (0.75 * localFrame) / fadeFrames;
+          } else if (localFrame > durationFrames - fadeFrames) {
+            const rem = durationFrames - localFrame;
+            opacity = 0.25 + (0.75 * Math.max(0, rem)) / fadeFrames;
+          }
+        }
+
+        const vHandle = videoHandles[scene.id];
+        const hasVideoBackdrop = Boolean(vHandle);
+
+        const svgMarkup = renderToStaticMarkup(
+          React.createElement(DocumentarySceneSvg, {
+            scene,
+            localFrame,
+            durationFrames,
+            fps,
+            aspectRatio,
+            resolvedImageUrl: inlinedDataUrls[scene.id],
+            hasVideoBackdrop,
+            showNarrationCaption,
+          }),
+        );
+
+        // Ensure SVG root declares explicit pixel dimensions matching target canvas
+        const sizedSvg = svgMarkup.replace(
+          /^<svg([^>]*)width="100%"\s+height="100%"/,
+          `<svg$1width="${stageDims.width}" height="${stageDims.height}"`,
+        );
+
+        if (vHandle) {
+          await seekVideoToTime(vHandle.video, localFrame / fps);
+          ctx.save();
+          ctx.fillStyle = '#0B0E14';
+          ctx.fillRect(0, 0, width, height);
+          ctx.globalAlpha = opacity;
+          if (scene.templateId === 'archival-photo') {
+            drawCoverVideoFrame(
+              ctx,
+              vHandle.video,
+              archivalCutout.padX * scaleX,
+              archivalCutout.frameY * scaleY,
+              archivalCutout.frameW * scaleX,
+              archivalCutout.frameH * scaleY,
+            );
+          } else {
+            drawCoverVideoFrame(ctx, vHandle.video, 0, 0, width, height);
+          }
+          ctx.restore();
+          await renderSvgMarkupToCanvas(sizedSvg, ctx, width, height, opacity, true);
+        } else {
+          await renderSvgMarkupToCanvas(sizedSvg, ctx, width, height, opacity, false);
+        }
+
+        const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error('Canvas toBlob JPEG failed'))),
+            'image/jpeg',
+            0.9,
+          );
+        });
+
+        batchChunks.push(jpegBlob);
+        batchBytes += jpegBlob.size;
+
+        if (batchChunks.length >= 16 || batchBytes >= BATCH_MAX_BYTES) {
+          await flushBatch();
+        }
+
+        globalFrame += 1;
+        if (globalFrame % 6 === 0 || globalFrame === totalFrames) {
+          const frac = globalFrame / totalFrames;
+          onProgress({
+            stage: 'rendering',
+            progress: 0.08 + frac * 0.78,
+            stageLabel: `Đang render cảnh ${scene.index + 1}/${sceneSchedule.length} · Khung ${globalFrame}/${totalFrames} (${Math.round(frac * 100)}%)`,
+          });
+        }
+      }
+    }
+
+    await flushBatch();
+    checkAborted(signal);
+
+    onProgress({
+      stage: 'rendering',
+      progress: 0.9,
+      stageLabel: 'FFmpeg đang mã hóa H.264 + AAC MP4...',
+    });
+
+    const cleanStem = cleanOutputTitleStem(storyboard.title, 'Documentary Video');
+    const companionScript = storyboard.scenes
+      .map(
+        (s, idx) =>
+          `[${idx + 1}] ${s.startSec.toFixed(1)}s - ${s.endSec.toFixed(1)}s (${s.templateId}) · ${s.title}\n${s.narration}`,
+      )
+      .join('\n\n');
+
+    const finishRes = await fetch(`/api/render/${jobId}/finish`, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: cleanStem,
+        saveToDisk: true,
+        sourceTab: 'Documentary Studio',
+        companionText: `${storyboard.title}\n${storyboard.subtitle}\n\n${companionScript}`,
+      }),
+    });
+    const finishJson = (await finishRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      savedPath?: string;
+      relativePath?: string;
+      bytes?: number;
+      error?: string;
+    };
+    if (!finishRes.ok || !finishJson.ok || !finishJson.relativePath) {
+      throw new Error(finishJson.error || `FFmpeg không xuất được MP4 (HTTP ${finishRes.status}).`);
+    }
+
+    onProgress({
+      stage: 'verifying',
+      progress: 0.96,
+      stageLabel: 'Đang xác minh file MP4 bằng FFprobe trên server...',
+    });
+
+    const verifyRes = await fetch('/api/documentary/verify-output', {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relativePath: finishJson.relativePath }),
+    });
+    const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      verified?: boolean;
+      bytes?: number;
+      durationSec?: number;
+      width?: number;
+      height?: number;
+      hasAudio?: boolean;
+      error?: string;
+    };
+    if (!verifyRes.ok || !verifyJson.verified) {
+      throw new Error(verifyJson.error || 'Xác minh MP4 thất bại: tệp đầu ra không hợp lệ.');
+    }
+
+    onProgress({
+      stage: 'verifying',
+      progress: 1,
+      stageLabel: 'Đã xác minh MP4 hoàn chỉnh!',
+    });
+
+    const fileName = finishJson.relativePath.split('/').pop() || `${cleanStem}.mp4`;
+    return {
+      fileName,
+      relativePath: finishJson.relativePath,
+      savedPath: finishJson.savedPath || finishJson.relativePath,
+      bytes: verifyJson.bytes || finishJson.bytes || 0,
+      durationSec: verifyJson.durationSec || storyboard.totalDurationSec,
+      width: verifyJson.width || width,
+      height: verifyJson.height || height,
+      fps,
+      hasAudio: Boolean(verifyJson.hasAudio ?? audioFile),
+      verified: true,
+    };
+  } catch (err) {
+    void fetch(`/api/render/${jobId}`, { method: 'DELETE' }).catch(() => undefined);
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw new DocumentaryAbortError();
+    }
+    throw err;
+  } finally {
+    for (const h of Object.values(videoHandles)) {
+      try {
+        h.video.pause();
+        h.video.removeAttribute('src');
+        URL.revokeObjectURL(h.objectUrl);
+      } catch {
+        // ignore
+      }
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}

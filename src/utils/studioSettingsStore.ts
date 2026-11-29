@@ -69,7 +69,7 @@ export interface PersistedReelsModeSettings {
 }
 
 export interface PersistedStudioSettings {
-  activeTab?: 'studio' | 'reels' | 'edu-studio';
+  activeTab?: 'studio' | 'reels' | 'edu-studio' | 'documentary';
   updatedAt?: number;
   studio?: {
     aspectRatio?: ExportAspectRatioId;

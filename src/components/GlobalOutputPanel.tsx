@@ -38,6 +38,7 @@ const SOURCE_TAB_BADGE_MAP: Record<string, string> = {
   'Edu Merge': 'bg-emerald-100 text-emerald-800 border-emerald-200',
   'Edu Karaoke': 'bg-amber-100 text-amber-800 border-amber-200',
   'Reading Along': 'bg-sky-100 text-sky-800 border-sky-200',
+  'Documentary Studio': 'bg-amber-100 text-amber-900 border-amber-300',
 };
 
 export const GlobalOutputPanel: React.FC<GlobalOutputPanelProps> = ({ activeTab }) => {

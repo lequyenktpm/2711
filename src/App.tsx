@@ -18,6 +18,7 @@ import { CartoonAnimationStudioModal } from './components/CartoonAnimationStudio
 import { ComponentDatabaseModal } from './components/ComponentDatabaseModal';
 import { EducationalStudioTab } from './components/EducationalStudioTab';
 import { EnglishReelsTab } from './components/EnglishReelsTab';
+import { DocumentaryStudioTab } from './components/DocumentaryStudioTab';
 import { GlobalOutputPanel, emitOutputUpdated } from './components/GlobalOutputPanel';
 import { StageOverlayZone } from './components/InlinePreviewElementEditor';
 import { StagePreview } from './components/StagePreview';
@@ -127,7 +128,7 @@ import {
 
 export default function App() {
   const [initialSavedSettings] = useState<PersistedStudioSettings>(() => loadPersistedSettings());
-  const [activeTab, setActiveTab] = useState<'studio' | 'reels' | 'edu-studio'>(
+  const [activeTab, setActiveTab] = useState<'studio' | 'reels' | 'edu-studio' | 'documentary'>(
     () => initialSavedSettings.activeTab || 'studio',
   );
   const [isConfirmingReset, setIsConfirmingReset] = useState(false);
@@ -1551,6 +1552,22 @@ export default function App() {
               />
               <span>Hậu Kỳ &amp; File Xuất</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('documentary')}
+              data-testid="nav-tab-documentary"
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 text-[11px] sm:text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 ${
+                activeTab === 'documentary'
+                  ? 'bg-white text-amber-800 shadow-xs ring-1 ring-slate-200'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+              }`}
+            >
+              <Clapperboard
+                className={`w-3.5 h-3.5 ${activeTab === 'documentary' ? 'text-amber-600' : 'text-slate-400'}`}
+              />
+              <span>Documentary Studio</span>
+            </button>
           </nav>
 
           {/* Desktop Right Utility Group (Ordered by frequency & visual priority) */}
@@ -1759,6 +1776,10 @@ export default function App() {
             setActiveTab('studio');
           }}
         />
+      </main>
+
+      <main className={activeTab === 'documentary' ? 'flex-1 w-full' : 'hidden'}>
+        <DocumentaryStudioTab />
       </main>
 
       {/* Main Automated AI-First Workspace */}
