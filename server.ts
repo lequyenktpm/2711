@@ -53,6 +53,11 @@ import {
   saveUploadedDocumentaryBinaryAsset,
   verifyDocumentaryOutputFile,
 } from './src/server/documentaryHelpers.ts';
+import {
+  VOICEVOX_DEFAULT_VOICES,
+  ensureVoiceGenderLabel,
+  formatVoicevoxVoiceLabel,
+} from './src/engine/voicevoxHelper.ts';
 
 const PERSISTED_API_KEYS_FILE = path.resolve('.studio-tmp', 'api-keys.json');
 const PERSISTED_USER_SETTINGS_FILE = path.resolve('.studio-tmp', 'user-settings.json');
@@ -1048,21 +1053,6 @@ async function synthesizeGeminiTtsMp3(
   return fs.promises.readFile(mp3Path);
 }
 
-const VOICEVOX_DEFAULT_VOICES: Array<{ id: string; label: string; lang: string }> = [
-  { id: '3', label: 'ずんだもん (ノーマル · ID 3)', lang: 'ja-JP' },
-  { id: '1', label: 'ずんだもん (あまあま · ID 1)', lang: 'ja-JP' },
-  { id: '2', label: '四国めたん (ノーマル · ID 2)', lang: 'ja-JP' },
-  { id: '0', label: '四国めたん (あまあま · ID 0)', lang: 'ja-JP' },
-  { id: '8', label: '春日部つむぎ (ノーマル · ID 8)', lang: 'ja-JP' },
-  { id: '10', label: '雨晴はう (ノーマル · ID 10)', lang: 'ja-JP' },
-  { id: '9', label: '波音リツ (ノーマル · ID 9)', lang: 'ja-JP' },
-  { id: '11', label: '玄野武宏 (ノーマル · ID 11)', lang: 'ja-JP' },
-  { id: '13', label: '青山龍星 (ノーマル · ID 13)', lang: 'ja-JP' },
-  { id: '14', label: '冥鳴ひまり (ノーマル · ID 14)', lang: 'ja-JP' },
-  { id: '20', label: 'もち子さん (ノーマル · ID 20)', lang: 'ja-JP' },
-  { id: '23', label: 'WhiteCUL (ノーマル · ID 23)', lang: 'ja-JP' },
-];
-
 function resolveSafeVoicevoxBaseUrl(rawUrl?: string): { baseUrl: string; isCustom: boolean } {
   const envDefault = String(process.env.VOICEVOX_URL || 'http://127.0.0.1:50021').trim();
   const candidate = String(rawUrl || '').trim();
@@ -1116,7 +1106,7 @@ async function fetchVoicevoxLiveSpeakers(
           const styleName = String(st?.name || 'ノーマル').trim();
           parsed.push({
             id: String(st.id),
-            label: `${charName} (${styleName} · ID ${st.id})`,
+            label: formatVoicevoxVoiceLabel(charName, styleName, st.id),
             lang: 'ja-JP',
           });
         }
@@ -1973,11 +1963,16 @@ async function startServer(): Promise<void> {
             voices?: Array<{ voice_id?: string; name?: string; labels?: Record<string, string> }>;
           };
           if (Array.isArray(elJson.voices) && elJson.voices.length > 0) {
-            elevenLabsVoices = elJson.voices.slice(0, 20).map((v) => ({
-              id: String(v.voice_id || ''),
-              label: `${v.name || 'Voice'}${v.labels?.accent ? ` (${v.labels.accent})` : ''}`,
-              lang: 'multi',
-            }));
+            elevenLabsVoices = elJson.voices.slice(0, 20).map((v) => {
+              const g = String(v.labels?.gender || '').toLowerCase();
+              const hint = g === 'female' ? 'female' : g === 'male' ? 'male' : undefined;
+              const rawLabel = `${v.name || 'Voice'}${v.labels?.accent ? ` (${v.labels.accent})` : ''}`;
+              return {
+                id: String(v.voice_id || ''),
+                label: ensureVoiceGenderLabel(rawLabel, hint),
+                lang: 'multi',
+              };
+            });
           }
         }
       } catch {
@@ -2010,38 +2005,38 @@ async function startServer(): Promise<void> {
           id: 'voicevox',
           name: voicevoxCatalog.online
             ? 'VOICEVOX Engine (Local · Tiếng Nhật chất lượng cao)'
-            : 'VOICEVOX TTS (voicevox.hiroshiba.jp · Tiếng Nhật)',
+            : 'VOICEVOX TTS (Desktop / Web API · Tiếng Nhật)',
           voices: voicevoxCatalog.voices,
         },
         {
           id: 'edge',
           name: 'Microsoft Edge Neural TTS (Miễn phí · Đa ngôn ngữ)',
           voices: [
-            { id: 'en-US-AvaMultilingualNeural', label: 'Ava Multilingual (1 giọng đọc mọi ngôn ngữ · Nữ)', lang: 'multi' },
-            { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew Multilingual (1 giọng đọc mọi ngôn ngữ · Nam)', lang: 'multi' },
-            { id: 'en-US-EmmaMultilingualNeural', label: 'Emma Multilingual (1 giọng đọc mọi ngôn ngữ · Nữ)', lang: 'multi' },
-            { id: 'en-US-BrianMultilingualNeural', label: 'Brian Multilingual (1 giọng đọc mọi ngôn ngữ · Nam)', lang: 'multi' },
-            { id: 'fr-FR-VivienneMultilingualNeural', label: 'Vivienne Multilingual (1 giọng Pháp/Anh/Việt/Nhật · Nữ)', lang: 'multi' },
-            { id: 'ko-KR-HyunsuMultilingualNeural', label: 'Hyunsu Multilingual (1 giọng Hàn/Anh/Việt · Nam)', lang: 'multi' },
-            { id: 'ja-JP-NanamiNeural', label: 'Nanami (日本語 Nữ)', lang: 'ja-JP' },
-            { id: 'ja-JP-KeitaNeural', label: 'Keita (日本語 Nam)', lang: 'ja-JP' },
-            { id: 'en-US-JennyNeural', label: 'Jenny (US Female · Tự nhiên)', lang: 'en-US' },
-            { id: 'en-US-GuyNeural', label: 'Guy (US Male · Rõ ràng)', lang: 'en-US' },
-            { id: 'en-US-AriaNeural', label: 'Aria (US Female · Biểu cảm)', lang: 'en-US' },
-            { id: 'en-GB-SoniaNeural', label: 'Sonia (UK Female · Chuẩn Anh)', lang: 'en-GB' },
-            { id: 'en-AU-NatashaNeural', label: 'Natasha (AU Female)', lang: 'en-AU' },
-            { id: 'vi-VN-HoaiMyNeural', label: 'Hoài My (Tiếng Việt Nữ)', lang: 'vi-VN' },
-            { id: 'vi-VN-NamMinhNeural', label: 'Nam Minh (Tiếng Việt Nam)', lang: 'vi-VN' },
-            { id: 'zh-CN-XiaoxiaoNeural', label: 'Xiaoxiao (中文 Nữ)', lang: 'zh-CN' },
-            { id: 'zh-CN-YunxiNeural', label: 'Yunxi (中文 Nam)', lang: 'zh-CN' },
-            { id: 'ko-KR-SunHiNeural', label: 'SunHi (한국어 Nữ)', lang: 'ko-KR' },
-            { id: 'ko-KR-InJoonNeural', label: 'InJoon (한국어 Nam)', lang: 'ko-KR' },
-            { id: 'fr-FR-DeniseNeural', label: 'Denise (Français Nữ)', lang: 'fr-FR' },
-            { id: 'fr-FR-HenriNeural', label: 'Henri (Français Nam)', lang: 'fr-FR' },
-            { id: 'es-ES-ElviraNeural', label: 'Elvira (Español Nữ)', lang: 'es-ES' },
-            { id: 'es-ES-AlvaroNeural', label: 'Alvaro (Español Nam)', lang: 'es-ES' },
-            { id: 'de-DE-KatjaNeural', label: 'Katja (Deutsch Nữ)', lang: 'de-DE' },
-            { id: 'de-DE-ConradNeural', label: 'Conrad (Deutsch Nam)', lang: 'de-DE' },
+            { id: 'en-US-AvaMultilingualNeural', label: '[Nữ] Ava Multilingual (Đọc mọi ngôn ngữ)', lang: 'multi' },
+            { id: 'en-US-AndrewMultilingualNeural', label: '[Nam] Andrew Multilingual (Đọc mọi ngôn ngữ)', lang: 'multi' },
+            { id: 'en-US-EmmaMultilingualNeural', label: '[Nữ] Emma Multilingual (Đọc mọi ngôn ngữ)', lang: 'multi' },
+            { id: 'en-US-BrianMultilingualNeural', label: '[Nam] Brian Multilingual (Đọc mọi ngôn ngữ)', lang: 'multi' },
+            { id: 'fr-FR-VivienneMultilingualNeural', label: '[Nữ] Vivienne Multilingual (Pháp/Anh/Việt/Nhật)', lang: 'multi' },
+            { id: 'ko-KR-HyunsuMultilingualNeural', label: '[Nam] Hyunsu Multilingual (Hàn/Anh/Việt)', lang: 'multi' },
+            { id: 'ja-JP-NanamiNeural', label: '[Nữ] Nanami (日本語 · Tự nhiên)', lang: 'ja-JP' },
+            { id: 'ja-JP-KeitaNeural', label: '[Nam] Keita (日本語 · Trầm ổn)', lang: 'ja-JP' },
+            { id: 'en-US-JennyNeural', label: '[Nữ] Jenny (US · Tự nhiên)', lang: 'en-US' },
+            { id: 'en-US-GuyNeural', label: '[Nam] Guy (US · Rõ ràng)', lang: 'en-US' },
+            { id: 'en-US-AriaNeural', label: '[Nữ] Aria (US · Biểu cảm)', lang: 'en-US' },
+            { id: 'en-GB-SoniaNeural', label: '[Nữ] Sonia (UK · Chuẩn Anh)', lang: 'en-GB' },
+            { id: 'en-AU-NatashaNeural', label: '[Nữ] Natasha (AU)', lang: 'en-AU' },
+            { id: 'vi-VN-HoaiMyNeural', label: '[Nữ] Hoài My (Tiếng Việt)', lang: 'vi-VN' },
+            { id: 'vi-VN-NamMinhNeural', label: '[Nam] Nam Minh (Tiếng Việt)', lang: 'vi-VN' },
+            { id: 'zh-CN-XiaoxiaoNeural', label: '[Nữ] Xiaoxiao (中文)', lang: 'zh-CN' },
+            { id: 'zh-CN-YunxiNeural', label: '[Nam] Yunxi (中文)', lang: 'zh-CN' },
+            { id: 'ko-KR-SunHiNeural', label: '[Nữ] SunHi (한국어)', lang: 'ko-KR' },
+            { id: 'ko-KR-InJoonNeural', label: '[Nam] InJoon (한국어)', lang: 'ko-KR' },
+            { id: 'fr-FR-DeniseNeural', label: '[Nữ] Denise (Français)', lang: 'fr-FR' },
+            { id: 'fr-FR-HenriNeural', label: '[Nam] Henri (Français)', lang: 'fr-FR' },
+            { id: 'es-ES-ElviraNeural', label: '[Nữ] Elvira (Español)', lang: 'es-ES' },
+            { id: 'es-ES-AlvaroNeural', label: '[Nam] Alvaro (Español)', lang: 'es-ES' },
+            { id: 'de-DE-KatjaNeural', label: '[Nữ] Katja (Deutsch)', lang: 'de-DE' },
+            { id: 'de-DE-ConradNeural', label: '[Nam] Conrad (Deutsch)', lang: 'de-DE' },
           ],
         },
         {
@@ -2055,26 +2050,26 @@ async function startServer(): Promise<void> {
           id: 'google',
           name: 'Google Translate TTS (Miễn phí · Đa ngôn ngữ)',
           voices: [
-            { id: 'ja', label: '日本語 (Google)', lang: 'ja' },
-            { id: 'en', label: 'English (Google)', lang: 'en' },
-            { id: 'vi', label: 'Tiếng Việt (Google)', lang: 'vi' },
-            { id: 'zh-CN', label: '中文 (Google)', lang: 'zh-CN' },
-            { id: 'ko', label: '한국어 (Google)', lang: 'ko' },
-            { id: 'fr', label: 'Français (Google)', lang: 'fr' },
-            { id: 'es', label: 'Español (Google)', lang: 'es' },
-            { id: 'de', label: 'Deutsch (Google)', lang: 'de' },
+            { id: 'ja', label: '[Nữ] 日本語 (Google)', lang: 'ja' },
+            { id: 'en', label: '[Nữ] English (Google)', lang: 'en' },
+            { id: 'vi', label: '[Nữ] Tiếng Việt (Google)', lang: 'vi' },
+            { id: 'zh-CN', label: '[Nữ] 中文 (Google)', lang: 'zh-CN' },
+            { id: 'ko', label: '[Nữ] 한국어 (Google)', lang: 'ko' },
+            { id: 'fr', label: '[Nữ] Français (Google)', lang: 'fr' },
+            { id: 'es', label: '[Nữ] Español (Google)', lang: 'es' },
+            { id: 'de', label: '[Nữ] Deutsch (Google)', lang: 'de' },
           ],
         },
         {
           id: 'streamelements',
           name: 'StreamElements Polly Voices (Miễn phí)',
           voices: [
-            { id: 'Joanna', label: 'Joanna (US Female)', lang: 'en-US' },
-            { id: 'Matthew', label: 'Matthew (US Male)', lang: 'en-US' },
-            { id: 'Amy', label: 'Amy (UK Female)', lang: 'en-GB' },
-            { id: 'Brian', label: 'Brian (UK Male)', lang: 'en-GB' },
-            { id: 'Mizuki', label: 'Mizuki (日本語)', lang: 'ja-JP' },
-            { id: 'Takumi', label: 'Takumi (日本語)', lang: 'ja-JP' },
+            { id: 'Joanna', label: '[Nữ] Joanna (US Female)', lang: 'en-US' },
+            { id: 'Matthew', label: '[Nam] Matthew (US Male)', lang: 'en-US' },
+            { id: 'Amy', label: '[Nữ] Amy (UK Female)', lang: 'en-GB' },
+            { id: 'Brian', label: '[Nam] Brian (UK Male)', lang: 'en-GB' },
+            { id: 'Mizuki', label: '[Nữ] Mizuki (日本語)', lang: 'ja-JP' },
+            { id: 'Takumi', label: '[Nam] Takumi (日本語)', lang: 'ja-JP' },
           ],
         },
         {
@@ -2083,10 +2078,10 @@ async function startServer(): Promise<void> {
             ? 'Gemini Flash TTS (Đã nhập API Key)'
             : 'Gemini Flash TTS (Nhập Key trực tiếp trong App)',
           voices: [
-            { id: 'Kore', label: 'Kore (Tự nhiên · Rõ nét)', lang: 'multi' },
-            { id: 'Puck', label: 'Puck (Năng động)', lang: 'multi' },
-            { id: 'Aoede', label: 'Aoede (Nhẹ nhàng)', lang: 'multi' },
-            { id: 'Charon', label: 'Charon (Trầm ấm)', lang: 'multi' },
+            { id: 'Kore', label: '[Nữ] Kore (Tự nhiên · Rõ nét)', lang: 'multi' },
+            { id: 'Puck', label: '[Nam] Puck (Năng động)', lang: 'multi' },
+            { id: 'Aoede', label: '[Nữ] Aoede (Nhẹ nhàng)', lang: 'multi' },
+            { id: 'Charon', label: '[Nam] Charon (Trầm ấm)', lang: 'multi' },
           ],
         },
       ],

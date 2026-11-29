@@ -82,6 +82,17 @@ export interface SchematicDiagramPayload {
   edges: SchematicEdge[];
 }
 
+export interface DocumentaryComponentOverlay {
+  variant: string;
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  items?: string[];
+  accentColor?: string;
+  progressPercent?: number;
+  placement?: 'bottom-right' | 'top-right' | 'center-low';
+}
+
 export type DocumentaryLanguage = 'ja' | 'en' | 'vi' | 'zh' | 'ko' | 'fr' | 'es' | 'de';
 
 export const DOCUMENTARY_LANGUAGE_LIST: ReadonlyArray<{
@@ -140,6 +151,7 @@ export interface DocumentaryScene {
   quoteCardData?: QuoteCardPayload;
   timelineComparisonData?: TimelineComparisonPayload;
   schematicDiagramData?: SchematicDiagramPayload;
+  componentOverlay?: DocumentaryComponentOverlay;
 }
 
 export interface DocumentaryAsset {
@@ -350,6 +362,20 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
               },
             },
           },
+          componentOverlay: {
+            type: 'object',
+            required: ['variant', 'title'],
+            properties: {
+              variant: { type: 'string' },
+              title: { type: 'string' },
+              subtitle: { type: 'string' },
+              badge: { type: 'string' },
+              items: { type: 'array', items: { type: 'string' } },
+              accentColor: { type: 'string' },
+              progressPercent: { type: 'number', minimum: 0, maximum: 100 },
+              placement: { type: 'string', enum: ['bottom-right', 'top-right', 'center-low'] },
+            },
+          },
         },
       },
     },
@@ -412,6 +438,40 @@ export function recalculateDocumentaryTiming(
   };
 }
 
+function normalizeComponentOverlay(
+  raw: unknown,
+): DocumentaryComponentOverlay | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const variant = typeof obj.variant === 'string' ? obj.variant.trim() : '';
+  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+  if (!variant || !title) return undefined;
+  const placement =
+    obj.placement === 'top-right' ||
+    obj.placement === 'center-low' ||
+    obj.placement === 'bottom-right'
+      ? obj.placement
+      : 'bottom-right';
+  const progressRaw = Number(obj.progressPercent);
+  return {
+    variant,
+    title,
+    subtitle: typeof obj.subtitle === 'string' && obj.subtitle.trim() ? obj.subtitle.trim() : undefined,
+    badge: typeof obj.badge === 'string' && obj.badge.trim() ? obj.badge.trim() : undefined,
+    items: Array.isArray(obj.items)
+      ? obj.items.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 4)
+      : undefined,
+    accentColor:
+      typeof obj.accentColor === 'string' && /^#[0-9a-f]{3,8}$/i.test(obj.accentColor.trim())
+        ? obj.accentColor.trim()
+        : undefined,
+    progressPercent: Number.isFinite(progressRaw)
+      ? Math.max(0, Math.min(100, Math.round(progressRaw)))
+      : undefined,
+    placement,
+  };
+}
+
 export function ensureTemplatePayloadDefaults(
   scene: Partial<DocumentaryScene>,
   index: number,
@@ -453,6 +513,7 @@ export function ensureTemplatePayloadDefaults(
     quoteCardData: scene.quoteCardData,
     timelineComparisonData: scene.timelineComparisonData,
     schematicDiagramData: scene.schematicDiagramData,
+    componentOverlay: normalizeComponentOverlay(scene.componentOverlay),
   };
 
   if (templateId === 'chapter-card' && !base.chapterData) {

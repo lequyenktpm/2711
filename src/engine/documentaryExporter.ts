@@ -15,6 +15,7 @@ import {
   getDocumentaryDimensions,
 } from '../components/documentary/DocumentarySvgTemplates';
 import { cleanOutputTitleStem } from './outputNaming';
+import { synthesizeDesktopVoicevoxWav } from './voicevoxHelper';
 
 export type DocumentaryPipelineStage =
   | 'idle'
@@ -272,8 +273,36 @@ export async function synthesizeSingleSceneTtsApi(
     voicevoxUrl?: string;
   },
   signal?: AbortSignal,
-): Promise<{ audioBase64: string; mimeType: string; durationSec: number }> {
+): Promise<{
+  audioBase64: string;
+  mimeType: string;
+  durationSec: number;
+  source?: 'desktop-voicevox' | 'server-tts';
+}> {
   checkAborted(signal);
+  let desktopErrMsg = '';
+  const targetVoicevoxUrl = params.voicevoxUrl || 'http://127.0.0.1:50021';
+
+  // Direct browser -> user's local Desktop VOICEVOX Engine (works even when app runs in cloud!)
+  if (params.provider === 'voicevox' && typeof window !== 'undefined') {
+    try {
+      const desktopRes = await synthesizeDesktopVoicevoxWav({
+        text: params.text,
+        speakerVoice: params.voice,
+        rate: typeof params.rate === 'number' ? params.rate : 1.0,
+        baseUrl: targetVoicevoxUrl,
+        signal,
+      });
+      return {
+        ...desktopRes,
+        source: 'desktop-voicevox',
+      };
+    } catch (err) {
+      if (signal?.aborted) throw new DocumentaryAbortError();
+      desktopErrMsg = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   const keys = loadClientApiKeys();
   const res = await fetch('/api/tts/synthesize', {
     method: 'POST',
@@ -299,7 +328,13 @@ export async function synthesizeSingleSceneTtsApi(
     error?: string;
   };
   if (!res.ok || !data.audioBase64) {
-    throw new Error(data.error || `Lỗi tạo giọng đọc TTS (HTTP ${res.status}).`);
+    const serverErr = data.error || `Lỗi tạo giọng đọc TTS (HTTP ${res.status}).`;
+    if (desktopErrMsg) {
+      throw new Error(
+        `VOICEVOX Desktop (${targetVoicevoxUrl}): ${desktopErrMsg}. Fallback Server cũng lỗi: ${serverErr}. Gợi ý: Mở VOICEVOX → 設定 → オプション → bật CORS Policy Mode = all.`,
+      );
+    }
+    throw new Error(serverErr);
   }
   const dur =
     typeof data.durationSec === 'number' && data.durationSec > 0.2
@@ -309,6 +344,7 @@ export async function synthesizeSingleSceneTtsApi(
     audioBase64: data.audioBase64,
     mimeType: data.mimeType || 'audio/mpeg',
     durationSec: Number(dur.toFixed(2)),
+    source: 'server-tts',
   };
 }
 

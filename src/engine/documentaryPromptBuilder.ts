@@ -7,6 +7,7 @@ import {
   StoryboardValidationResult,
   validateDocumentaryStoryboard,
 } from './documentarySchema';
+import { getEffectiveVectorCatalog } from './vectorComponentDb';
 
 export interface DocumentaryPromptOptions {
   topicOrSource: string;
@@ -93,10 +94,25 @@ ${sourceBlock}
 
   const exampleChapterLabel = options.language === 'ja' ? '第01章' : 'CHAPTER 01';
 
+  const effectiveCatalog = getEffectiveVectorCatalog();
+  const bootstrapAndCssCatalog = effectiveCatalog
+    .filter(
+      (c) =>
+        c.variant.startsWith('bs-') ||
+        c.variant.startsWith('css-') ||
+        c.variant.startsWith('p168-') ||
+        c.isCustom,
+    )
+    .map(
+      (c) =>
+        `     * "${c.variant}" (${c.label}${c.isCustom ? ' [Custom]' : ''}): ${c.description}`,
+    )
+    .join('\n');
+
   const schemaJson = JSON.stringify(DOCUMENTARY_STORYBOARD_JSON_SCHEMA, null, 2);
 
   return `ROLE: You are a senior documentary researcher, writer, and 2D motion-graphics director.
-TASK: Create a strictly valid JSON storyboard file for an insightful documentary video (using chapter cards, archival photos, document highlights, real quotes, timelines/flowcharts/comparisons, and 2D schematic diagrams — NEVER AI video clips).
+TASK: Create a strictly valid JSON storyboard file for an insightful documentary video (using chapter cards, archival photos, document highlights, real quotes, timelines/flowcharts/comparisons, 2D schematic diagrams, and Bootstrap / Modern CSS infographic cards — NEVER AI video clips).
 
 ${sourceSection}
 
@@ -127,8 +143,22 @@ STRICT JSON OUTPUT CONTRACT (MUST FOLLOW 100%):
    - "quote-card" -> requires "quoteCardData": { "quote" (real verified quote, never fabricated), "author", "roleOrContext", "yearLabel" }
    - "timeline-comparison" -> requires "timelineComparisonData": { "mode": "timeline" | "flowchart" | "comparison", "heading", "subheading", "leftHeader", "rightHeader", "items": [ { "label", "detail", "subDetail" } ] } (minimum 2 items; recommend 3-4 concise items)
    - "schematic-diagram" -> requires "schematicDiagramData": { "heading", "legendLabel", "nodes": [ { "id", "label", "subLabel", "x": number(5..95), "y": number(10..90), "kind": "primary" | "secondary" | "hub" } ] (minimum 2 nodes; space coordinates cleanly to avoid overlap), "edges": [ { "from" (must match a node.id), "to" (must match a node.id), "label", "animated": true } ] }
-5. Distribution & Narration Rules:
-   - Use ALL 6 templates thoughtfully across the scenes (start with "chapter-card").
+5. OPTIONAL BOOTSTRAP 5 / MODERN CSS COMPONENT OVERLAY (REUSED ACROSS STUDIO TABS):
+   - You MAY enrich scenes (especially key stats, warnings, comparisons, rules, progress milestones, scientific breakdowns, daily-habit takeways) with an optional "componentOverlay" object to render crisp Bootstrap 5 / Modern CSS motion-graphic cards over the scene:
+     "componentOverlay": {
+       "variant": string (pick from the catalog below),
+       "title": string (short punchy card headline),
+       "subtitle": string (optional concise explanation),
+       "badge": string (optional pill tag, e.g. "KEY DATA", "SCIENCE FACT"),
+       "items": string[] (optional 2-4 crisp bullet/stat/step items),
+       "accentColor": "#2563EB" (optional hex),
+       "progressPercent": number (0..100, optional for progress/stat cards),
+       "placement": "bottom-right" | "top-right" | "center-low"
+     }
+   - Available Bootstrap / Modern CSS / Custom Studio Components ("variant"):
+${bootstrapAndCssCatalog}
+6. Distribution & Narration Rules:
+   - Use ALL 6 templates thoughtfully across the scenes (start with "chapter-card") and attach "componentOverlay" selectively on 25–50% of scenes where a Bootstrap/CSS card adds visual clarity (never clutter every scene).
    - Every "narration" MUST be natural spoken prose ready for TTS narration in "${options.language}". NEVER include markdown, bullet symbols, brackets, sound-effect cues, or stage directions in "narration".
    - Ground every claim in verified facts; provide genuine educational insight rather than superficial trivia.
 
@@ -439,6 +469,20 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
               );
             }
           });
+        }
+      }
+    }
+
+    if (s.componentOverlay !== undefined) {
+      if (!s.componentOverlay || typeof s.componentOverlay !== 'object' || Array.isArray(s.componentOverlay)) {
+        errors.push(`${prefix}.componentOverlay: phải là một object hợp lệ.`);
+      } else {
+        const ov = s.componentOverlay as Record<string, unknown>;
+        if (typeof ov.variant !== 'string' || !ov.variant.trim()) {
+          errors.push(`${prefix}.componentOverlay.variant: thiếu mã component (vd: bs-card-header, css-bento-stats).`);
+        }
+        if (typeof ov.title !== 'string' || !ov.title.trim()) {
+          errors.push(`${prefix}.componentOverlay.title: thiếu tiêu đề componentOverlay.`);
         }
       }
     }

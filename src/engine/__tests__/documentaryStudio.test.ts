@@ -18,8 +18,18 @@ import {
 } from '../documentaryPromptBuilder.ts';
 import {
   DocumentarySceneSvg,
+  getDocumentZoomSafeLayout,
   wrapSvgLines,
 } from '../../components/documentary/DocumentarySvgTemplates.tsx';
+import {
+  concatPcmWavBuffers,
+  ensureVoiceGenderLabel,
+  formatVoicevoxVoiceLabel,
+  getSamplePreviewText,
+  parseWavDurationSec,
+  splitVoicevoxTextChunks,
+  VOICEVOX_DEFAULT_VOICES,
+} from '../voicevoxHelper.ts';
 
 test('validateDocumentaryStoryboard validates Japanese starter storyboard across all 6 templates and preserves videoUrl', () => {
   const starter = createStarterDocumentaryStoryboard('16:9');
@@ -101,7 +111,18 @@ test('wrapSvgLines cleanly wraps continuous Japanese sentences without ASCII spa
   assert.ok(wrapped[0].length < jaSentence.length);
 });
 
-test('DocumentarySceneSvg renders valid SVG markup for all 6 templates and supports hasVideoBackdrop cutout', () => {
+test('getDocumentZoomSafeLayout enforces generous inner margins so zoom never clips left edge', () => {
+  for (const aspect of ['16:9', '9:16'] as const) {
+    const layout = getDocumentZoomSafeLayout(aspect);
+    assert.ok(
+      layout.minInnerLeftMarginPx >= 60,
+      `Expected >= 60px inner margin for ${aspect}, got ${layout.minInnerLeftMarginPx}`,
+    );
+    assert.ok(layout.maxZoomScale <= 1.05);
+  }
+});
+
+test('DocumentarySceneSvg renders valid SVG markup for all 6 templates, componentOverlay, and hasVideoBackdrop', () => {
   for (const aspect of ['16:9', '9:16'] as const) {
     const starter = createStarterDocumentaryStoryboard(aspect);
     for (const scene of starter.scenes) {
@@ -132,9 +153,33 @@ test('DocumentarySceneSvg renders valid SVG markup for all 6 templates and suppo
     }),
   );
   assert.ok(archivalWithVideo.includes('background:transparent'));
+
+  const withOverlay = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: {
+        ...starter.scenes[2],
+        componentOverlay: {
+          variant: 'css-bento-stats',
+          title: 'Key Telemetry',
+          subtitle: 'Interstellar probe parameters',
+          badge: 'BOOTSTRAP BENTO',
+          items: ['1977 Launch', '163 AU Distance', '24B km'],
+          progressPercent: 84,
+          placement: 'bottom-right',
+        },
+      },
+      localFrame: 90,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+    }),
+  );
+  assert.ok(withOverlay.includes('Key Telemetry'));
+  assert.ok(withOverlay.includes('BOOTSTRAP BENTO'));
+  assert.ok(withOverlay.includes('84%'));
 });
 
-test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic directive, and up to 60-min target', () => {
+test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic directive, Bootstrap/CSS catalog, and up to 60-min target', () => {
   const promptWithTopic = buildDocumentaryStoryboardPrompt({
     topicOrSource: 'Con đường tơ lụa cổ đại từ Trường An tới Địa Trung Hải',
     language: 'vi',
@@ -146,6 +191,9 @@ test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic dir
   assert.ok(promptWithTopic.includes('"aspectRatio": "9:16"'));
   assert.ok(promptWithTopic.includes('"language": "vi"'));
   assert.ok(promptWithTopic.includes('STRICT JSON OUTPUT CONTRACT'));
+  assert.ok(promptWithTopic.includes('componentOverlay'));
+  assert.ok(promptWithTopic.includes('bs-card-header'));
+  assert.ok(promptWithTopic.includes('css-bento-stats'));
   for (const tid of [
     'chapter-card',
     'archival-photo',
@@ -174,8 +222,15 @@ test('buildDocumentaryStoryboardPrompt embeds source, autonomous empty-topic dir
   assert.ok(autoLongPrompt.includes('PRIORITY ON DEPTH & ACCURACY OVER EXACT RUNTIME'));
 });
 
-test('parseAndValidateDocumentaryJson extracts fenced JSON from Web AI and enforces strict payload checks', () => {
+test('parseAndValidateDocumentaryJson extracts fenced JSON from Web AI, preserves componentOverlay, and enforces strict payload checks', () => {
   const starter = createStarterDocumentaryStoryboard('16:9');
+  starter.scenes[0].componentOverlay = {
+    variant: 'bs-alert-tip',
+    title: 'Historical Turning Point',
+    badge: 'FACT',
+    items: ['1977', 'Deep Space'],
+    placement: 'bottom-right',
+  };
   const wrapped = `Dưới đây là JSON storyboard chuẩn:\n\`\`\`json\n${JSON.stringify(starter, null, 2)}\n\`\`\`\nChúc bạn render thành công!`;
 
   const okRes = parseAndValidateDocumentaryJson(wrapped, {
@@ -185,6 +240,7 @@ test('parseAndValidateDocumentaryJson extracts fenced JSON from Web AI and enfor
   assert.equal(okRes.valid, true);
   assert.equal(okRes.extractedFromFences, true);
   assert.equal(okRes.storyboard?.scenes.length, 6);
+  assert.equal(okRes.storyboard?.scenes[0].componentOverlay?.variant, 'bs-alert-tip');
 
   const brokenJson = JSON.stringify({
     version: '1.0',
@@ -227,5 +283,53 @@ test('parseAndValidateDocumentaryJson extracts fenced JSON from Web AI and enfor
   assert.ok(repairPrompt.includes('VALIDATION ERRORS TO FIX'));
   assert.ok(repairPrompt.includes('chapterData'));
 });
+
+function createSyntheticPcmWav(sampleRate: number, pcmByteCount: number): Uint8Array {
+  const bytes = new Uint8Array(44 + pcmByteCount);
+  const view = new DataView(bytes.buffer);
+  const write = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) bytes[off + i] = s.charCodeAt(i);
+  };
+  write(0, 'RIFF');
+  view.setUint32(4, 36 + pcmByteCount, true);
+  write(8, 'WAVE');
+  write(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  write(36, 'data');
+  view.setUint32(40, pcmByteCount, true);
+  return bytes;
+}
+
+test('voicevoxHelper formats [Nữ]/[Nam] labels, splits long text, and merges WAV buffers accurately', () => {
+  for (const v of VOICEVOX_DEFAULT_VOICES) {
+    assert.match(v.label, /^\[(Nữ|Nam)\]\s/);
+  }
+  assert.equal(formatVoicevoxVoiceLabel('ずんだもん', 'ノーマル', 3), '[Nữ] ずんだもん (ノーマル · ID 3)');
+  assert.equal(formatVoicevoxVoiceLabel('玄野武宏', 'ノーマル', 11), '[Nam] 玄野武宏 (ノーマル · ID 11)');
+  assert.equal(ensureVoiceGenderLabel('Nanami (Tiếng Nhật · Nữ)'), '[Nữ] Nanami (Tiếng Nhật · Nữ)');
+  assert.equal(ensureVoiceGenderLabel('Keita (Tiếng Nhật · Nam)'), '[Nam] Keita (Tiếng Nhật · Nam)');
+
+  const longJa = 'これはテスト文です。'.repeat(25);
+  const chunks = splitVoicevoxTextChunks(longJa, 120);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks.every((c) => c.length <= 120));
+
+  const wav1 = createSyntheticPcmWav(24000, 48000); // 1.0s
+  const wav2 = createSyntheticPcmWav(24000, 24000); // 0.5s
+  const merged = concatPcmWavBuffers([wav1, wav2]);
+  assert.equal(merged.wavBytes.byteLength, 44 + 72000);
+  assert.equal(merged.durationSec, 1.5);
+  assert.equal(parseWavDurationSec(merged.wavBytes), 1.5);
+
+  assert.ok(getSamplePreviewText('ja').includes('こんにちは'));
+  assert.ok(getSamplePreviewText('vi').includes('Xin chào'));
+});
+
 
 

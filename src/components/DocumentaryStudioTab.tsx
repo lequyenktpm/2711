@@ -15,10 +15,12 @@ import {
   Image as ImageIcon,
   Link2,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Volume2,
@@ -72,6 +74,12 @@ import {
   updateRenderTaskSlot,
 } from '../engine/renderTaskManager';
 import { fetchTtsVoicesCatalog, TtsProviderItem } from '../engine/ttsSyncHelper';
+import { getEffectiveVectorCatalog } from '../engine/vectorComponentDb';
+import {
+  fetchDesktopVoicevoxSpeakers,
+  getSamplePreviewText,
+  VOICEVOX_DEFAULT_VOICES,
+} from '../engine/voicevoxHelper';
 import { downloadTextAsPlainFile } from '../utils/safeFileDownload';
 import { playExportCompleteSound } from '../utils/soundEffects';
 
@@ -124,6 +132,19 @@ export const DocumentaryStudioTab: React.FC = () => {
   const [ttsRate, setTtsRate] = useState<number>(1.0);
   const [voicevoxUrl, setVoicevoxUrl] = useState<string>('http://127.0.0.1:50021');
   const [hasVoicevoxLocal, setHasVoicevoxLocal] = useState<boolean>(false);
+  const [desktopVoicevoxVoices, setDesktopVoicevoxVoices] = useState<
+    Array<{ id: string; label: string; lang: string }>
+  >([]);
+  const [desktopVoicevoxCorsBlocked, setDesktopVoicevoxCorsBlocked] = useState<boolean>(false);
+  const [isProbingDesktopVoicevox, setIsProbingDesktopVoicevox] = useState<boolean>(false);
+
+  // Voice preview ("Nghe thử") state
+  const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
+  const [isPlayingPreview, setIsPlayingPreview] = useState<boolean>(false);
+  const [voicePreviewStatus, setVoicePreviewStatus] = useState<string | null>(null);
+  const [voicePreviewError, setVoicePreviewError] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewObjectUrlRef = useRef<string | null>(null);
 
   // Master audio state for Remotion Player + MP4 muxing
   const [masterAudioFile, setMasterAudioFile] = useState<File | null>(null);
@@ -173,12 +194,43 @@ export const DocumentaryStudioTab: React.FC = () => {
     [topicInput, language, aspectRatio, targetDurationMinutes],
   );
 
+  const availableOverlayComponents = useMemo(() => {
+    const all = getEffectiveVectorCatalog();
+    const priority = all.filter(
+      (c) =>
+        c.variant.startsWith('bs-') ||
+        c.variant.startsWith('css-') ||
+        c.variant.startsWith('p168-') ||
+        c.isCustom,
+    );
+    const others = all.filter((c) => !priority.some((p) => p.variant === c.variant));
+    return [...priority, ...others];
+  }, []);
+
   const isRunningPipeline =
     pipeline.stage === 'scripting' ||
     pipeline.stage === 'assets' ||
     pipeline.stage === 'tts' ||
     pipeline.stage === 'rendering' ||
     pipeline.stage === 'verifying';
+
+  const probeDesktopVoicevox = useCallback(async (targetUrl: string) => {
+    setIsProbingDesktopVoicevox(true);
+    try {
+      const res = await fetchDesktopVoicevoxSpeakers(targetUrl, 1600);
+      if (res.online && res.voices.length > 0) {
+        setHasVoicevoxLocal(true);
+        setDesktopVoicevoxVoices(res.voices);
+        setDesktopVoicevoxCorsBlocked(false);
+      } else {
+        setHasVoicevoxLocal(false);
+        setDesktopVoicevoxVoices([]);
+        setDesktopVoicevoxCorsBlocked(Boolean(res.corsBlocked));
+      }
+    } finally {
+      setIsProbingDesktopVoicevox(false);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -188,12 +240,73 @@ export const DocumentaryStudioTab: React.FC = () => {
         setTtsProviders(cat.providers);
         setHasVoicevoxLocal(Boolean(cat.hasVoicevoxLocal));
         if (cat.voicevoxUrl) setVoicevoxUrl(cat.voicevoxUrl);
+        if (!cat.hasVoicevoxLocal) {
+          void probeDesktopVoicevox(cat.voicevoxUrl || 'http://127.0.0.1:50021');
+        }
       })
       .catch(() => undefined);
     return () => {
       active = false;
     };
+  }, [probeDesktopVoicevox]);
+
+  const stopVoicePreview = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    if (previewObjectUrlRef.current) {
+      URL.revokeObjectURL(previewObjectUrlRef.current);
+      previewObjectUrlRef.current = null;
+    }
+    setIsPlayingPreview(false);
   }, []);
+
+  const handlePreviewSelectedVoice = useCallback(async () => {
+    if (isPlayingPreview) {
+      stopVoicePreview();
+      return;
+    }
+    setIsPreviewingVoice(true);
+    setVoicePreviewError(null);
+    setVoicePreviewStatus(null);
+    try {
+      const sampleText = getSamplePreviewText(language);
+      const res = await synthesizeSingleSceneTtsApi({
+        text: sampleText,
+        voice: ttsVoice,
+        provider: ttsProvider,
+        rate: ttsRate,
+        lang: language,
+        voicevoxUrl: ttsProvider === 'voicevox' ? voicevoxUrl : undefined,
+      });
+      const file = base64ToFile(
+        res.audioBase64,
+        `voice-preview.${res.mimeType.includes('wav') ? 'wav' : 'mp3'}`,
+        res.mimeType,
+      );
+      stopVoicePreview();
+      const objUrl = URL.createObjectURL(file);
+      previewObjectUrlRef.current = objUrl;
+      const audio = new Audio(objUrl);
+      previewAudioRef.current = audio;
+      audio.onended = () => setIsPlayingPreview(false);
+      audio.onerror = () => setIsPlayingPreview(false);
+      setIsPlayingPreview(true);
+      await audio.play().catch(() => {
+        setIsPlayingPreview(false);
+      });
+      setVoicePreviewStatus(
+        res.source === 'desktop-voicevox'
+          ? `Đang phát từ VOICEVOX Desktop (${res.durationSec.toFixed(1)}s)`
+          : `Đang phát mẫu giọng (${res.durationSec.toFixed(1)}s)`,
+      );
+    } catch (err) {
+      setVoicePreviewError(err instanceof Error ? err.message : 'Không nghe thử được giọng đọc.');
+    } finally {
+      setIsPreviewingVoice(false);
+    }
+  }, [isPlayingPreview, language, stopVoicePreview, ttsProvider, ttsRate, ttsVoice, voicevoxUrl]);
 
   const handleLanguageChange = useCallback(
     (nextLangRaw: string) => {
@@ -221,27 +334,26 @@ export const DocumentaryStudioTab: React.FC = () => {
   useEffect(() => {
     return () => {
       if (masterAudioUrl) URL.revokeObjectURL(masterAudioUrl);
+      stopVoicePreview();
     };
-  }, [masterAudioUrl]);
+  }, [masterAudioUrl, stopVoicePreview]);
 
   const activeProviderVoices = useMemo(() => {
+    if (ttsProvider === 'voicevox' && desktopVoicevoxVoices.length > 0) {
+      return desktopVoicevoxVoices;
+    }
     const found = ttsProviders.find((p) => p.id === ttsProvider);
     if (found && found.voices.length > 0) return found.voices;
     if (ttsProvider === 'voicevox') {
-      return [
-        { id: '3', label: 'ずんだもん (ノーマル · ID 3)', lang: 'ja-JP' },
-        { id: '2', label: '四国めたん (ノーマル · ID 2)', lang: 'ja-JP' },
-        { id: '8', label: '春日部つむぎ (ノーマル · ID 8)', lang: 'ja-JP' },
-        { id: '13', label: '青山龍星 (ノーマル · ID 13)', lang: 'ja-JP' },
-      ];
+      return VOICEVOX_DEFAULT_VOICES;
     }
     return [
-      { id: 'ja-JP-NanamiNeural', label: 'Nanami (日本語 Nữ)', lang: 'ja-JP' },
-      { id: 'ja-JP-KeitaNeural', label: 'Keita (日本語 Nam)', lang: 'ja-JP' },
-      { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew Multilingual (Edge)', lang: 'multi' },
-      { id: 'vi-VN-NamMinhNeural', label: 'Nam Minh (Tiếng Việt)', lang: 'vi-VN' },
+      { id: 'ja-JP-NanamiNeural', label: '[Nữ] Nanami (日本語 · Tự nhiên)', lang: 'ja-JP' },
+      { id: 'ja-JP-KeitaNeural', label: '[Nam] Keita (日本語 · Trầm ổn)', lang: 'ja-JP' },
+      { id: 'en-US-AndrewMultilingualNeural', label: '[Nam] Andrew Multilingual (Edge)', lang: 'multi' },
+      { id: 'vi-VN-NamMinhNeural', label: '[Nam] Nam Minh (Tiếng Việt)', lang: 'vi-VN' },
     ];
-  }, [ttsProviders, ttsProvider]);
+  }, [desktopVoicevoxVoices, ttsProviders, ttsProvider]);
 
   const selectedScene = useMemo(() => {
     return (
@@ -1400,35 +1512,106 @@ export const DocumentaryStudioTab: React.FC = () => {
               </div>
               <div>
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                  Giọng đọc thuyết minh
+                  Giọng đọc thuyết minh ([Nam] / [Nữ])
                 </label>
-                <select
-                  value={ttsVoice}
-                  data-testid="doc-tts-voice-select"
-                  onChange={(e) => setTtsVoice(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
-                >
-                  {activeProviderVoices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={ttsVoice}
+                    data-testid="doc-tts-voice-select"
+                    onChange={(e) => setTtsVoice(e.target.value)}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    {activeProviderVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={isPreviewingVoice}
+                    onClick={() => void handlePreviewSelectedVoice()}
+                    data-testid="doc-voice-preview-btn"
+                    title="Nghe thử mẫu giọng đọc đang chọn"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 transition-colors ${
+                      isPlayingPreview
+                        ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                        : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {isPreviewingVoice ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : isPlayingPreview ? (
+                      <Square className="w-3 h-3 fill-current" />
+                    ) : (
+                      <Play className="w-3 h-3 fill-current" />
+                    )}
+                    <span>{isPlayingPreview ? 'Dừng' : 'Nghe thử'}</span>
+                  </button>
+                </div>
               </div>
             </div>
 
+            {(voicePreviewStatus || voicePreviewError) && (
+              <div
+                data-testid="doc-voice-preview-status"
+                className={`text-[11px] rounded-lg px-3 py-1.5 border ${
+                  voicePreviewError
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                {voicePreviewError || voicePreviewStatus}
+              </div>
+            )}
+
             {ttsProvider === 'voicevox' && (
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-                <label className="sm:col-span-4 text-[11px] font-medium text-slate-700">
-                  VOICEVOX Engine URL ({hasVoicevoxLocal ? 'Local online' : 'Local hoặc Web API'})
-                </label>
-                <input
-                  type="url"
-                  value={voicevoxUrl}
-                  onChange={(e) => setVoicevoxUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:50021"
-                  className="sm:col-span-8 px-2.5 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
-                />
+              <div className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 space-y-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <div className="sm:col-span-5 flex items-center gap-1.5">
+                    <span
+                      className={`inline-block w-2 h-2 rounded-full shrink-0 ${
+                        hasVoicevoxLocal ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                    />
+                    <label className="text-[11px] font-medium text-slate-700 truncate">
+                      {hasVoicevoxLocal
+                        ? 'VOICEVOX Desktop (Đã kết nối trực tiếp)'
+                        : 'VOICEVOX Desktop URL (hoặc Web API)'}
+                    </label>
+                  </div>
+                  <div className="sm:col-span-7 flex items-center gap-1.5">
+                    <input
+                      type="url"
+                      value={voicevoxUrl}
+                      onChange={(e) => setVoicevoxUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:50021"
+                      className="flex-1 min-w-0 px-2.5 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                    />
+                    <button
+                      type="button"
+                      disabled={isProbingDesktopVoicevox}
+                      onClick={() => void probeDesktopVoicevox(voicevoxUrl)}
+                      data-testid="doc-voicevox-reconnect-btn"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded whitespace-nowrap shrink-0"
+                    >
+                      {isProbingDesktopVoicevox ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3" />
+                      )}
+                      <span>Kết nối lại</span>
+                    </button>
+                  </div>
+                </div>
+                {!hasVoicevoxLocal && (
+                  <p className="text-[10px] text-slate-500">
+                    Đang mở <strong>VOICEVOX Desktop</strong> trên máy? Hãy vào{' '}
+                    <span className="font-mono text-slate-700">設定 → オプション → CORS Policy Mode = all</span>{' '}
+                    rồi bấm <strong>Kết nối lại</strong> (hoặc hệ thống sẽ tự fallback sang Web API).
+                    {desktopVoicevoxCorsBlocked ? ' (Trình duyệt chưa kết nối được tới 127.0.0.1:50021.)' : ''}
+                  </p>
+                )}
               </div>
             )}
 
@@ -2107,6 +2290,120 @@ export const DocumentaryStudioTab: React.FC = () => {
                         </div>
                       )}
 
+                    {/* Bootstrap 5 / Modern CSS / Custom Studio Component Overlay Editor */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] font-semibold text-slate-800">
+                          Thẻ Bootstrap / CSS Overlay (Kho Component dùng chung)
+                        </div>
+                        {selectedScene.componentOverlay && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateSelectedScene({ componentOverlay: undefined })}
+                            className="text-[11px] text-rose-700 hover:underline font-medium"
+                          >
+                            Gỡ thẻ Overlay
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <select
+                          value={selectedScene.componentOverlay?.variant || ''}
+                          data-testid="doc-scene-overlay-variant-select"
+                          onChange={(e) => {
+                            const nextVar = e.target.value;
+                            if (!nextVar) {
+                              handleUpdateSelectedScene({ componentOverlay: undefined });
+                              return;
+                            }
+                            const meta = availableOverlayComponents.find((c) => c.variant === nextVar);
+                            handleUpdateSelectedScene({
+                              componentOverlay: {
+                                variant: nextVar,
+                                title:
+                                  selectedScene.componentOverlay?.title ||
+                                  meta?.label ||
+                                  selectedScene.title,
+                                subtitle:
+                                  selectedScene.componentOverlay?.subtitle ||
+                                  meta?.description.slice(0, 64),
+                                badge: selectedScene.componentOverlay?.badge || 'KEY INSIGHT',
+                                placement: selectedScene.componentOverlay?.placement || 'bottom-right',
+                                progressPercent:
+                                  nextVar === 'bs-progress-meter'
+                                    ? selectedScene.componentOverlay?.progressPercent ?? 82
+                                    : selectedScene.componentOverlay?.progressPercent,
+                                items: selectedScene.componentOverlay?.items,
+                              },
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                        >
+                          <option value="">-- Không dùng thẻ Overlay --</option>
+                          {availableOverlayComponents.map((c) => (
+                            <option key={c.variant} value={c.variant}>
+                              [{c.variant}] {c.label}
+                            </option>
+                          ))}
+                        </select>
+
+                        {selectedScene.componentOverlay && (
+                          <select
+                            value={selectedScene.componentOverlay.placement || 'bottom-right'}
+                            onChange={(e) =>
+                              handleUpdateSelectedScene({
+                                componentOverlay: {
+                                  ...selectedScene.componentOverlay!,
+                                  placement: e.target.value as
+                                    | 'bottom-right'
+                                    | 'top-right'
+                                    | 'center-low',
+                                },
+                              })
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                          >
+                            <option value="bottom-right">Góc dưới phải</option>
+                            <option value="top-right">Góc trên phải</option>
+                            <option value="center-low">Giữa phía dưới</option>
+                          </select>
+                        )}
+                      </div>
+
+                      {selectedScene.componentOverlay && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={selectedScene.componentOverlay.title}
+                            onChange={(e) =>
+                              handleUpdateSelectedScene({
+                                componentOverlay: {
+                                  ...selectedScene.componentOverlay!,
+                                  title: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder="Tiêu đề thẻ Bootstrap / CSS"
+                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                          />
+                          <input
+                            type="text"
+                            value={selectedScene.componentOverlay.subtitle || ''}
+                            onChange={(e) =>
+                              handleUpdateSelectedScene({
+                                componentOverlay: {
+                                  ...selectedScene.componentOverlay!,
+                                  subtitle: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder="Mô tả ngắn trên thẻ"
+                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                          />
+                        </div>
+                      )}
+                    </div>
+
                     {/* Universal Media Uploader (Image + Video) for selected scene */}
                     <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2451,8 +2748,8 @@ export const DocumentaryStudioTab: React.FC = () => {
           </section>
         </div>
 
-        {/* RIGHT COLUMN: Live Remotion Player Preview + Render Audio/MP4 + Status */}
-        <div className="lg:col-span-5 space-y-3 lg:sticky lg:top-16">
+        {/* RIGHT COLUMN: Live Remotion Player Preview + Render Audio/MP4 + Status (scrolls together with Left Column) */}
+        <div className="lg:col-span-5 space-y-3" data-testid="doc-right-column">
           <section className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>

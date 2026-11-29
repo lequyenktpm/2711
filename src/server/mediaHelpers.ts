@@ -817,12 +817,12 @@ export async function translateLinesWithGeminiOrFree(
 }
 
 export const ELEVENLABS_DEFAULT_VOICES = [
-  { id: '21m00Tcm4TlvDq8ikWAM', label: 'Rachel (US Female · Tự nhiên rõ)', lang: 'en-US' },
-  { id: 'EXAVITQu4vr4xnSDxMaL', label: 'Sarah / Bella (Soft Narration)', lang: 'en-US' },
-  { id: 'pNInz6obpgDQGcFmaJgB', label: 'Adam (US Male · Thuyết minh)', lang: 'en-US' },
-  { id: 'ErXwobaYiN019PkySvjV', label: 'Antoni (Warm Male)', lang: 'en-US' },
-  { id: 'TxGEqnHWrfWFTfGW9XjX', label: 'Josh (Young Energetic Male)', lang: 'en-US' },
-  { id: 'N2lVS1w4EtoT3dr4eOWO', label: 'Callum (Storyteller)', lang: 'en-US' },
+  { id: '21m00Tcm4TlvDq8ikWAM', label: '[Nữ] Rachel (US Female · Tự nhiên rõ)', lang: 'en-US' },
+  { id: 'EXAVITQu4vr4xnSDxMaL', label: '[Nữ] Sarah / Bella (Soft Narration)', lang: 'en-US' },
+  { id: 'pNInz6obpgDQGcFmaJgB', label: '[Nam] Adam (US Male · Thuyết minh)', lang: 'en-US' },
+  { id: 'ErXwobaYiN019PkySvjV', label: '[Nam] Antoni (Warm Male)', lang: 'en-US' },
+  { id: 'TxGEqnHWrfWFTfGW9XjX', label: '[Nam] Josh (Young Energetic Male)', lang: 'en-US' },
+  { id: 'N2lVS1w4EtoT3dr4eOWO', label: '[Nam] Callum (Storyteller)', lang: 'en-US' },
 ];
 
 export async function synthesizeElevenLabsTtsBuffer(
