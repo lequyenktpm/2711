@@ -1,3 +1,4 @@
+import type { SubtitleDisplayConfig } from '../engine/types';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Player, PlayerRef } from '@remotion/player';
 import {
@@ -39,7 +40,6 @@ import {
   DocumentaryPreviewTarget,
   getDocumentaryDimensions,
 } from './documentary/DocumentarySvgTemplates';
-import { ApiKeyInlineControl } from './ApiKeyInlineControl';
 import { emitOutputUpdated } from './GlobalOutputPanel';
 import { PasteButton } from './PasteButton';
 import {
@@ -55,7 +55,6 @@ import {
   DocumentaryExportResult,
   DocumentaryPipelineProgress,
   DocumentaryPipelineStage,
-  generateDocumentaryStoryboardApi,
   renderAndVerifyDocumentaryMp4,
   resolveDocumentaryAssetsApi,
   sliceDocumentaryVideoApi,
@@ -88,6 +87,9 @@ import {
   ensureTemplatePayloadDefaults,
   getDocumentaryTemplateFallbackLabels,
   getSceneOverlays,
+  getDocumentarySceneFrames,
+  hasPowerPointVideo,
+  isPowerPointClipFile,
   normalizeDocumentaryLanguage,
   recalculateDocumentaryTiming,
 } from '../engine/documentarySchema';
@@ -154,13 +156,46 @@ const DEFAULT_EDGE_VOICE_BY_DOC_LANG: Record<DocumentaryLanguage, string> = {
   de: 'de-DE-KatjaNeural',
 };
 
+function attachSceneVideo(scene: DocumentaryScene, asset: DocumentaryAsset): DocumentaryScene {
+  return {
+    ...scene,
+    videoUrl: asset.url,
+    assetId: asset.id,
+    videoClipStartSec: undefined,
+    videoClipEndSec: undefined,
+    pptxUseEditableLayout: undefined,
+    pptxVideo: scene.pptxVideo || isPowerPointClipFile(asset.name),
+  };
+}
+
+function getNarrationTrackKey(board: DocumentaryStoryboard): string {
+  return JSON.stringify([
+    board.language,
+    board.scenes.map(({ id, narration, durationSec }) => [id, narration, durationSec]),
+  ]);
+}
+
 export const DocumentaryStudioTab: React.FC = () => {
   const [aspectRatio, setAspectRatio] = useState<DocumentaryAspectRatio>('16:9');
   const [resolution, setResolution] = useState<ExportResolutionId>('720p');
   const [fps, setFps] = useState<24 | 30>(30);
   const [language, setLanguage] = useState<DocumentaryLanguage>('ja');
   const [targetDurationMinutes, setTargetDurationMinutes] = useState<number>(1.0);
-  const [showNarrationCaption, setShowNarrationCaption] = useState<boolean>(true);
+  const [showNarrationCaption, setShowNarrationCaption] = useState(
+    () => loadPersistedSettings().documentary?.showNarrationCaption ?? true,
+  );
+  const [captionConfig, setCaptionConfig] = useState<SubtitleDisplayConfig>(
+    () => loadPersistedSettings().documentary?.captionConfig || {},
+  );
+  const handleToggleCaption = (visible: boolean) => {
+    setShowNarrationCaption(visible);
+    updatePersistedSettings({ documentary: { showNarrationCaption: visible } });
+  };
+  const updateCaptionConfig = (next: SubtitleDisplayConfig) => {
+    const config = { ...captionConfig, ...next };
+    setCaptionConfig(config);
+    updatePersistedSettings({ documentary: { captionConfig: config } });
+  };
 
   const [topicInput, setTopicInput] = useState<string>('');
   const [sourceUrlInput, setSourceUrlInput] = useState<string>('');
@@ -206,11 +241,6 @@ export const DocumentaryStudioTab: React.FC = () => {
     updatePersistedSettings({ documentary: { watermarkOutro: next } });
   }, []);
 
-  // Direct AI JSON generation from topic/source state
-  const [isGeneratingAiJson, setIsGeneratingAiJson] = useState<boolean>(false);
-  const [aiGenerateError, setAiGenerateError] = useState<string | null>(null);
-  const [showGeminiKeyPrompt, setShowGeminiKeyPrompt] = useState<boolean>(false);
-
   // TTS configuration (VOICEVOX for Japanese + Edge / Google / Polly / ElevenLabs / Gemini TTS)
   const [ttsProviders, setTtsProviders] = useState<TtsProviderItem[]>([]);
   const [ttsProvider, setTtsProvider] = useState<string>('voicevox');
@@ -233,8 +263,14 @@ export const DocumentaryStudioTab: React.FC = () => {
   const previewObjectUrlRef = useRef<string | null>(null);
 
   // Master audio state for Remotion Player + MP4 muxing
-  const [masterAudioFile, setMasterAudioFile] = useState<File | null>(null);
-  const [masterAudioUrl, setMasterAudioUrl] = useState<string | null>(null);
+  const [masterAudio, setMasterAudio] = useState<{ file: File; url: string; key: string } | null>(null);
+  const narrationTrackKey = useMemo(() => getNarrationTrackKey(storyboard), [storyboard.language, storyboard.scenes]);
+  const currentAudio = masterAudio?.key === narrationTrackKey ? masterAudio : null;
+  const masterAudioFile = currentAudio?.file ?? null;
+  const masterAudioUrl = currentAudio?.url ?? null;
+  useEffect(() => () => {
+    if (masterAudio) URL.revokeObjectURL(masterAudio.url);
+  }, [masterAudio]);
 
   // Web AI Strict Prompt + JSON output state
   const [promptMode, setPromptMode] = useState<'storyboard-json' | 'pptx-json-video'>('storyboard-json');
@@ -277,7 +313,12 @@ export const DocumentaryStudioTab: React.FC = () => {
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const fullVideoInputRef = useRef<HTMLInputElement | null>(null);
   const jsonTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [isSlicingFullVideo, setIsSlicingFullVideo] = useState<boolean>(false);
+  const [isSlicingFullVideo, setIsSlicingFullVideo] = useState(false);
+  const [pendingPresentationVideo, setPendingPresentationVideo] = useState<{ asset: DocumentaryAsset; durationSec: number } | null>(null);
+  const [slideStartsText, setSlideStartsText] = useState('');
+  const [slideStartsError, setSlideStartsError] = useState<string | null>(null);
+  const presentationVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pptxConversionRef = useRef<AbortController | null>(null);
 
   const strictWebAiPrompt = useMemo(
     () =>
@@ -497,15 +538,10 @@ export const DocumentaryStudioTab: React.FC = () => {
     [storyboard, fps, watermarkOutro],
   );
 
-  const replaceMasterAudio = useCallback((base64: string, mimeType: string, title: string) => {
+  const replaceMasterAudio = useCallback((base64: string, mimeType: string, board: DocumentaryStoryboard) => {
     const ext = mimeType.includes('wav') ? 'wav' : 'mp3';
-    const file = base64ToFile(base64, `${title || 'documentary-narration'}.${ext}`, mimeType);
-    const nextUrl = URL.createObjectURL(file);
-    setMasterAudioFile(file);
-    setMasterAudioUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return nextUrl;
-    });
+    const file = base64ToFile(base64, `${board.title || 'documentary-narration'}.${ext}`, mimeType);
+    setMasterAudio({ file, url: URL.createObjectURL(file), key: getNarrationTrackKey(board) });
     return file;
   }, []);
 
@@ -567,7 +603,13 @@ export const DocumentaryStudioTab: React.FC = () => {
     (updater: (prev: DocumentaryStoryboard) => DocumentaryStoryboard) => {
       setStoryboard((prev) => {
         const draft = updater(prev);
-        const timed = recalculateDocumentaryTiming(draft.scenes, draft.language);
+        const previousById = new Map(prev.scenes.map((scene) => [scene.id, scene]));
+        const timed = recalculateDocumentaryTiming(draft.scenes.map((scene) => {
+          const previous = previousById.get(scene.id);
+          return previous && previous.narration !== scene.narration
+            ? { ...scene, actualAudioDurationSec: undefined, audioBase64: undefined, audioMimeType: undefined, captionTimings: undefined }
+            : scene;
+        }), draft.language);
         return {
           ...draft,
           aspectRatio,
@@ -583,7 +625,7 @@ export const DocumentaryStudioTab: React.FC = () => {
     (scene: DocumentaryScene) => {
       setSelectedSceneId(scene.id);
       if (playerRef.current) {
-        const frame = Math.max(0, Math.round(scene.startSec * fps));
+        const frame = Math.max(0, Math.round(scene.startSec * fps + 1e-8));
         playerRef.current.seekTo(frame);
       }
     },
@@ -645,7 +687,7 @@ export const DocumentaryStudioTab: React.FC = () => {
             return {
               ...withAssets,
               scenes: withAssets.scenes.map((s) =>
-                s.id === targetScene.id ? { ...s, videoUrl: first.url, assetId: first.id } : s,
+                s.id === targetScene.id ? attachSceneVideo(s, first) : s,
               ),
             };
           });
@@ -727,7 +769,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         return {
           ...withAssets,
           scenes: withAssets.scenes.map((s) =>
-            s.id === targetScene.id ? { ...s, videoUrl: asset.url, assetId: asset.id } : s,
+            s.id === targetScene.id ? attachSceneVideo(s, asset) : s,
           ),
         };
       });
@@ -930,7 +972,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         workingAudioFile = replaceMasterAudio(
           ttsResult.masterAudioBase64,
           ttsResult.masterAudioMimeType,
-          workingStoryboard.title,
+          workingStoryboard,
         );
       }
 
@@ -950,6 +992,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         resolvedAssetsBySceneId: workingAssetMap,
         audioFile: workingAudioFile,
         showNarrationCaption,
+        captionConfig,
         watermarkOutro,
         onProgress: (info) => {
           currentStage = info.stage;
@@ -1070,7 +1113,7 @@ export const DocumentaryStudioTab: React.FC = () => {
       replaceMasterAudio(
         ttsResult.masterAudioBase64,
         ttsResult.masterAudioMimeType,
-        ttsResult.storyboard.title,
+        ttsResult.storyboard,
       );
       setPipeline({
         stage: 'done',
@@ -1149,7 +1192,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         workingAudioFile = replaceMasterAudio(
           ttsResult.masterAudioBase64,
           ttsResult.masterAudioMimeType,
-          workingStoryboard.title,
+          workingStoryboard,
         );
       }
 
@@ -1161,6 +1204,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         resolvedAssetsBySceneId,
         audioFile: workingAudioFile,
         showNarrationCaption,
+        captionConfig,
         watermarkOutro,
         onProgress: (info) => {
           setPipeline({
@@ -1302,12 +1346,9 @@ export const DocumentaryStudioTab: React.FC = () => {
           }),
           storyboard.language,
         );
-        setStoryboard({
-          ...storyboard,
-          totalDurationSec: reTimed.totalDurationSec,
-          scenes: reTimed.scenes,
-        });
-        replaceMasterAudio(merged.audioBase64, merged.mimeType, storyboard.title);
+        const nextBoard = { ...storyboard, totalDurationSec: reTimed.totalDurationSec, scenes: reTimed.scenes };
+        setStoryboard(nextBoard);
+        replaceMasterAudio(merged.audioBase64, merged.mimeType, nextBoard);
       } else {
         setStoryboard({
           ...storyboard,
@@ -1394,12 +1435,9 @@ export const DocumentaryStudioTab: React.FC = () => {
           }),
           storyboard.language,
         );
-        setStoryboard({
-          ...storyboard,
-          totalDurationSec: reTimed.totalDurationSec,
-          scenes: reTimed.scenes,
-        });
-        replaceMasterAudio(merged.audioBase64, merged.mimeType, storyboard.title);
+        const nextBoard = { ...storyboard, totalDurationSec: reTimed.totalDurationSec, scenes: reTimed.scenes };
+        setStoryboard(nextBoard);
+        replaceMasterAudio(merged.audioBase64, merged.mimeType, nextBoard);
       } else {
         setStoryboard({
           ...storyboard,
@@ -1442,9 +1480,10 @@ export const DocumentaryStudioTab: React.FC = () => {
       const targetSc = storyboard.scenes.find((s) => s.id === targetId) || selectedScene;
       if (targetSc) {
         setSelectedSceneId(targetSc.id);
-        const curGlobalFrame = playerRef.current?.getCurrentFrame?.() ?? Math.round(targetSc.startSec * fps);
-        const sceneStartFrame = Math.round(targetSc.startSec * fps);
-        const sceneFrames = Math.max(15, Math.round(targetSc.durationSec * fps));
+        const sceneStartFrame = storyboard.scenes.slice(0, targetSc.index)
+          .reduce((frames, scene) => frames + getDocumentarySceneFrames(scene, fps), 0);
+        const curGlobalFrame = playerRef.current?.getCurrentFrame?.() ?? sceneStartFrame;
+        const sceneFrames = getDocumentarySceneFrames(targetSc, fps);
         const rel = curGlobalFrame - sceneStartFrame;
         setFullscreenInitialFrame(
           rel >= 0 && rel < sceneFrames ? rel : Math.min(18, Math.floor(sceneFrames / 3)),
@@ -1575,7 +1614,7 @@ export const DocumentaryStudioTab: React.FC = () => {
           return Array.from(byId.values());
         });
       }
-      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...nextResolvedUrls }));
+      setResolvedAssetsBySceneId(nextResolvedUrls);
       setSelectedSceneId(nextBoard.scenes[0]?.id || '');
       setAspectRatio(nextBoard.aspectRatio);
       setLanguage(nextBoard.language);
@@ -1594,11 +1633,7 @@ export const DocumentaryStudioTab: React.FC = () => {
         setTtsProvider('edge');
         setTtsVoice(DEFAULT_EDGE_VOICE_BY_DOC_LANG[nextBoard.language]);
       }
-      setMasterAudioFile(null);
-      setMasterAudioUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      setMasterAudio(null);
       setExportResult(null);
     },
     [ttsProvider],
@@ -1665,6 +1700,10 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
     setJsonValidationOk(true);
     setJsonValidationErrors([]);
+    pptxConversionRef.current?.abort();
+    setLinkedPptxFile(null);
+    setPptxConvertNotice(null);
+    setPendingPresentationVideo(null);
 
     // Automatically resolve assetId / assetPath against storyboard.assets and existing Studio assets
     const resolved = resolveExistingAssetsForStoryboard(res.storyboard, assets);
@@ -2023,38 +2062,6 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
   };
 
-  // Direct AI JSON generation from "Chủ đề, bài viết hoặc tư liệu gốc" (also supports empty topic!)
-  const handleGenerateAiStoryboard = async () => {
-    setIsGeneratingAiJson(true);
-    setAiGenerateError(null);
-    setPipelineError(null);
-    setMediaActionNotice(null);
-    setShowGeminiKeyPrompt(false);
-
-    try {
-      const res = await generateDocumentaryStoryboardApi({
-        topicOrSource: topicInput,
-        language,
-        aspectRatio,
-        targetDurationMinutes,
-      });
-      const ok = applyJsonTextToStoryboard(res.rawJson, true, true);
-      if (ok) {
-        setJsonApplyNotice(
-          `AI (${res.modelUsed || 'Gemini'}) đã tạo & nạp ${res.storyboard.scenes.length} cảnh (${res.storyboard.totalDurationSec.toFixed(1)}s).`,
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Lỗi khi gọi AI tạo Storyboard JSON.';
-      setAiGenerateError(msg);
-      if ((err as Error & { needsApiKey?: boolean })?.needsApiKey) {
-        setShowGeminiKeyPrompt(true);
-      }
-    } finally {
-      setIsGeneratingAiJson(false);
-    }
-  };
-
   const handleImportJsonFile = async (file: File | null) => {
     if (!file) return;
     setPipelineError(null);
@@ -2079,6 +2086,8 @@ export const DocumentaryStudioTab: React.FC = () => {
           rawArchiveBytes: lowerName.endsWith('.pptx') ? bytes : undefined,
         });
 
+        pptxConversionRef.current?.abort();
+        setPendingPresentationVideo(null);
         setJsonValidationOk(true);
         setJsonValidationErrors([]);
         setLinkedPptxFile(
@@ -2086,22 +2095,18 @@ export const DocumentaryStudioTab: React.FC = () => {
             ? { fileName: imported.pptxEntry.fileName, bytes: imported.pptxEntry.bytes }
             : null,
         );
-        if (imported.audioEntry) {
-          const audioBytes = new Uint8Array(imported.audioEntry.bytes);
-          const audioFile = new File([audioBytes], imported.audioEntry.fileName, {
-            type: imported.audioEntry.mimeType,
-          });
-          setMasterAudioFile(audioFile);
-          setMasterAudioUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return URL.createObjectURL(audioFile);
-          });
-        }
         applyLoadedStoryboardState(
           imported.storyboard,
           imported.resolvedUrlsBySceneId,
           imported.uploadedAssets,
         );
+        if (imported.audioEntry) {
+          const audioBytes = new Uint8Array(imported.audioEntry.bytes);
+          const audioFile = new File([audioBytes], imported.audioEntry.fileName, {
+            type: imported.audioEntry.mimeType,
+          });
+          setMasterAudio({ file: audioFile, url: URL.createObjectURL(audioFile), key: getNarrationTrackKey(imported.storyboard) });
+        }
         setMediaReportItems(imported.missingMediaItems);
 
         const pptxNote = imported.pptxEntry ? ` · kèm PowerPoint (${imported.pptxEntry.fileName})` : '';
@@ -2116,6 +2121,9 @@ export const DocumentaryStudioTab: React.FC = () => {
             : summary,
         );
         setEditorSubTab('scenes');
+        if (imported.pptxEntry && imported.storyboard.scenes.some((scene) => scene.pptxSlideIndex !== undefined && !scene.videoUrl)) {
+          void convertPowerPointSlides(imported.pptxEntry);
+        }
         if (imported.missingMediaItems.length > 0) {
           void autoDownloadMissingMediaForBoard(imported.storyboard, imported.resolvedUrlsBySceneId);
         }
@@ -2153,72 +2161,46 @@ export const DocumentaryStudioTab: React.FC = () => {
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
-  const handleConvertLinkedPptxToSlides = async () => {
-    if (!linkedPptxFile) return;
+  const convertPowerPointSlides = async (file: { bytes: Uint8Array }) => {
+    pptxConversionRef.current?.abort();
+    const controller = new AbortController();
+    pptxConversionRef.current = controller;
     setIsConvertingPptx(true);
     setPptxConvertNotice(null);
     try {
       const res = await fetch('/api/documentary/convert-pptx', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/octet-stream' },
-        body: new Blob([new Uint8Array(linkedPptxFile.bytes)], {
-          type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-        }),
+        body: new Blob([new Uint8Array(file.bytes)]),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        available?: boolean;
-        reason?: string;
         error?: string;
         slides?: Array<{ slideIndex: number; asset: DocumentaryAsset }>;
       };
-
-      if (!res.ok || !data.ok || !data.slides || data.slides.length === 0) {
-        setPptxConvertNotice(
-          data.reason ||
-            data.error ||
-            'Chưa thể chuyển đổi trực tiếp .pptx trên server này. Hãy xuất .pptx → .mp4 từ PowerPoint rồi upload video vào từng cảnh hoặc đóng gói slide-*.mp4 trong file .zip.',
-        );
-        return;
+      if (controller.signal.aborted) return;
+      if (!res.ok || !data.slides?.length) {
+        throw new Error(data.error || 'Chưa dựng được ảnh slide bằng LibreOffice.');
       }
-
-      const newAssets = data.slides.map((s) => s.asset);
-      setAssets((prev) => [...newAssets, ...prev]);
-      const urlMap: Record<string, string> = {};
-      updateStoryboardTimed((prev) => ({
+      const stillByIndex = new Map(data.slides.map(({ slideIndex, asset }) => [slideIndex, asset.url]));
+      setStoryboard((prev) => ({
         ...prev,
-        scenes: prev.scenes.map((sc, idx) => {
-          const slideRes = data.slides!.find((s) => s.slideIndex === idx);
-          if (!slideRes) return sc;
-          urlMap[sc.id] = slideRes.asset.url;
-          return {
-            ...sc,
-            imageUrl: slideRes.asset.url,
-            assetId: slideRes.asset.id,
-            imageFit: 'contain',
-            denseVisualContent: true,
-            customPrimitives: undefined,
-            customCompositionData: {
-              ...(sc.customCompositionData || {}),
-              imageUrl: slideRes.asset.url,
-              assetId: slideRes.asset.id,
-              imageFit: 'contain',
-              denseVisualContent: true,
-              pptxNativeSlide: false,
-            },
-          };
+        scenes: prev.scenes.map((scene) => {
+          const url = scene.pptxSlideIndex === undefined ? undefined : stillByIndex.get(scene.pptxSlideIndex);
+          return url ? { ...scene, pptxStillUrl: url } : scene;
         }),
       }));
-      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...urlMap }));
-      setPptxConvertNotice(
-        `Đã render chuẩn ${data.slides.length} slide từ PowerPoint (.pptx) bằng LibreOffice & gắn vào các cảnh!`,
-      );
+      setPptxConvertNotice(`Đã dựng ảnh tĩnh cho ${data.slides.length} slide bằng LibreOffice.`);
     } catch (err) {
-      setPptxConvertNotice(
-        err instanceof Error ? err.message : 'Lỗi kết nối khi chuyển đổi .pptx.',
-      );
+      if (!controller.signal.aborted) {
+        setPptxConvertNotice(`${err instanceof Error ? err.message : 'Lỗi dựng ảnh slide.'} Đang dùng bố cục OOXML hoặc clip đã gắn.`);
+      }
     } finally {
-      setIsConvertingPptx(false);
+      if (pptxConversionRef.current === controller) {
+        pptxConversionRef.current = null;
+        setIsConvertingPptx(false);
+      }
     }
   };
 
@@ -2239,54 +2221,57 @@ export const DocumentaryStudioTab: React.FC = () => {
 
   const handleUploadFullPresentationVideo = async (file: File | null) => {
     if (!file) return;
-    setIsSlicingFullVideo(true);
     setPipelineError(null);
     setPptxConvertNotice(null);
-    setMediaActionNotice(null);
+    setIsSlicingFullVideo(true);
+    setSlideStartsError(null);
+    setPendingPresentationVideo(null);
+    setSlideStartsText('');
     try {
-      const { asset, durationSec } = await sliceDocumentaryVideoApi(file);
-      setAssets((prev) => [asset, ...prev]);
-      const nextUrlMap: Record<string, string> = {};
-      updateStoryboardTimed((prev) => {
-        const nextScenes = assignFullVideoSegmentsToScenes(
-          prev.scenes,
-          asset.url,
-          durationSec,
-          asset.id,
-        );
-        for (const sc of nextScenes) {
-          nextUrlMap[sc.id] = asset.url;
-        }
-        return {
-          ...prev,
-          scenes: nextScenes,
-        };
-      });
-      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...nextUrlMap }));
-      const msg = `Đã nạp video PowerPoint (${file.name} · ${durationSec.toFixed(1)}s) & tự chia khớp mốc từng cảnh ở chế độ Khớp Audio (fit-speed) — animation gốc 100%, không lẫn slide!`;
-      setMediaActionNotice(msg);
-      setPptxConvertNotice(msg);
-      setSceneStatusMsg(msg);
+      setPendingPresentationVideo(await sliceDocumentaryVideoApi(file));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Lỗi khi xử lý video MP4 PowerPoint.';
-      setPipelineError(msg);
-      setPptxConvertNotice(msg);
+      setPipelineError(err instanceof Error ? err.message : 'Lỗi khi xử lý MP4 PowerPoint.');
     } finally {
       setIsSlicingFullVideo(false);
     }
   };
 
+  const applyPresentationVideo = () => {
+    if (!pendingPresentationVideo) return;
+    try {
+      const starts = slideStartsText.trim().split(/[\s,]+/).filter(Boolean).map((value) =>
+        /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN,
+      );
+      const { asset, durationSec } = pendingPresentationVideo;
+      const sourceScenes = [...storyboard.scenes].sort(
+        (a, b) => (a.pptxSlideIndex ?? a.index) - (b.pptxSlideIndex ?? b.index),
+      );
+      const assigned = assignFullVideoSegmentsToScenes(sourceScenes, asset.url, durationSec, starts);
+      const segmentsByScene = new Map(assigned.map((scene) => [scene.id, scene]));
+      setStoryboard((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((scene) => segmentsByScene.get(scene.id) || scene),
+      }));
+      setAssets((prev) => [asset, ...prev]);
+      setPendingPresentationVideo(null);
+      const message = `Đã gắn ${assigned.length} đoạn MP4 theo mốc chuyển slide. Mỗi đoạn sẽ co giãn theo thời lượng lời bình của cảnh.`;
+      setPptxConvertNotice(message);
+      setMediaActionNotice(message);
+    } catch (err) {
+      setSlideStartsError(err instanceof Error ? err.message : 'Mốc chuyển slide không hợp lệ.');
+    }
+  };
+
   const handleResetStarter = () => {
+    pptxConversionRef.current?.abort();
+    setPendingPresentationVideo(null);
+    setPptxConvertNotice(null);
     const starter = createStarterDocumentaryStoryboard(aspectRatio);
     setStoryboard(starter);
     setLinkedPptxFile(null);
     setLanguage(starter.language);
     setSelectedSceneId(starter.scenes[0]?.id || '');
-    setMasterAudioFile(null);
-    setMasterAudioUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
+    setMasterAudio(null);
     setExportResult(null);
     setPipelineError(null);
     setJsonApplyNotice(null);
@@ -2393,48 +2378,18 @@ export const DocumentaryStudioTab: React.FC = () => {
             </div>
 
             <div>
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Chủ đề, bài viết hoặc tư liệu gốc (tự do mọi chủ đề — hoặc để trống để AI tự đề xuất)
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setShowGeminiKeyPrompt((v) => !v)}
-                  data-testid="doc-toggle-gemini-key-btn"
-                  className="text-[11px] font-medium text-indigo-700 hover:underline"
-                >
-                  {showGeminiKeyPrompt ? 'Ẩn Gemini API Key' : 'Cấu hình Gemini API Key'}
-                </button>
-              </div>
+              <label htmlFor="doc-topic-input" className="block text-xs font-medium text-slate-700 mb-1.5">
+                Chủ đề, bài viết hoặc tư liệu gốc
+              </label>
               <textarea
-                rows={3}
+                id="doc-topic-input"
+                rows={5}
                 value={topicInput}
                 onChange={(e) => setTopicInput(e.target.value)}
                 data-testid="doc-topic-textarea"
-                placeholder="Nhập bất kỳ chủ đề nào bạn muốn (gợi ý mở: khoa học, công nghệ, lịch sử, đời sống, tài chính, nghệ thuật, kỹ năng... — không giới hạn) hoặc ĐỂ TRỐNG để AI tự chọn 1 đề tài thú vị."
+                placeholder="Dán cả bài viết, kịch bản hoặc đoạn tư liệu, hoặc nhập một chủ đề. Để trống để Web AI tự đề xuất."
                 className="w-full px-3 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500"
               />
-              {(showGeminiKeyPrompt || aiGenerateError) && (
-                <div className="mt-2 space-y-2">
-                  {aiGenerateError && (
-                    <div
-                      data-testid="doc-ai-generate-error"
-                      className="text-xs bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-3 py-2"
-                    >
-                      {aiGenerateError}
-                    </div>
-                  )}
-                  {showGeminiKeyPrompt && (
-                    <ApiKeyInlineControl
-                      provider="gemini"
-                      compact
-                      onSaved={() => {
-                        setAiGenerateError(null);
-                      }}
-                    />
-                  )}
-                </div>
-              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -2706,22 +2661,6 @@ export const DocumentaryStudioTab: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={isGeneratingAiJson || isRunningPipeline}
-                  onClick={() => void handleGenerateAiStoryboard()}
-                  data-testid="doc-ai-generate-json-btn"
-                  title="Tự động gọi AI tạo kịch bản Storyboard JSON ngay từ ô Chủ đề/tư liệu (hoặc để trống để AI tự chọn chủ đề)"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  {isGeneratingAiJson ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
-                  )}
-                  <span>{isGeneratingAiJson ? 'AI đang tạo JSON...' : 'AI tạo JSON'}</span>
-                </button>
-
-                <button
-                  type="button"
                   onClick={() => void handleCopyStrictPrompt('storyboard-json')}
                   data-testid="doc-copy-prompt-quick-btn"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
@@ -2775,7 +2714,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   disabled={isSlicingFullVideo || isRunningPipeline}
                   onClick={() => fullVideoInputRef.current?.click()}
                   data-testid="doc-upload-full-pptx-video-btn"
-                  title="Xuất 1 file .mp4 toàn bộ bài trình chiếu từ PowerPoint rồi nạp vào đây: hệ thống tự chia mốc từng slide & co giãn tốc độ khớp 100% Audio TTS từng cảnh"
+                  title="Nạp MP4 cả bài và đánh dấu các thời điểm chuyển slide"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   {isSlicingFullVideo ? (
@@ -2785,8 +2724,8 @@ export const DocumentaryStudioTab: React.FC = () => {
                   )}
                   <span>
                     {isSlicingFullVideo
-                      ? 'Đang chia video MP4...'
-                      : 'Nạp MP4 PowerPoint → Tự chia & khớp Audio'}
+                      ? 'Đang nạp MP4...'
+                      : 'Nạp MP4 PowerPoint'}
                   </span>
                 </button>
 
@@ -2854,11 +2793,35 @@ export const DocumentaryStudioTab: React.FC = () => {
                 )}
               </div>
 
+              {pendingPresentationVideo && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 space-y-2">
+                  <video ref={presentationVideoRef} src={pendingPresentationVideo.asset.url} muted controls className="w-full max-h-52 rounded bg-black" />
+                  <label htmlFor="doc-slide-starts" className="block text-xs text-slate-700">
+                    Mốc bắt đầu slide 2 trở đi (giây, từ đầu MP4). Nhập {storyboard.scenes.length - 1} mốc theo thứ tự trong video.
+                  </label>
+                  <input
+                    id="doc-slide-starts"
+                    value={slideStartsText}
+                    onChange={(e) => setSlideStartsText(e.target.value)}
+                    placeholder="Ví dụ 5.2, 13.75, 21"
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                  />
+                  {slideStartsError && <p role="alert" className="text-xs text-rose-700">{slideStartsError}</p>}
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <button type="button" className="rounded border bg-white px-2 py-1.5" onClick={() => {
+                      const time = presentationVideoRef.current?.currentTime;
+                      if (time !== undefined) setSlideStartsText((value) => [value.trim(), time.toFixed(3)].filter(Boolean).join(' '));
+                    }}>Thêm mốc đang xem</button>
+                    <button type="button" className="rounded bg-emerald-700 px-2 py-1.5 text-white" onClick={applyPresentationVideo}>Gắn theo mốc</button>
+                    <button type="button" className="rounded px-2 py-1.5" onClick={() => setPendingPresentationVideo(null)}>Hủy</button>
+                  </div>
+                </div>
+              )}
               {linkedPptxFile && (
                 <div className="space-y-2 text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="min-w-0">
-                      Đã liên kết PowerPoint: <strong className="font-mono">{linkedPptxFile.fileName}</strong> — đang dựng lại bố cục từng slide bằng bộ đọc OOXML. Nếu cần giữ 100% animation/hiệu ứng gốc của PowerPoint, hãy dùng nút chuyển LibreOffice (khi chạy trên máy có LibreOffice) hoặc xuất <strong className="font-mono">.pptx → .mp4</strong> từ PowerPoint rồi upload/đính kèm <span className="font-mono">slide-*.mp4</span> vào từng cảnh.
+                      PowerPoint: <strong className="font-mono">{linkedPptxFile.fileName}</strong>. LibreOffice dựng ảnh tĩnh cho từng slide. Để giữ hiệu ứng gốc, nạp MP4 xuất từ PowerPoint và đánh dấu mốc chuyển slide, hoặc gắn clip riêng cho từng cảnh.
                     </span>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
@@ -2874,12 +2837,12 @@ export const DocumentaryStudioTab: React.FC = () => {
                       <button
                         type="button"
                         disabled={isConvertingPptx}
-                        onClick={() => void handleConvertLinkedPptxToSlides()}
+                        onClick={() => void convertPowerPointSlides(linkedPptxFile)}
                         data-testid="doc-convert-pptx-btn"
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-sky-700 hover:bg-sky-800 disabled:opacity-50 rounded-md whitespace-nowrap"
                       >
                         {isConvertingPptx ? <Loader2 className="w-3 h-3 animate-spin" /> : <Film className="w-3 h-3" />}
-                        <span>{isConvertingPptx ? 'Đang chuyển PPTX...' : 'Render slide chuẩn (LibreOffice)'}</span>
+                        <span>{isConvertingPptx ? 'Đang chuyển PPTX...' : 'Dựng ảnh slide (LibreOffice)'}</span>
                       </button>
                       <button
                         type="button"
@@ -3047,150 +3010,6 @@ export const DocumentaryStudioTab: React.FC = () => {
                 <strong className="text-slate-700">Download Media / Upload bổ sung</strong> nếu còn thiếu → 4.{' '}
                 <strong className="text-slate-700">Tạo video tự động</strong> (Remotion render).
               </p>
-            </div>
-          </section>
-
-          {/* Watermark & Outro Configuration (Synced with Preview & MP4 Export) */}
-          <section
-            data-testid="doc-watermark-outro-section"
-            className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-bold text-slate-900">
-                Watermark &amp; Outro (Tùy chọn)
-              </div>
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  data-testid="doc-watermark-enabled-checkbox"
-                  checked={watermarkOutro.watermarkEnabled}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      watermarkEnabled: e.target.checked,
-                    })
-                  }
-                  className="rounded border-slate-300 text-amber-600"
-                />
-                <span>Bật Watermark xuyên suốt video</span>
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div>
-                <label className="block text-[11px] text-slate-600 mb-1">
-                  Nội dung Watermark
-                </label>
-                <input
-                  type="text"
-                  disabled={!watermarkOutro.watermarkEnabled}
-                  data-testid="doc-watermark-text-input"
-                  value={watermarkOutro.watermarkText}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      watermarkText: e.target.value,
-                    })
-                  }
-                  placeholder="@DocumentaryStudio"
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg disabled:opacity-50"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-600 mb-1">Góc đặt</label>
-                <select
-                  disabled={!watermarkOutro.watermarkEnabled}
-                  data-testid="doc-watermark-corner-select"
-                  value={watermarkOutro.watermarkCorner}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      watermarkCorner: e.target.value as WatermarkCorner,
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg disabled:opacity-50"
-                >
-                  <option value="bottom-right">Dưới phải</option>
-                  <option value="bottom-left">Dưới trái</option>
-                  <option value="top-right">Trên phải</option>
-                  <option value="top-left">Trên trái</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-600 mb-1">
-                  Độ mờ / Opacity ({Math.round(watermarkOutro.watermarkOpacity * 100)}%)
-                </label>
-                <input
-                  type="range"
-                  disabled={!watermarkOutro.watermarkEnabled}
-                  min={0.15}
-                  max={1}
-                  step={0.05}
-                  value={watermarkOutro.watermarkOpacity}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      watermarkOpacity: Number(e.target.value),
-                    })
-                  }
-                  className="w-full accent-amber-600 mt-1.5 disabled:opacity-50"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
-              <div>
-                <label className="block text-[11px] text-slate-600 mb-1">Outro dòng 1</label>
-                <input
-                  type="text"
-                  data-testid="doc-outro-line1-input"
-                  value={watermarkOutro.outroLine1}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      outroLine1: e.target.value,
-                    })
-                  }
-                  placeholder="Cảm ơn bạn đã theo dõi!"
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-600 mb-1">Outro dòng 2</label>
-                <input
-                  type="text"
-                  data-testid="doc-outro-line2-input"
-                  value={watermarkOutro.outroLine2}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      outroLine2: e.target.value,
-                    })
-                  }
-                  placeholder="Đăng ký kênh để xem thêm"
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-600 mb-1">
-                  Thời lượng Outro ({watermarkOutro.outroSeconds}s)
-                </label>
-                <input
-                  type="range"
-                  data-testid="doc-outro-seconds-range"
-                  min={0}
-                  max={8}
-                  step={0.5}
-                  value={watermarkOutro.outroSeconds}
-                  onChange={(e) =>
-                    handleChangeWatermarkOutro({
-                      ...watermarkOutro,
-                      outroSeconds: Number(e.target.value),
-                    })
-                  }
-                  className="w-full accent-amber-600 mt-1.5"
-                />
-              </div>
             </div>
           </section>
 
@@ -4219,12 +4038,40 @@ export const DocumentaryStudioTab: React.FC = () => {
                             <Upload className="w-3.5 h-3.5" />
                             <span>Upload Video / Ảnh</span>
                           </button>
+                          {(selectedScene.pptxStillUrl || hasPowerPointVideo(selectedScene) || selectedScene.pptxUseEditableLayout) && (
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateSelectedScene({ pptxUseEditableLayout: !selectedScene.pptxUseEditableLayout })}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                            >
+                              {selectedScene.pptxUseEditableLayout ? 'Dùng ảnh / video PowerPoint' : 'Dùng bố cục chỉnh sửa'}
+                            </button>
+                          )}
                           {selectedScene.videoUrl && (
                             <button
                               type="button"
-                              onClick={() =>
-                                handleUpdateSelectedScene({ videoUrl: undefined })
-                              }
+                              onClick={() => {
+                                const linkedVideo = storyboard.assets?.find((asset) => asset.kind === 'video' && asset.url === selectedScene.videoUrl);
+                                handleUpdateSelectedScene({
+                                  videoUrl: undefined,
+                                  videoClipStartSec: undefined,
+                                  videoClipEndSec: undefined,
+                                  pptxVideo: undefined,
+                                  ...(linkedVideo && {
+                                    assetId: selectedScene.assetId === linkedVideo.id ? undefined : selectedScene.assetId,
+                                    assetPath: linkedVideo.assetPath && selectedScene.assetPath === linkedVideo.assetPath ? undefined : selectedScene.assetPath,
+                                    archivalPhotoData: selectedScene.archivalPhotoData?.assetId === linkedVideo.id
+                                      ? { ...selectedScene.archivalPhotoData, assetId: undefined }
+                                      : selectedScene.archivalPhotoData,
+                                    customCompositionData: selectedScene.customCompositionData?.assetId === linkedVideo.id
+                                      ? { ...selectedScene.customCompositionData, assetId: undefined }
+                                      : selectedScene.customCompositionData,
+                                    documentZoomData: selectedScene.documentZoomData?.assetId === linkedVideo.id
+                                      ? { ...selectedScene.documentZoomData, assetId: undefined }
+                                      : selectedScene.documentZoomData,
+                                  }),
+                                });
+                              }}
                               data-testid="doc-scene-remove-video-btn"
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg whitespace-nowrap"
                             >
@@ -4694,7 +4541,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   <input
                     type="checkbox"
                     checked={showNarrationCaption}
-                    onChange={(e) => setShowNarrationCaption(e.target.checked)}
+                    onChange={(e) => handleToggleCaption(e.target.checked)}
                     className="rounded border-slate-300"
                   />
                   <span>Phụ đề lời bình</span>
@@ -4725,6 +4572,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                   resolvedAssetsBySceneId,
                   audioUrl: masterAudioUrl,
                   showNarrationCaption,
+                  captionConfig,
                   watermarkOutro,
                   selectedTarget: previewSelectedTarget,
                   onSelectTarget: handlePreviewSelectTarget,
@@ -4761,7 +4609,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                     onUpdateScene={handleInlineUpdateScene}
                     onApplyCaptionTransformAll={handleApplyCaptionTransformAll}
                     onClearSceneMedia={handleClearSceneMedia}
-                    onToggleCaption={setShowNarrationCaption}
+                    onToggleCaption={handleToggleCaption}
                     onSelectTarget={setPreviewSelectedTarget}
                     onOpenFullscreen={() => openFullscreenEditor(targetScene.id)}
                   />
@@ -4848,7 +4696,7 @@ export const DocumentaryStudioTab: React.FC = () => {
 
                 <button
                   type="button"
-                  disabled={isRunningPipeline}
+                  disabled={isRunningPipeline || isConvertingPptx}
                   onClick={() => void handleManualRenderMp4()}
                   data-testid="doc-render-mp4-btn"
                   className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
@@ -4870,6 +4718,174 @@ export const DocumentaryStudioTab: React.FC = () => {
               )}
             </div>
           </section>
+
+          <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-2" data-testid="doc-caption-settings">
+            <h2 className="text-xs font-bold text-slate-900">Tùy chỉnh phụ đề</h2>
+            <div className="grid grid-cols-3 gap-2 text-xs text-slate-700">
+              <label>Vị trí
+                <select value={captionConfig.position ?? 'bottom'} onChange={(e) => updateCaptionConfig({ position: e.target.value as SubtitleDisplayConfig['position'] })} className="mt-1 w-full rounded border border-slate-200 p-1">
+                  <option value="top">Trên</option><option value="center">Giữa</option><option value="bottom">Dưới</option>
+                </select>
+              </label>
+              <label>Cỡ chữ
+                <select value={captionConfig.size ?? 'md'} onChange={(e) => updateCaptionConfig({ size: e.target.value as SubtitleDisplayConfig['size'] })} className="mt-1 w-full rounded border border-slate-200 p-1">
+                  <option value="sm">Nhỏ</option><option value="md">Vừa</option><option value="lg">Lớn</option><option value="xl">Rất lớn</option>
+                </select>
+              </label>
+              <label>Kiểu nền
+                <select value={captionConfig.boxStyle ?? 'card'} onChange={(e) => updateCaptionConfig({ boxStyle: e.target.value as SubtitleDisplayConfig['boxStyle'] })} className="mt-1 w-full rounded border border-slate-200 p-1">
+                  <option value="card">Hộp</option><option value="pill">Bo tròn</option><option value="clean">Chữ viền</option>
+                </select>
+              </label>
+            </div>
+            <p className="text-[11px] text-slate-500">Để chỉnh riêng từng cảnh, bấm vào phụ đề trên preview hoặc kéo phụ đề trong chế độ toàn màn hình.</p>
+          </section>
+
+          {/* Watermark & Outro Configuration (Synced with Preview & MP4 Export) */}
+          <section
+            data-testid="doc-watermark-outro-section"
+            className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-900">
+                Watermark &amp; Outro (Tùy chọn)
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="doc-watermark-enabled-checkbox"
+                  checked={watermarkOutro.watermarkEnabled}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkEnabled: e.target.checked,
+                    })
+                  }
+                  className="rounded border-slate-300 text-amber-600"
+                />
+                <span>Bật Watermark xuyên suốt video</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">
+                  Nội dung Watermark
+                </label>
+                <input
+                  type="text"
+                  disabled={!watermarkOutro.watermarkEnabled}
+                  data-testid="doc-watermark-text-input"
+                  value={watermarkOutro.watermarkText}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkText: e.target.value,
+                    })
+                  }
+                  placeholder="@DocumentaryStudio"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Góc đặt</label>
+                <select
+                  disabled={!watermarkOutro.watermarkEnabled}
+                  data-testid="doc-watermark-corner-select"
+                  value={watermarkOutro.watermarkCorner}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkCorner: e.target.value as WatermarkCorner,
+                    })
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg disabled:opacity-50"
+                >
+                  <option value="bottom-right">Dưới phải</option>
+                  <option value="bottom-left">Dưới trái</option>
+                  <option value="top-right">Trên phải</option>
+                  <option value="top-left">Trên trái</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">
+                  Độ mờ / Opacity ({Math.round(watermarkOutro.watermarkOpacity * 100)}%)
+                </label>
+                <input
+                  type="range"
+                  disabled={!watermarkOutro.watermarkEnabled}
+                  min={0.15}
+                  max={1}
+                  step={0.05}
+                  value={watermarkOutro.watermarkOpacity}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      watermarkOpacity: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-amber-600 mt-1.5 disabled:opacity-50"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Outro dòng 1</label>
+                <input
+                  type="text"
+                  data-testid="doc-outro-line1-input"
+                  value={watermarkOutro.outroLine1}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      outroLine1: e.target.value,
+                    })
+                  }
+                  placeholder="Cảm ơn bạn đã theo dõi!"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">Outro dòng 2</label>
+                <input
+                  type="text"
+                  data-testid="doc-outro-line2-input"
+                  value={watermarkOutro.outroLine2}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      outroLine2: e.target.value,
+                    })
+                  }
+                  placeholder="Đăng ký kênh để xem thêm"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-600 mb-1">
+                  Thời lượng Outro ({watermarkOutro.outroSeconds}s)
+                </label>
+                <input
+                  type="range"
+                  data-testid="doc-outro-seconds-range"
+                  min={0}
+                  max={8}
+                  step={0.5}
+                  value={watermarkOutro.outroSeconds}
+                  onChange={(e) =>
+                    handleChangeWatermarkOutro({
+                      ...watermarkOutro,
+                      outroSeconds: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-amber-600 mt-1.5"
+                />
+              </div>
+            </div>
+          </section>
+
+
 
           {/* Status & Progress Panel directly BELOW Render Buttons */}
           {(pipeline.stage !== 'idle' || pipelineError) && (
@@ -5056,6 +5072,8 @@ export const DocumentaryStudioTab: React.FC = () => {
           resolvedImageUrl={resolvedAssetsBySceneId[selectedScene.id]}
           resolvedAssetsBySceneId={resolvedAssetsBySceneId}
           showNarrationCaption={showNarrationCaption}
+          captionConfig={captionConfig}
+          useDrawableFallback={storyboard.visualFallbackRequired}
           initialTarget={previewSelectedTarget}
           initialLocalFrame={fullscreenInitialFrame}
           onSelectSceneId={(nextId) => {
@@ -5065,7 +5083,7 @@ export const DocumentaryStudioTab: React.FC = () => {
           onSelectTarget={setPreviewSelectedTarget}
           onUpdateScene={handleInlineUpdateScene}
           onApplyCaptionTransformAll={handleApplyCaptionTransformAll}
-          onToggleCaption={setShowNarrationCaption}
+          onToggleCaption={handleToggleCaption}
           onClose={() => setFullscreenEditorOpen(false)}
         />
       )}

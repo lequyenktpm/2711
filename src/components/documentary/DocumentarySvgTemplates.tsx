@@ -12,12 +12,14 @@ import {
   TimelineComparisonPayload,
   getDocumentaryTemplateFallbackLabels,
   getSceneOverlays,
+  getPowerPointStill,
+  hasPowerPointVideo,
 } from '../../engine/documentarySchema';
 import { resolveActiveCaptionTextAtTime } from '../../engine/documentaryCaptionSync';
 import { getCustomComponentByVariant } from '../../engine/customComponentStore';
 import { getLocalizedOutroDefaults } from '../../engine/eduStudioEffects';
 import type { VectorPrimitive } from '../../engine/customComponentTypes';
-import type { WatermarkOutroConfig } from '../../engine/types';
+import type { SubtitleDisplayConfig, WatermarkOutroConfig } from '../../engine/types';
 
 export function safeSvgId(raw: string): string {
   return String(raw || 's').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -41,6 +43,9 @@ export interface DocumentarySvgRenderProps {
   language?: DocumentaryLanguage;
   resolvedImageUrl?: string;
   hasVideoBackdrop?: boolean;
+  powerpointStillUrl?: string;
+  captionConfig?: SubtitleDisplayConfig;
+  useDrawableFallback?: boolean;
   showNarrationCaption?: boolean;
   selectedTarget?: DocumentaryPreviewTarget | null;
   onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
@@ -3494,67 +3499,83 @@ const ComponentOverlaySvg: React.FC<{
 
 // ── Lower-Third Synchronized Narration Caption ───────────────────────────────
 
+const CAPTION_FONT = "'Plus Jakarta Sans', 'Hiragino Sans', 'Yu Gothic', sans-serif";
+let captionMeasureContext: CanvasRenderingContext2D | null | undefined;
+const captionMeasurements = new Map<string, number>();
+
+function measureCaptionLine(line: string, fontSize: number): number {
+  const key = `${fontSize}:${line}`;
+  const cached = captionMeasurements.get(key);
+  if (cached !== undefined) return cached;
+  if (captionMeasureContext === undefined && typeof document !== 'undefined') {
+    captionMeasureContext = document.createElement('canvas').getContext('2d');
+  }
+  if (captionMeasureContext) captionMeasureContext.font = `500 ${fontSize}px ${CAPTION_FONT}`;
+  const width = captionMeasureContext?.measureText(line).width ??
+    Array.from(line).reduce((sum, char) => sum + (/[^\u0000-\u02ff]/.test(char) ? 1 : 0.56), 0) * fontSize;
+  if (captionMeasurements.size >= 1000) captionMeasurements.clear();
+  captionMeasurements.set(key, width);
+  return width;
+}
+
 export function computeNarrationCaptionBox(
   scene: Pick<DocumentaryScene, 'captionTransform'>,
   aspectRatio: DocumentaryAspectRatio,
-  lineCount = 1,
-): {
-  boxX: number;
-  boxY: number;
-  boxW: number;
-  boxH: number;
-  scale: number;
-  isCompact: boolean;
-  width: number;
-  height: number;
-} {
+  lineText: string,
+  config?: SubtitleDisplayConfig,
+) {
   const { width, height } = getDocumentaryDimensions(aspectRatio);
-  const isPortrait = aspectRatio === '9:16' || aspectRatio === '4:5';
-  const isCompact = aspectRatio !== '16:9';
   const scale = Math.max(0.65, Math.min(1.6, scene.captionTransform?.scale ?? 1));
-  const baseW = isCompact ? width - 84 : width - 320;
-  const baseH = lineCount > 1 ? 104 : 72;
-  const boxW = Math.min(width - 24, baseW * scale);
-  const boxH = Math.min(height * 0.45, baseH * scale);
-  // Higher default baseline so subtitles stay clearly visible above mobile/YouTube player UI
-  const defaultBottomGap = isPortrait ? 142 : 96;
-  const defaultX = (width - boxW) / 2;
-  const defaultY = height - boxH - defaultBottomGap;
+  const size = { sm: 0.85, md: 1, lg: 1.2, xl: 1.4 }[config?.size ?? 'md'] ?? 1;
+  const fontSize = Math.round((aspectRatio === '16:9' ? 27 : 26) * scale * size);
+  const padX = Math.round(20 * scale);
+  const padY = Math.round(10 * scale);
+  const maxTextWidth = width - 2 * (padX + 24);
+  const lines: string[] = [];
+  let line = '';
+  const segments = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(lineText);
+  for (const { segment } of segments) {
+    const candidate = line + segment;
+    if (line && measureCaptionLine(candidate.trimEnd(), fontSize) > maxTextWidth) {
+      lines.push(line.trimEnd());
+      line = segment.trimStart();
+    } else {
+      line = candidate;
+    }
+  }
+  if (line.trim()) lines.push(line.trimEnd());
+  const longestLine = Math.max(0, ...lines.map((text) => measureCaptionLine(text, fontSize)));
+  const boxW = Math.ceil(Math.min(maxTextWidth, longestLine) + 2 * padX);
+  const lineGap = Math.round(fontSize * 1.28);
+  const boxH = Math.max(1, lines.length) * lineGap + 2 * padY;
+  const bottomGap = Math.round(height * 0.105);
+  const defaultY = config?.position === 'top'
+    ? bottomGap
+    : config?.position === 'center'
+      ? (height - boxH) / 2
+      : height - boxH - bottomGap;
   const dx = ((scene.captionTransform?.offsetX ?? 0) / 100) * width;
   const dy = ((scene.captionTransform?.offsetY ?? 0) / 100) * height;
-  const boxX = Math.max(12, Math.min(width - boxW - 12, defaultX + dx));
+  const boxX = Math.max(12, Math.min(width - boxW - 12, (width - boxW) / 2 + dx));
   const boxY = Math.max(12, Math.min(height - boxH - 12, defaultY + dy));
-  return { boxX, boxY, boxW, boxH, scale, isCompact, width, height };
+  return { boxX, boxY, boxW, boxH, scale, width, height, lines, fontSize, lineGap, padX, firstY: boxY + padY + fontSize };
 }
 
 const NarrationCaptionOverlay: React.FC<{
   scene: DocumentaryScene;
   localSec: number;
   durationSec: number;
-  width: number;
-  height: number;
   aspectRatio: DocumentaryAspectRatio;
+  config?: SubtitleDisplayConfig;
   isSelected?: boolean;
   onSelect?: (target: DocumentaryPreviewTarget) => void;
-}> = ({ scene, localSec, durationSec, aspectRatio, isSelected, onSelect }) => {
-  const clean = String(scene.narration || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return null;
-
-  const isCompact = aspectRatio !== '16:9';
+}> = ({ scene, localSec, durationSec, aspectRatio, config, isSelected, onSelect }) => {
   const lineText = resolveActiveCaptionTextAtTime(scene, localSec, durationSec, aspectRatio);
   if (!lineText) return null;
 
-  const lines = wrapSvgLines(lineText, isCompact ? 42 : 90, 2);
-  if (lines.length === 0) return null;
-
-  const { boxX, boxY, boxW, boxH, scale } = computeNarrationCaptionBox(
-    scene,
-    aspectRatio,
-    lines.length,
-  );
-  const fontSize = Math.round((isCompact ? 26 : 27) * scale);
-  const lineGap = Math.round(36 * scale);
-  const firstY = boxY + (lines.length > 1 ? 41 : 45) * scale;
+  const { boxX, boxY, boxW, boxH, scale, lines, fontSize, lineGap, padX, firstY } =
+    computeNarrationCaptionBox(scene, aspectRatio, lineText, config);
+  const boxStyle = config?.boxStyle ?? 'card';
 
   return (
     <g
@@ -3574,9 +3595,9 @@ const NarrationCaptionOverlay: React.FC<{
         y={boxY}
         width={boxW}
         height={boxH}
-        rx={Math.round(12 * scale)}
-        fill="rgba(9, 11, 16, 0.86)"
-        stroke={isSelected ? '#38BDF8' : 'rgba(255, 255, 255, 0.14)'}
+        rx={boxStyle === 'pill' ? boxH / 2 : Math.round(12 * scale)}
+        fill={boxStyle === 'clean' ? 'transparent' : 'rgba(9, 11, 16, 0.86)'}
+        stroke={isSelected ? '#38BDF8' : boxStyle === 'clean' ? 'none' : 'rgba(255, 255, 255, 0.14)'}
         strokeWidth={isSelected ? 3 : 1.5}
         strokeDasharray={isSelected ? '8 5' : undefined}
       />
@@ -3589,7 +3610,12 @@ const NarrationCaptionOverlay: React.FC<{
           fill="#F8FAFC"
           fontSize={fontSize}
           fontWeight={500}
-          fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', 'Yu Gothic', sans-serif"
+          fontFamily={CAPTION_FONT}
+          stroke={boxStyle === 'clean' ? '#090B10' : undefined}
+          strokeWidth={boxStyle === 'clean' ? 3 : undefined}
+          paintOrder="stroke"
+          textLength={measureCaptionLine(l, fontSize) > boxW - padX * 2 ? boxW - padX * 2 : undefined}
+          lengthAdjust="spacingAndGlyphs"
         >
           {l}
         </text>
@@ -3600,8 +3626,21 @@ const NarrationCaptionOverlay: React.FC<{
 
 // ── Master Pure SVG Scene Renderer ───────────────────────────────────────────
 
+export function useDocumentaryPreviewImage(url?: string, checkImage = false): string | undefined {
+  const [loadedUrl, setLoadedUrl] = React.useState<string>();
+  React.useEffect(() => {
+    if (!url || !checkImage) return;
+    let active = true;
+    const image = new Image();
+    image.onload = () => { if (active) setLoadedUrl(url); };
+    image.src = url;
+    return () => { active = false; };
+  }, [url, checkImage]);
+  return !checkImage || loadedUrl === url ? url : undefined;
+}
+
 export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
-  scene,
+  scene: inputScene,
   localFrame,
   durationFrames,
   fps = 30,
@@ -3610,19 +3649,45 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
   resolvedImageUrl,
   hasVideoBackdrop = false,
   showNarrationCaption = true,
+  powerpointStillUrl,
+  captionConfig,
+  useDrawableFallback,
   selectedTarget,
   onSelectTarget,
 }) => {
+  const canUseFallback = useDrawableFallback && !hasVideoBackdrop &&
+    !inputScene.pptxNativeSlide && !inputScene.pptxSlideId && !inputScene.pptxStillUrl &&
+    (inputScene.templateId === 'archival-photo' || inputScene.templateId === 'document-zoom' ||
+      inputScene.templateId === 'custom-composition') && inputScene.customPrimitives?.some(
+        (primitive) => primitive.shape !== 'text' && primitive.shape !== 'image',
+      );
+  const scene: DocumentaryScene = canUseFallback && !resolvedImageUrl
+    ? {
+        ...inputScene,
+        templateId: 'custom-composition',
+        layoutMode: 'full',
+        imageUrl: undefined,
+        denseVisualContent: false,
+        focusCallouts: undefined,
+        archivalPhotoData: undefined,
+        documentZoomData: undefined,
+        customCompositionData: { ...inputScene.customCompositionData, imageUrl: undefined, denseVisualContent: false, focusCallouts: undefined },
+      }
+    : canUseFallback && inputScene.templateId !== 'custom-composition'
+      ? { ...inputScene, customPrimitives: undefined }
+      : inputScene;
   const { width, height } = getDocumentaryDimensions(aspectRatio);
   const safeDurFrames = Math.max(1, durationFrames);
   const safeFps = Math.max(1, fps || 30);
   const progress = clamp01(localFrame / safeDurFrames);
   const localSec = Math.max(0, localFrame / safeFps);
-  const durationSec = Math.max(0.5, safeDurFrames / safeFps);
+  const durationSec = safeDurFrames / safeFps;
   const effectiveLang = inferSceneLanguage(scene, language);
   const isDense = isDenseDetailScene(scene);
 
-  const overlays = isDense ? [] : getSceneOverlays(scene);
+  const stillUrl = powerpointStillUrl || (!hasVideoBackdrop ? getPowerPointStill(scene) : undefined);
+  const exclusiveSlide = Boolean(stillUrl || (hasVideoBackdrop && hasPowerPointVideo(scene)));
+  const overlays = isDense || exclusiveSlide ? [] : getSceneOverlays(scene);
   const autoSlottedIndices = overlays
     .map((ov, idx) => (typeof ov.x === 'number' && typeof ov.y === 'number' ? -1 : idx))
     .filter((idx) => idx >= 0);
@@ -3697,7 +3762,10 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
         background: hasVideoBackdrop ? 'transparent' : '#0B0E14',
       }}
     >
-      <g transform={mainTransformStr}>
+      {stillUrl && (
+        <image href={stillUrl} width={width} height={height} preserveAspectRatio="xMidYMid meet" />
+      )}
+      {!exclusiveSlide && <g transform={mainTransformStr}>
         {scene.templateId === 'chapter-card' && (
           <ChapterCardSvg
             scene={scene}
@@ -3804,7 +3872,7 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
               onSelectTarget={onSelectTarget}
             />
           )}
-      </g>
+      </g>}
 
       {/* Non-overlapping Bootstrap 5 / Modern CSS / Custom Overlays (never drawn over dense-detail images) */}
       {sortedOverlays.map(({ overlay, slot, idx }) => (
@@ -3831,9 +3899,8 @@ export const DocumentarySceneSvg: React.FC<DocumentarySvgRenderProps> = ({
           scene={scene}
           localSec={localSec}
           durationSec={durationSec}
-          width={width}
-          height={height}
           aspectRatio={aspectRatio}
+          config={captionConfig}
           isSelected={
             selectedTarget?.kind === 'caption' && selectedTarget.sceneId === scene.id
           }

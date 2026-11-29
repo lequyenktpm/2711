@@ -1553,8 +1553,8 @@ test('PPTX OOXML parser applies normAutofit fontScale + defRPr sz and SVG genera
   const prim = parsed.slides[0].primitives[0];
   assert.ok(prim);
   assert.equal(prim.text, 'Tiêu đề thu gọn');
-  // 24pt scaled by 75% normAutofit should stay compact (<= 24pt rather than inflated)
-  assert.ok((prim.fontSize || 0) <= 22, `Expected scaled fontSize <= 22, got ${prim.fontSize}`);
+  // A 7.5-inch slide maps to 1080 SVG units, or 2 units per PowerPoint point.
+  assert.equal(prim.fontSize, 24 * 0.75 * 2);
 
   // Unique safeSvgId prevents cross-slide clipPath/gradient bleed
   assert.notEqual(safeSvgId('scene-1:bg'), safeSvgId('scene-2:bg'));
@@ -1589,9 +1589,9 @@ test('Documentary subtitle box defaults higher, moves/scales cleanly, and video 
   const baseScene = starter.scenes[0];
 
   // Default 16:9 (1920x1080) & 9:16 (1080x1920) subtitle position sits higher than bottom edge
-  const box169 = computeNarrationCaptionBox(baseScene, '16:9', 1);
+  const box169 = computeNarrationCaptionBox(baseScene, '16:9', 'Phụ đề ngắn');
   assert.ok(1080 - (box169.boxY + box169.boxH) >= 90, `Expected 16:9 bottom clearance >= 90, got ${1080 - (box169.boxY + box169.boxH)}`);
-  const box916 = computeNarrationCaptionBox(baseScene, '9:16', 1);
+  const box916 = computeNarrationCaptionBox(baseScene, '9:16', 'Phụ đề ngắn');
   assert.ok(1920 - (box916.boxY + box916.boxH) >= 135, `Expected 9:16 bottom clearance >= 135, got ${1920 - (box916.boxY + box916.boxH)}`);
 
   // Dragging & scaling caption target updates captionTransform and shifts boxX/boxY/scale
@@ -1608,7 +1608,7 @@ test('Documentary subtitle box defaults higher, moves/scales cleanly, and video 
   assert.ok(scaledCap?.captionTransform);
   assert.equal(scaledCap!.captionTransform!.scale, 1.2);
 
-  const movedBox = computeNarrationCaptionBox({ ...baseScene, ...movedCap, ...scaledCap }, '16:9', 1);
+  const movedBox = computeNarrationCaptionBox({ ...baseScene, ...movedCap, ...scaledCap }, '16:9', 'Phụ đề ngắn');
   assert.ok(movedBox.boxY < box169.boxY, 'Negative offsetY should move subtitle upward');
   assert.ok(movedBox.boxX > box169.boxX, 'Positive offsetX should shift subtitle rightward');
 
@@ -1632,15 +1632,21 @@ test('Documentary subtitle box defaults higher, moves/scales cleanly, and video 
   });
   assert.ok(Math.abs(loopMid.seekSec - 1.5) < 0.01);
 
-  // Full presentation video segmentation covers contiguous [0..totalVideoSec] proportionally
+  // Source slide cuts stay fixed when narration durations change.
   const sliced = assignFullVideoSegmentsToScenes(
     starter.scenes,
     '/api/documentary/asset/full-deck.mp4',
     60,
-    'asset-full-deck',
+    [3.2, 8, 14.5, 25, 39.8],
   );
   assert.equal(sliced[0].videoClipStartSec, 0);
+  assert.equal(sliced[0].videoClipEndSec, 3.2);
+  assert.equal(sliced[3].videoClipStartSec, 14.5);
   assert.equal(sliced[sliced.length - 1].videoClipEndSec, 60);
+  assert.throws(() => assignFullVideoSegmentsToScenes(starter.scenes, '/full.mp4', 60, []));
+  const longer = computeNarrationCaptionBox(baseScene, '16:9', 'Phụ đề dài hơn rõ rệt để so sánh độ rộng');
+  assert.ok(longer.boxW > box169.boxW);
+  assert.ok(computeNarrationCaptionBox(baseScene, '16:9', 'Phụ đề ngắn', { position: 'top' }).boxY < box169.boxY);
   for (let i = 1; i < sliced.length; i++) {
     assert.equal(sliced[i].videoClipStartSec, sliced[i - 1].videoClipEndSec);
     assert.equal(sliced[i].videoSyncMode, 'fit-speed');
@@ -1659,6 +1665,7 @@ test('Documentary subtitle box defaults higher, moves/scales cleanly, and video 
         id: 'scene-01',
         templateId: 'archival-photo',
         title: 'Mở đầu',
+        archivalPhotoData: { title: 'Mở đầu', caption: 'Slide đầu' },
         narration: 'Trình chiếu video slide một khớp hoàn toàn với âm thanh thuyết minh.',
       },
     ],
@@ -1689,3 +1696,50 @@ test('Documentary subtitle box defaults higher, moves/scales cleanly, and video 
 
 
 
+
+test('strict visual fallback rejects descriptions and missing ZIP assets, then renders actual geometry', () => {
+  const source = {
+    title: 'Explain the mechanism',
+    language: 'en',
+    visualFallbackRequired: true,
+    assets: [{ id: 'missing', assetPath: 'assets/missing.png' }],
+    scenes: [{
+      id: 'mechanism',
+      templateId: 'archival-photo',
+      title: 'Air intake',
+      narration: 'Air enters through the left side.',
+      imageUrl: 'https://example.invalid/air-intake.jpg',
+      assetId: 'missing',
+      archivalPhotoData: { title: 'Air intake', caption: 'Air flows from left to right.' },
+      visualBrief: 'Add an infographic here.',
+    }],
+  };
+  const options = { availableAssetPaths: new Set<string>() };
+  const missing = parseAndValidateDocumentaryJson(JSON.stringify(source), options);
+  assert.equal(missing.valid, false);
+  assert.match(missing.errors.join(' '), /customPrimitives/);
+
+  const drawn = parseAndValidateDocumentaryJson(JSON.stringify({
+    ...source,
+    scenes: source.scenes.map((scene) => ({
+      ...scene,
+      customPrimitives: [{
+        id: 'airflow', shape: 'arrow', x: 20, y: 48, x2: 80, y2: 48, stroke: '#CC3C22',
+        animation: { entrance: 'none' },
+      }],
+    })),
+  }), options);
+  assert.equal(drawn.valid, true);
+  const props = {
+    scene: drawn.storyboard!.scenes[0], localFrame: 20, durationFrames: 90, fps: 30,
+    aspectRatio: '16:9' as const, useDrawableFallback: true,
+  };
+  const fallback = renderToStaticMarkup(React.createElement(DocumentarySceneSvg, props));
+  assert.match(fallback, /#CC3C22/);
+  assert.doesNotMatch(fallback, /example\.invalid/);
+  const loaded = renderToStaticMarkup(React.createElement(DocumentarySceneSvg, {
+    ...props, resolvedImageUrl: '/api/documentary/asset/photo.png',
+  }));
+  assert.match(loaded, /photo\.png/);
+  assert.doesNotMatch(loaded, /#CC3C22/);
+});

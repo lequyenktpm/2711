@@ -1,8 +1,13 @@
+import type { SubtitleDisplayConfig } from './types';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { buildApiKeyHeaders, loadClientApiKeys } from '../utils/apiKeysStore';
 import {
   computeSyncedVideoSeekSec,
+  getDocumentarySceneFrames,
+  getDocumentaryVideoUrl,
+  getPowerPointStill,
+  hasPowerPointVideo,
   DocumentaryAspectRatio,
   DocumentaryAsset,
   DocumentaryAssetResolveItem,
@@ -124,66 +129,69 @@ async function preloadVideoHandle(
   url: string,
   signal?: AbortSignal,
 ): Promise<{ video: HTMLVideoElement; objectUrl: string } | undefined> {
-  const clean = String(url || '').trim();
+  const clean = url.trim();
   if (!clean) return undefined;
+  let objectUrl: string | undefined;
   try {
     const res = await fetch(clean, { signal, credentials: 'same-origin' });
     if (!res.ok) return undefined;
-    const blob = await res.blob();
-    const objectUrl = URL.createObjectURL(blob);
+    objectUrl = URL.createObjectURL(await res.blob());
     const video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
     video.preload = 'auto';
-    video.src = objectUrl;
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
+        clearTimeout(timer);
         video.removeEventListener('loadeddata', onLoad);
-        video.removeEventListener('error', onErr);
+        video.removeEventListener('error', onError);
       };
       const onLoad = () => {
         cleanup();
         resolve();
       };
-      const onErr = () => {
+      const onError = () => {
         cleanup();
-        reject(new Error('Video load error'));
+        reject(new Error('Không tải được khung hình video.'));
       };
+      const timer = setTimeout(onError, 10000);
       video.addEventListener('loadeddata', onLoad);
-      video.addEventListener('error', onErr);
-      setTimeout(() => {
-        cleanup();
-        resolve();
-      }, 6000);
+      video.addEventListener('error', onError);
+      video.src = objectUrl!;
     });
     return { video, objectUrl };
-  } catch (err) {
+  } catch {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
     if (signal?.aborted) throw new DocumentaryAbortError();
     return undefined;
   }
 }
 
 async function seekVideoToTime(video: HTMLVideoElement, targetSec: number): Promise<void> {
-  const dur = Number.isFinite(video.duration) && video.duration > 0.1 ? video.duration : 1;
-  const clamped = Math.max(0, Math.min(dur - 0.03, targetSec));
-  if (Math.abs(video.currentTime - clamped) < 0.012) {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
+  const clamped = Math.max(0, Math.min(video.duration - 0.001, targetSec));
+  if (!video.seeking && Math.abs(video.currentTime - clamped) < 0.00005) return;
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
       video.removeEventListener('seeked', finish);
+      video.removeEventListener('error', fail);
+    };
+    const finish = () => {
+      cleanup();
       resolve();
     };
-    video.addEventListener('seeked', finish);
+    const fail = () => {
+      cleanup();
+      reject(new Error(`Không đọc được khung video tại ${clamped.toFixed(3)} giây.`));
+    };
+    const timer = setTimeout(fail, 5000);
+    video.addEventListener('seeked', finish, { once: true });
+    video.addEventListener('error', fail, { once: true });
     try {
       video.currentTime = clamped;
     } catch {
-      finish();
+      fail();
     }
-    setTimeout(finish, 450);
   });
 }
 
@@ -194,11 +202,19 @@ function drawCoverVideoFrame(
   dy: number,
   dw: number,
   dh: number,
+  contain = false,
 ): void {
   const vw = video.videoWidth || 1280;
   const vh = video.videoHeight || 720;
   const srcRatio = vw / vh;
   const dstRatio = dw / dh;
+  if (contain) {
+    const scale = Math.min(dw / vw, dh / vh);
+    const fittedW = vw * scale;
+    const fittedH = vh * scale;
+    ctx.drawImage(video, dx + (dw - fittedW) / 2, dy + (dh - fittedH) / 2, fittedW, fittedH);
+    return;
+  }
   let sx = 0;
   let sy = 0;
   let sw = vw;
@@ -710,7 +726,7 @@ export async function synthesizeAllDocumentaryScenesTts(
     const probedDur = merged.sceneDurations[idx];
     const finalDur =
       typeof probedDur === 'number' && probedDur > 0.25
-        ? Number(probedDur.toFixed(4))
+        ? probedDur
         : sc.actualAudioDurationSec || sc.durationSec;
     const rawSpoken =
       spokenEndBySceneId[sc.id] ??
@@ -801,6 +817,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
   resolvedAssetsBySceneId: Record<string, string>;
   audioFile: File | null;
   showNarrationCaption?: boolean;
+  captionConfig?: SubtitleDisplayConfig;
   watermarkOutro?: WatermarkOutroConfig;
   onProgress: (info: { stage: 'rendering' | 'verifying'; progress: number; stageLabel: string }) => void;
   signal?: AbortSignal;
@@ -813,6 +830,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
     resolvedAssetsBySceneId,
     audioFile,
     showNarrationCaption = true,
+    captionConfig,
     watermarkOutro,
     onProgress,
     signal,
@@ -833,74 +851,89 @@ export async function renderAndVerifyDocumentaryMp4(params: {
   // Preload all scene images (including embedded customPrimitives images) as inlined data: URLs
   const inlinedDataUrls: Record<string, string> = {};
   const inlinedPrimImages: Record<string, string> = {};
+  const inlinedStills: Record<string, string> = {};
+  const handlesByUrl = new Map<string, { video: HTMLVideoElement; objectUrl: string }>();
   const videoHandles: Record<string, { video: HTMLVideoElement; objectUrl: string }> = {};
   const scaleX = width / stageDims.width;
   const scaleY = height / stageDims.height;
 
-  for (const sc of storyboard.scenes) {
-    checkAborted(signal);
-    const linkedAssetId =
-      sc.assetId ||
-      sc.archivalPhotoData?.assetId ||
-      sc.documentZoomData?.assetId ||
-      sc.customCompositionData?.assetId;
-    const assetFromRegistry =
-      linkedAssetId && Array.isArray(storyboard.assets)
-        ? storyboard.assets.find((a) => a.id === linkedAssetId)
-        : undefined;
-    const rawUrl =
-      resolvedAssetsBySceneId[sc.id] ||
-      (assetFromRegistry && assetFromRegistry.kind !== 'video' ? assetFromRegistry.url : undefined) ||
-      sc.archivalPhotoData?.imageUrl ||
-      sc.documentZoomData?.imageUrl ||
-      sc.customCompositionData?.imageUrl ||
-      sc.imageUrl;
-    if (rawUrl) {
-      const dataUrl = await preloadImageAsDataUrl(rawUrl, signal);
-      if (dataUrl) inlinedDataUrls[sc.id] = dataUrl;
-    }
-    if (Array.isArray(sc.customPrimitives)) {
-      for (const p of sc.customPrimitives) {
-        if (p.shape === 'image' && p.imageUrl && !inlinedPrimImages[p.imageUrl]) {
-          const dataUrl = await preloadImageAsDataUrl(p.imageUrl, signal);
-          if (dataUrl) inlinedPrimImages[p.imageUrl] = dataUrl;
+  const canvas = document.createElement('canvas');
+  let jobId: string | undefined;
+  try {
+    for (const sc of storyboard.scenes) {
+      checkAborted(signal);
+      const stillUrl = getPowerPointStill(sc);
+      if (stillUrl) {
+        const still = await preloadImageAsDataUrl(stillUrl, signal);
+        if (!still) throw new Error(`Không tải được ảnh PowerPoint của cảnh “${sc.title}”.`);
+        inlinedStills[sc.id] = still;
+        continue;
+      }
+      const linkedAssetId =
+        sc.assetId ||
+        sc.archivalPhotoData?.assetId ||
+        sc.documentZoomData?.assetId ||
+        sc.customCompositionData?.assetId;
+      const assetFromRegistry =
+        linkedAssetId && Array.isArray(storyboard.assets)
+          ? storyboard.assets.find((a) => a.id === linkedAssetId)
+          : undefined;
+      const rawUrl =
+        resolvedAssetsBySceneId[sc.id] ||
+        (assetFromRegistry && assetFromRegistry.kind !== 'video' ? assetFromRegistry.url : undefined) ||
+        sc.archivalPhotoData?.imageUrl ||
+        sc.documentZoomData?.imageUrl ||
+        sc.customCompositionData?.imageUrl ||
+        sc.imageUrl;
+      if (rawUrl && !hasPowerPointVideo(sc)) {
+        const dataUrl = await preloadImageAsDataUrl(rawUrl, signal);
+        if (dataUrl) inlinedDataUrls[sc.id] = dataUrl;
+      }
+      if (!hasPowerPointVideo(sc) && Array.isArray(sc.customPrimitives)) {
+        for (const p of sc.customPrimitives) {
+          if (p.shape === 'image' && p.imageUrl && !inlinedPrimImages[p.imageUrl]) {
+            const dataUrl = await preloadImageAsDataUrl(p.imageUrl, signal);
+            if (dataUrl) inlinedPrimImages[p.imageUrl] = dataUrl;
+          }
+        }
+      }
+      const rawVideoUrl = getDocumentaryVideoUrl(
+        !sc.videoUrl && assetFromRegistry?.kind === 'video' ? { ...sc, videoUrl: assetFromRegistry.url } : sc,
+      );
+      if (rawVideoUrl) {
+        const handle = handlesByUrl.get(rawVideoUrl) || await preloadVideoHandle(rawVideoUrl, signal);
+        if (!handle && hasPowerPointVideo(sc)) {
+          throw new Error(`Không đọc được video PowerPoint của cảnh “${sc.title}”.`);
+        }
+        if (handle) {
+          handlesByUrl.set(rawVideoUrl, handle);
+          videoHandles[sc.id] = handle;
         }
       }
     }
-    const rawVideoUrl =
-      sc.videoUrl ||
-      (assetFromRegistry && assetFromRegistry.kind === 'video' ? assetFromRegistry.url : undefined);
-    if (rawVideoUrl) {
-      const handle = await preloadVideoHandle(rawVideoUrl, signal);
-      if (handle) videoHandles[sc.id] = handle;
+
+    // Start Server FFmpeg Render Job
+    const startRes = await fetch('/api/render/start', {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fps, crf: 21 }),
+    });
+    const startJson = (await startRes.json().catch(() => ({}))) as {
+      jobId?: string;
+      error?: string;
+    };
+    if (!startRes.ok || !startJson.jobId) {
+      throw new Error(startJson.error || 'Không khởi tạo được job render FFmpeg.');
     }
-  }
+    jobId = startJson.jobId;
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Không khởi tạo được Canvas 2D để render khung hình.');
+    }
 
-  // Start Server FFmpeg Render Job
-  const startRes = await fetch('/api/render/start', {
-    method: 'POST',
-    signal,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fps, crf: 21 }),
-  });
-  const startJson = (await startRes.json().catch(() => ({}))) as {
-    jobId?: string;
-    error?: string;
-  };
-  if (!startRes.ok || !startJson.jobId) {
-    throw new Error(startJson.error || 'Không khởi tạo được job render FFmpeg.');
-  }
-  const jobId = startJson.jobId;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Không khởi tạo được Canvas 2D để render khung hình.');
-  }
-
-  try {
     // Upload audio if available
     if (audioFile) {
       checkAborted(signal);
@@ -948,7 +981,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
           rewrittenPrimitives !== scene.customPrimitives
             ? { ...scene, customPrimitives: rewrittenPrimitives }
             : scene,
-        durationFrames: Math.max(15, Math.round(scene.durationSec * fps)),
+        durationFrames: getDocumentarySceneFrames(scene, fps),
       };
     });
     const outroFrames =
@@ -1016,6 +1049,9 @@ export async function renderAndVerifyDocumentaryMp4(params: {
             resolvedImageUrl: inlinedDataUrls[scene.id],
             hasVideoBackdrop,
             showNarrationCaption,
+            captionConfig,
+            useDrawableFallback: storyboard.visualFallbackRequired,
+            powerpointStillUrl: inlinedStills[scene.id],
           }),
         );
 
@@ -1030,7 +1066,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
             Number.isFinite(vHandle.video.duration) && vHandle.video.duration > 0.1
               ? vHandle.video.duration
               : scene.durationSec;
-          const syncedSeek = computeSyncedVideoSeekSec(localFrame / fps, scene.durationSec, {
+          const syncedSeek = computeSyncedVideoSeekSec(localFrame / fps, durationFrames / fps, {
             clipDurationSec: vDuration,
             clipStartSec: scene.videoClipStartSec,
             clipEndSec: scene.videoClipEndSec,
@@ -1041,7 +1077,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
           ctx.fillStyle = '#0B0E14';
           ctx.fillRect(0, 0, width, height);
           ctx.globalAlpha = opacity;
-          if (scene.templateId === 'archival-photo') {
+          if (!hasPowerPointVideo(scene) && scene.templateId === 'archival-photo') {
             const archivalCutout = getArchivalPhotoFrameRect(
               aspectRatio,
               isDenseDetailScene(scene)
@@ -1058,9 +1094,10 @@ export async function renderAndVerifyDocumentaryMp4(params: {
               archivalCutout.frameY * scaleY,
               archivalCutout.frameW * scaleX,
               archivalCutout.frameH * scaleY,
+              isDenseDetailScene(scene),
             );
           } else {
-            drawCoverVideoFrame(ctx, vHandle.video, 0, 0, width, height);
+            drawCoverVideoFrame(ctx, vHandle.video, 0, 0, width, height, hasPowerPointVideo(scene) || isDenseDetailScene(scene));
           }
           ctx.restore();
           await renderSvgMarkupToCanvas(sizedSvg, ctx, width, height, opacity, true);
@@ -1230,13 +1267,13 @@ export async function renderAndVerifyDocumentaryMp4(params: {
       verified: true,
     };
   } catch (err) {
-    void fetch(`/api/render/${jobId}`, { method: 'DELETE' }).catch(() => undefined);
+    if (jobId) void fetch(`/api/render/${jobId}`, { method: 'DELETE' }).catch(() => undefined);
     if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
       throw new DocumentaryAbortError();
     }
     throw err;
   } finally {
-    for (const h of Object.values(videoHandles)) {
+    for (const h of handlesByUrl.values()) {
       try {
         h.video.pause();
         h.video.removeAttribute('src');

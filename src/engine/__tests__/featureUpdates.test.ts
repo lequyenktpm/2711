@@ -1938,21 +1938,21 @@ Answer: C`,
 
 test('Outro defaults localize across all video languages while preserving custom Outro text', () => {
   const ja = getLocalizedOutroDefaults('ja');
-  assert.match(ja.line1, /ご視聴|ありがとう/);
-  assert.equal(isDefaultOutroPair(ja.line1, ja.line2), true);
+  assert.match(ja.outroLine1, /ご視聴|ありがとう/);
+  assert.equal(isDefaultOutroPair(ja.outroLine1, ja.outroLine2), true);
 
   const vi = getLocalizedOutroDefaults('vi');
-  assert.match(vi.line1, /Cảm ơn/);
-  assert.equal(isDefaultOutroPair(vi.line1, vi.line2), true);
+  assert.match(vi.outroLine1, /Cảm ơn/);
+  assert.equal(isDefaultOutroPair(vi.outroLine1, vi.outroLine2), true);
 
   const en = getLocalizedOutroDefaults('en');
-  assert.equal(en.line1, 'Thanks for watching!');
-  assert.equal(isDefaultOutroPair(en.line1, en.line2), true);
+  assert.equal(en.outroLine1, 'Thanks for watching!');
+  assert.equal(isDefaultOutroPair(en.outroLine1, en.outroLine2), true);
 
   for (const lang of ['zh', 'ko', 'fr', 'es', 'de'] as const) {
     const loc = getLocalizedOutroDefaults(lang);
-    assert.ok(loc.line1.length > 0 && loc.line2.length > 0, `Missing Outro text for ${lang}`);
-    assert.equal(isDefaultOutroPair(loc.line1, loc.line2), true, `Expected ${lang} defaults recognized by isDefaultOutroPair`);
+    assert.ok(loc.outroLine1.length > 0 && loc.outroLine2.length > 0, `Missing Outro text for ${lang}`);
+    assert.equal(isDefaultOutroPair(loc.outroLine1, loc.outroLine2), true, `Expected ${lang} defaults recognized by isDefaultOutroPair`);
   }
 
   assert.equal(isDefaultOutroPair('My Custom Channel Outro', 'Subscribe now'), false);

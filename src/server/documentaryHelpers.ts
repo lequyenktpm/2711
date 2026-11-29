@@ -629,10 +629,11 @@ export async function concatDocumentaryAudioSegments(
       const segPath = path.join(tmpDir, `seg-${i}${ext}`);
       const buf = Buffer.from(seg.audioBase64, 'base64');
       await fs.promises.writeFile(segPath, buf);
-      const meta = await probeMediaMeta(segPath);
-      const rawDur = Math.max(0.25, Number.isFinite(meta.duration) ? meta.duration : 1);
-      const frames = Math.max(15, Math.round(rawDur * validFps));
-      const alignedDur = Number((frames / validFps).toFixed(4));
+      const meta = await probeMediaMeta(segPath, true);
+      if (!meta.hasAudio || meta.duration <= 0) throw new Error(`Không đọc được audio cảnh ${i + 1}.`);
+      const rawDur = meta.duration;
+      const frames = Math.max(15, Math.ceil(rawDur * validFps));
+      const alignedDur = frames / validFps;
       spokenDurations.push(Number(rawDur.toFixed(3)));
       sceneDurations.push(alignedDur);
       segPaths.push(segPath);

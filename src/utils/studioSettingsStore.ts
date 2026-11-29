@@ -189,6 +189,8 @@ export interface PersistedStudioSettings {
     standaloneBilingual?: boolean;
   };
   documentary?: {
+    captionConfig?: SubtitleDisplayConfig;
+    showNarrationCaption?: boolean;
     watermarkOutro?: WatermarkOutroConfig;
   };
 }

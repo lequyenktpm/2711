@@ -964,7 +964,7 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
             fill: 'transparent',
             stroke: 'none',
             layerOrder: layerCounter++,
-            animation: animMap.get(spid) || { entrance: 'fade', exit: 'none', enterAt: 0 },
+            animation: animMap.get(spid) || { entrance: 'none', exit: 'none', enterAt: 0 },
           });
           continue;
         }
@@ -1005,7 +1005,7 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
             ...(dashArray ? { dashArray } : {}),
             lineWidth: lnWidthPx,
             layerOrder: layerCounter++,
-            animation: animMap.get(spid) || { entrance: 'draw', exit: 'none', enterAt: 0.08 },
+            animation: animMap.get(spid) || { entrance: 'none', exit: 'none', enterAt: 0 },
           });
           continue;
         }
@@ -1155,11 +1155,7 @@ export function parsePptxArchiveEntries(entries: Record<string, Uint8Array>): Pp
                 }
               : {}),
             layerOrder: layerCounter++,
-            animation: animMap.get(spid) || {
-              entrance: 'fade',
-              exit: 'none',
-              enterAt: Math.min(0.65, (layerCounter - 1) * 0.04),
-            },
+            animation: animMap.get(spid) || { entrance: 'none', exit: 'none', enterAt: 0 },
           });
           continue;
         }
