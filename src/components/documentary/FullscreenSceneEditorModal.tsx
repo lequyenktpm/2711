@@ -1,3 +1,5 @@
+import { resolveActiveCaptionTextAtTime } from '../../engine/documentaryCaptionSync';
+import type { SubtitleDisplayConfig } from '../../engine/types';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
@@ -35,6 +37,9 @@ import {
   DocumentarySceneLayoutMode,
   DocumentaryTemplateId,
   getSceneOverlays,
+  computeSyncedVideoSeekSec,
+  getDocumentarySceneFrames,
+  hasPowerPointVideo,
 } from '../../engine/documentarySchema';
 import {
   addCalloutToScene,
@@ -52,6 +57,7 @@ import {
   getDocumentaryDimensions,
   getSceneFocusCallouts,
   isDenseDetailScene,
+  useDocumentaryPreviewImage,
   SceneRegionRect,
 } from './DocumentarySvgTemplates';
 
@@ -64,6 +70,8 @@ interface FullscreenSceneEditorModalProps {
   resolvedImageUrl?: string;
   resolvedAssetsBySceneId?: Record<string, string>;
   showNarrationCaption: boolean;
+  captionConfig?: SubtitleDisplayConfig;
+  useDrawableFallback?: boolean;
   initialTarget: DocumentaryPreviewTarget | null;
   initialLocalFrame?: number;
   onSelectTarget: (target: DocumentaryPreviewTarget | null) => void;
@@ -364,15 +372,18 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
   resolvedImageUrl,
   resolvedAssetsBySceneId,
   showNarrationCaption,
+  captionConfig,
+  useDrawableFallback,
   initialTarget,
   initialLocalFrame = 15,
   onSelectTarget,
   onSelectSceneId,
   onUpdateScene,
+  onApplyCaptionTransformAll,
   onToggleCaption,
   onClose,
 }) => {
-  const durationFrames = Math.max(15, Math.round(scene.durationSec * fps));
+  const durationFrames = getDocumentarySceneFrames(scene, fps);
   const defaultActiveFrame = Math.max(
     0,
     Math.min(durationFrames - 1, Math.round(durationFrames * 0.25)),
@@ -380,6 +391,21 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
   const [localFrame, setLocalFrame] = useState<number>(() =>
     Math.max(defaultActiveFrame, Math.min(durationFrames - 1, initialLocalFrame)),
   );
+  const pptxVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pptxVideoUrl = hasPowerPointVideo(scene) ? scene.videoUrl : undefined;
+  const updatePowerPointFrame = useCallback(() => {
+    const video = pptxVideoRef.current;
+    if (!video || !Number.isFinite(video.duration) || !video.duration) return;
+    const { seekSec } = computeSyncedVideoSeekSec(localFrame / fps, durationFrames / fps, {
+      clipDurationSec: video.duration,
+      clipStartSec: scene.videoClipStartSec,
+      clipEndSec: scene.videoClipEndSec,
+      syncMode: scene.videoSyncMode,
+    });
+    if (Math.abs(video.currentTime - seekSec) > 0.001) video.currentTime = seekSec;
+  }, [localFrame, fps, durationFrames, scene.videoClipStartSec, scene.videoClipEndSec, scene.videoSyncMode]);
+  useEffect(updatePowerPointFrame, [updatePowerPointFrame, pptxVideoUrl]);
+
   const [isPlayingPreview, setIsPlayingPreview] = useState<boolean>(false);
   const [zoomMode, setZoomMode] = useState<'fit' | 0.75 | 1 | 1.25>('fit');
   const [selectedTarget, setSelectedTarget] = useState<DocumentaryPreviewTarget | null>(
@@ -402,6 +428,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
 
   const effectiveResolvedImageUrl =
     resolvedImageUrl || (resolvedAssetsBySceneId ? resolvedAssetsBySceneId[scene.id] : undefined);
+  const readyImageUrl = useDocumentaryPreviewImage(effectiveResolvedImageUrl, useDrawableFallback);
 
   const sceneList = scenes && scenes.length > 0 ? scenes : [scene];
   const currentScenePos = Math.max(
@@ -706,7 +733,9 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     }
 
     if (selectedTarget.kind === 'caption') {
-      const box = computeNarrationCaptionBox(scene, aspectRatio, 2);
+      const text = resolveActiveCaptionTextAtTime(scene, localFrame / fps, durationFrames / fps, aspectRatio);
+      if (!text) return null;
+      const box = computeNarrationCaptionBox(scene, aspectRatio, text, captionConfig);
       return {
         xPct: (box.boxX / box.width) * 100,
         yPct: (box.boxY / box.height) * 100,
@@ -716,7 +745,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     }
 
     return null;
-  }, [aspectRatio, callouts, overlays, primitives, scene, schematicNodes, selectedTarget, stageDims]);
+  }, [aspectRatio, callouts, captionConfig, durationFrames, fps, localFrame, overlays, primitives, scene, schematicNodes, selectedTarget, stageDims]);
 
   const materializeOverlayBoundsIfAuto = useCallback(
     (idx: number) => {
@@ -1122,6 +1151,16 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
             className="relative rounded-xl overflow-hidden border border-slate-700 shadow-2xl bg-[#0B0E14] select-none shrink-0"
             style={stageStyle}
           >
+            {pptxVideoUrl && <video
+              ref={pptxVideoRef}
+              key={pptxVideoUrl}
+              src={pptxVideoUrl}
+              muted
+              playsInline
+              preload="auto"
+              onLoadedData={updatePowerPointFrame}
+              className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+            />}
             <DocumentarySceneSvg
               scene={scene}
               localFrame={localFrame}
@@ -1129,8 +1168,11 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
               fps={fps}
               aspectRatio={aspectRatio}
               language={language}
-              resolvedImageUrl={effectiveResolvedImageUrl}
+              resolvedImageUrl={readyImageUrl}
+              useDrawableFallback={useDrawableFallback}
               showNarrationCaption={showNarrationCaption}
+              captionConfig={captionConfig}
+              hasVideoBackdrop={Boolean(pptxVideoUrl)}
               selectedTarget={selectedTarget}
               onSelectTarget={(t) => handleSelect(t)}
             />
@@ -1917,7 +1959,7 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
 
           {/* CAPTION INSPECTOR */}
           {selectedTarget?.kind === 'caption' && (() => {
-            const capTf = scene.captionTransform || { offsetX: 0, offsetY: 0, scale: 1 };
+            const capTf = { offsetX: 0, offsetY: 0, scale: 1, ...scene.captionTransform };
             const updateCapTf = (patch: Partial<DocumentaryCaptionTransform>) => {
               onUpdateScene(scene.id, {
                 captionTransform: {

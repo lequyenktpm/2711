@@ -7,6 +7,7 @@ import {
   DocumentaryScene,
   DocumentaryStoryboard,
   ensureTemplatePayloadDefaults,
+  isPowerPointClipFile,
   recalculateDocumentaryTiming,
 } from './documentarySchema';
 import { parseAndValidateDocumentaryJson } from './documentaryPromptBuilder';
@@ -311,6 +312,7 @@ function bindAssetToScene(
       assetId: asset.id,
       ...(assetPath ? { assetPath } : {}),
       videoUrl: asset.url,
+      ...(isPowerPointClipFile(asset.name) ? { pptxVideo: true } : {}),
       videoSyncMode: scene.videoSyncMode || 'fit-speed',
     };
   }
@@ -503,7 +505,7 @@ export function findMissingMediaScenes(
     const hasResolvedImagePrim = Boolean(
       s.customPrimitives?.some((p) => p.shape === 'image' && isUsableResolvedUrl(p.imageUrl)),
     );
-    if (hasResolvedImagePrim || s.pptxNativeSlide) continue;
+    if (hasResolvedImagePrim || s.pptxNativeSlide || s.pptxStillUrl) continue;
     const candidateUrl =
       resolvedUrlsBySceneId[s.id] ||
       s.archivalPhotoData?.imageUrl ||
@@ -809,9 +811,24 @@ export async function importDocumentaryZipEntries(
   }
 
   const { entryName, jsonText } = findStoryboardJsonInZipEntries(entries);
+  let parsedPptx: PptxParsedArchive | null = null;
+  if (pptxEntry) {
+    try {
+      const innerPptxEntries = await extractFilesFromZipArchive(pptxEntry.bytes);
+      if (isPptxZipArchive(innerPptxEntries)) parsedPptx = parsePptxArchiveEntries(innerPptxEntries);
+    } catch {
+      // A ZIP may still contain usable standalone JSON and media.
+    }
+  }
+
+  const mediaEntries = collectZipMediaEntries(entries, entryName);
   const parsed = parseAndValidateDocumentaryJson(jsonText, {
     fallbackAspectRatio: options.fallbackAspectRatio ?? '16:9',
     strictPayloads: true,
+    availableAssetPaths: new Set(mediaEntries.map((media) => media.lowerRelative)),
+    linkedPowerPoint: parsedPptx
+      ? { slideCount: parsedPptx.slides.length, aspectRatio: parsedPptx.aspectRatio }
+      : undefined,
   });
   if (!parsed.valid || !parsed.storyboard) {
     throw new Error(
@@ -819,7 +836,6 @@ export async function importDocumentaryZipEntries(
     );
   }
 
-  const mediaEntries = collectZipMediaEntries(entries, entryName);
   const uploadedByPath = new Map<string, DocumentaryAsset>();
   const uploadedAssets: DocumentaryAsset[] = [];
 
@@ -845,21 +861,11 @@ export async function importDocumentaryZipEntries(
     }
   }
 
-  // Parse authentic OOXML from linked .pptx if included in ZIP
-  let parsedPptx: PptxParsedArchive | null = null;
   let pptxAssetByZipPathLower = new Map<string, DocumentaryAsset>();
-  if (pptxEntry) {
-    try {
-      const innerPptxEntries = await extractFilesFromZipArchive(pptxEntry.bytes);
-      if (isPptxZipArchive(innerPptxEntries)) {
-        parsedPptx = parsePptxArchiveEntries(innerPptxEntries);
-        const hydrated = await hydratePptxArchiveAssets(parsedPptx, options.uploadMediaFile);
-        pptxAssetByZipPathLower = hydrated.assetByZipPathLower;
-        uploadedAssets.push(...hydrated.uploadedAssets);
-      }
-    } catch {
-      parsedPptx = null;
-    }
+  if (parsedPptx) {
+    const hydrated = await hydratePptxArchiveAssets(parsedPptx, options.uploadMediaFile);
+    pptxAssetByZipPathLower = hydrated.assetByZipPathLower;
+    uploadedAssets.push(...hydrated.uploadedAssets);
   }
 
   const resolvedUrlsBySceneId: Record<string, string> = {};
@@ -939,14 +945,9 @@ export async function importDocumentaryZipEntries(
 
     // Merge real OOXML slide geometry/colors/embedded pictures from .pptx when available
     if (parsedPptx && parsedPptx.slides.length > 0) {
-      const slideIdxCandidate =
-        typeof nextScene.pptxSlideIndex === 'number'
-          ? nextScene.pptxSlideIndex >= 1 && nextScene.pptxSlideIndex <= parsedPptx.slides.length && sIdx === nextScene.pptxSlideIndex - 1
-            ? nextScene.pptxSlideIndex - 1
-            : nextScene.pptxSlideIndex
-          : sIdx;
-      const ooxmlSlide = parsedPptx.slides[slideIdxCandidate] || parsedPptx.slides[sIdx];
-      if (ooxmlSlide && ooxmlSlide.primitives.length > 0) {
+      const slideIndex = nextScene.pptxSlideIndex ?? sIdx;
+      const ooxmlSlide = parsedPptx.slides[slideIndex];
+      if (ooxmlSlide) {
         const bgAsset = ooxmlSlide.backgroundImageZipPath
           ? pptxAssetByZipPathLower.get(normalizeZipEntryPath(ooxmlSlide.backgroundImageZipPath).toLowerCase())
           : undefined;
@@ -964,6 +965,7 @@ export async function importDocumentaryZipEntries(
             ...nextScene,
             templateId: 'custom-composition',
             pptxNativeSlide: true,
+            pptxSlideIndex: slideIndex,
             denseVisualContent: false,
             ...(bgUrl ? { imageUrl: bgUrl, assetId: bgAsset?.id } : {}),
             customCompositionData: {
@@ -978,7 +980,7 @@ export async function importDocumentaryZipEntries(
               denseVisualContent: false,
               ...(bgUrl ? { imageUrl: bgUrl, assetId: bgAsset?.id } : {}),
             },
-            customPrimitives: mergedPrimitives,
+            customPrimitives: mergedPrimitives.length ? mergedPrimitives : nextScene.customPrimitives,
           },
           sIdx,
           parsed.storyboard!.language,
@@ -991,7 +993,9 @@ export async function importDocumentaryZipEntries(
       const videoHit = mediaEntries.find((m) => {
         if (m.kind !== 'video') return false;
         const numMatch = nextScene.id.match(/(\d+)/);
-        const slideNum = numMatch ? Number(numMatch[1]) : sIdx + 1;
+        const slideNum = nextScene.pptxSlideIndex !== undefined
+          ? nextScene.pptxSlideIndex + 1
+          : numMatch ? Number(numMatch[1]) : sIdx + 1;
         const padded = String(slideNum).padStart(2, '0');
         const tokenRe = new RegExp(`^(?:slide|scene|sc|s)?[-_]?0*${slideNum}(?:[-_.]|$)`, 'i');
         return (
@@ -1012,7 +1016,7 @@ export async function importDocumentaryZipEntries(
           nextScene = {
             ...nextScene,
             videoUrl: uploadedVid.url,
-            assetId: uploadedVid.id,
+            ...(pptxEntry || isPowerPointClipFile(videoHit.basename) ? { pptxVideo: true } : { assetId: uploadedVid.id }),
             videoSyncMode: nextScene.videoSyncMode || 'fit-speed',
           };
         }

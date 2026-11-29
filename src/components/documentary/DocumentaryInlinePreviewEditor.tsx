@@ -688,7 +688,7 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
 
   // 6. Narration Caption Bar Editor
   if (target.kind === 'caption') {
-    const capTf = scene.captionTransform || { offsetX: 0, offsetY: 0, scale: 1 };
+    const capTf = { offsetX: 0, offsetY: 0, scale: 1, ...scene.captionTransform };
     const updateCapTf = (patch: Partial<DocumentaryCaptionTransform>) => {
       onUpdateScene(scene.id, {
         captionTransform: {

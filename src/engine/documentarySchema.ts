@@ -338,6 +338,9 @@ export interface DocumentaryScene {
   pptxSlideId?: string;
   pptxSlideIndex?: number;
   pptxNativeSlide?: boolean;
+  pptxStillUrl?: string;
+  pptxVideo?: boolean;
+  pptxUseEditableLayout?: boolean;
   sourceUrl?: string;
   mainFrameTransform?: { offsetX?: number; offsetY?: number; scale?: number };
   chapterData?: ChapterCardPayload;
@@ -398,6 +401,7 @@ export interface DocumentaryStoryboard {
   aspectRatio: DocumentaryAspectRatio;
   totalDurationSec: number;
   pptxFileName?: string;
+  visualFallbackRequired?: boolean;
   sourceFormat?: 'storyboard' | 'presentation-slides';
   watermarkOutro?: WatermarkOutroConfig;
   captionTransform?: DocumentaryCaptionTransform;
@@ -471,6 +475,7 @@ const COMPONENT_OVERLAY_SCHEMA = {
   properties: {
     variant: { type: 'string' },
     title: { type: 'string' },
+    visualFallbackRequired: { type: 'boolean' },
     subtitle: { type: 'string' },
     badge: { type: 'string' },
     items: { type: 'array', items: { type: 'string' } },
@@ -831,10 +836,12 @@ export function recalculateDocumentaryTiming(
         : typeof scene.estimatedDurationSec === 'number' && scene.estimatedDurationSec >= 2
           ? scene.estimatedDurationSec
           : estimateNarrationDurationSec(scene.narration, language);
-    const durationSec = Number(Math.max(2.5, rawDur).toFixed(2));
-    const startSec = Number(cursor.toFixed(2));
-    const endSec = Number((cursor + durationSec).toFixed(2));
-    cursor = endSec;
+    const durationSec = scene.actualAudioDurationSec && scene.actualAudioDurationSec > 0.3
+      ? rawDur
+      : Math.max(2.5, rawDur);
+    const startSec = cursor;
+    cursor += durationSec;
+    const endSec = cursor;
     return {
       ...scene,
       index: idx,
@@ -845,7 +852,7 @@ export function recalculateDocumentaryTiming(
   });
   return {
     scenes: next,
-    totalDurationSec: Number(cursor.toFixed(2)),
+    totalDurationSec: cursor,
   };
 }
 
@@ -1423,6 +1430,9 @@ export function ensureTemplatePayloadDefaults(
       ? { pptxSlideIndex: scene.pptxSlideIndex }
       : {}),
     ...(resolvedPptxNative ? { pptxNativeSlide: true } : {}),
+    ...(pickStr(scene.pptxStillUrl) ? { pptxStillUrl: pickStr(scene.pptxStillUrl) } : {}),
+    ...(scene.pptxVideo === true ? { pptxVideo: true } : {}),
+    ...(scene.pptxUseEditableLayout === true ? { pptxUseEditableLayout: true } : {}),
     ...(typeof scene.sourceUrl === 'string' && scene.sourceUrl.trim()
       ? { sourceUrl: scene.sourceUrl.trim() }
       : {}),
@@ -1477,6 +1487,9 @@ export function ensureTemplatePayloadDefaults(
       ? {
           ...scene.customCompositionData,
           ...(resolvedPptxNative ? { pptxNativeSlide: true } : {}),
+    ...(pickStr(scene.pptxStillUrl) ? { pptxStillUrl: pickStr(scene.pptxStillUrl) } : {}),
+    ...(scene.pptxVideo === true ? { pptxVideo: true } : {}),
+    ...(scene.pptxUseEditableLayout === true ? { pptxUseEditableLayout: true } : {}),
           ...(resolvedImagePrompt && !scene.customCompositionData.imagePrompt ? { imagePrompt: resolvedImagePrompt } : {}),
           ...(resolvedImageQuery && !scene.customCompositionData.imageQuery ? { imageQuery: resolvedImageQuery } : {}),
           ...(resolvedAssetId && !scene.customCompositionData.assetId ? { assetId: resolvedAssetId } : {}),
@@ -1940,6 +1953,7 @@ export function validateDocumentaryStoryboard(
         : {}),
       ...(rawWatermarkOutro ? { watermarkOutro: rawWatermarkOutro } : {}),
       ...(rawCaptionTransform ? { captionTransform: rawCaptionTransform } : {}),
+      ...(obj.visualFallbackRequired === true ? { visualFallbackRequired: true } : {}),
       ...(normalizedAssets && normalizedAssets.length > 0 ? { assets: normalizedAssets } : {}),
       scenes: timed.scenes,
     },
@@ -2147,10 +2161,9 @@ export function computeSyncedVideoSeekSec(
   }
 
   // 'fit-speed': smoothly time-stretch [rawStart..rawEnd] to match exact scene audio duration
-  const progress = Math.max(0, Math.min(1, t / safeSceneDur));
-  const seekSec = rawStart + progress * Math.max(0, clipSpan - 0.001);
   const rawRate = clipSpan / safeSceneDur;
-  const playbackRate = Number(Math.max(0.25, Math.min(4.0, rawRate)).toFixed(4));
+  const seekSec = rawStart + Math.min(clipSpan - 0.001, t * rawRate);
+  const playbackRate = rawRate;
   return {
     seekSec: Number(seekSec.toFixed(4)),
     effectiveClipStart: rawStart,
@@ -2159,39 +2172,53 @@ export function computeSyncedVideoSeekSec(
   };
 }
 
-/**
- * Slices one full exported presentation MP4 video proportionally across all storyboard scenes
- * (preserving timestamps 1:1 and setting videoSyncMode: 'fit-speed' so audio never drifts).
- */
+export function getDocumentarySceneFrames(scene: DocumentaryScene, fps: number): number {
+  const { startSec, endSec, durationSec } = scene;
+  return Math.max(1, Math.abs(endSec - startSec - durationSec) < 0.0001
+    ? Math.round(endSec * fps + 1e-8) - Math.round(startSec * fps + 1e-8)
+    : Math.round(durationSec * fps));
+}
+
+export function isPowerPointClipFile(name: string): boolean {
+  return /^slide[-_]?\d+(?:[-_][^.]+)?\.(?:mp4|webm|mov)$/i.test(name);
+}
+
+export function hasPowerPointVideo(scene: DocumentaryScene): boolean {
+  return Boolean(scene.videoUrl && !scene.pptxUseEditableLayout && (
+    scene.pptxVideo || scene.pptxSlideIndex !== undefined || scene.pptxSlideId
+  ));
+}
+
+export function getPowerPointStill(scene: DocumentaryScene): string | undefined {
+  return scene.pptxUseEditableLayout || hasPowerPointVideo(scene) ? undefined : scene.pptxStillUrl;
+}
+
+export function getDocumentaryVideoUrl(scene: DocumentaryScene): string | undefined {
+  return scene.pptxUseEditableLayout ? undefined : scene.videoUrl;
+}
+
 export function assignFullVideoSegmentsToScenes(
   scenes: DocumentaryScene[],
   videoAssetUrl: string,
   totalVideoSec: number,
-  assetId?: string,
+  sceneStartsSec: number[],
 ): DocumentaryScene[] {
-  if (!Array.isArray(scenes) || scenes.length === 0) return scenes;
-  const safeVideoDur = Math.max(0.5, Number.isFinite(totalVideoSec) ? totalVideoSec : scenes.length * 4);
-  const totalSceneDur = scenes.reduce(
-    (acc, sc) => acc + Math.max(0.5, sc.durationSec || sc.estimatedDurationSec || 5),
-    0,
-  );
-  let cursor = 0;
-  return scenes.map((sc, idx) => {
-    const weight =
-      totalSceneDur > 0
-        ? Math.max(0.5, sc.durationSec || sc.estimatedDurationSec || 5) / totalSceneDur
-        : 1 / scenes.length;
-    const segDur = idx === scenes.length - 1 ? Math.max(0.1, safeVideoDur - cursor) : safeVideoDur * weight;
-    const clipStart = Number(cursor.toFixed(3));
-    const clipEnd = Number(Math.min(safeVideoDur, cursor + segDur).toFixed(3));
-    cursor = clipEnd;
-    return {
-      ...sc,
-      videoUrl: videoAssetUrl,
-      ...(assetId ? { assetId } : {}),
-      videoClipStartSec: clipStart,
-      videoClipEndSec: clipEnd,
-      videoSyncMode: 'fit-speed',
-    };
-  });
+  if (scenes.length === 0 || !Number.isFinite(totalVideoSec) || totalVideoSec <= 0) {
+    throw new Error('Không đọc được thời lượng video PowerPoint.');
+  }
+  const bounds = [0, ...sceneStartsSec, totalVideoSec];
+  if (bounds.length !== scenes.length + 1 || bounds.some((time, index) =>
+    !Number.isFinite(time) || (index > 0 && time - bounds[index - 1] < 0.05)
+  )) {
+    throw new Error(`Nhập đúng ${scenes.length - 1} mốc chuyển slide theo thứ tự tăng, trước cuối video (mỗi cảnh ít nhất 0,05 giây).`);
+  }
+  return scenes.map((scene, index) => ({
+    ...scene,
+    videoUrl: videoAssetUrl,
+    videoClipStartSec: bounds[index],
+    videoClipEndSec: bounds[index + 1],
+    videoSyncMode: 'fit-speed',
+    pptxVideo: true,
+    pptxUseEditableLayout: undefined,
+  }));
 }

@@ -4114,27 +4114,6 @@ Return ONLY valid JSON with keys:
         });
       });
 
-    let sofficeBin: string | null = null;
-    for (const candidate of ['soffice', 'libreoffice']) {
-      try {
-        await execPromise('which', [candidate], 5000);
-        sofficeBin = candidate;
-        break;
-      } catch {
-        // try next
-      }
-    }
-
-    if (!sofficeBin) {
-      res.json({
-        ok: false,
-        available: false,
-        reason:
-          'Server cloud hiện tại chưa cài LibreOffice (soffice) để chuyển .pptx thành video MP4 nguyên bản. Ứng dụng đang sử dụng trình đọc OOXML nâng cấp để hiển thị lại hình/màu/chữ từng slide, hoặc bạn có thể xuất .pptx thành .mp4 từ PowerPoint rồi upload/đính kèm slide-*.mp4 vào từng cảnh hoặc gói .zip.',
-      });
-      return;
-    }
-
     const tmpDir = path.join(os.tmpdir(), `pptx-conv-${crypto.randomUUID()}`);
     try {
       const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
@@ -4146,7 +4125,13 @@ Return ONLY valid JSON with keys:
       const pptxPath = path.join(tmpDir, 'input.pptx');
       await fs.promises.writeFile(pptxPath, rawBuf);
 
-      await execPromise(sofficeBin, ['--headless', '--convert-to', 'pdf', '--outdir', tmpDir, pptxPath], 120000);
+      const { pathToFileURL } = await import('node:url');
+      const profileUrl = pathToFileURL(path.join(tmpDir, 'profile')).href;
+      await execPromise(process.env.SOFFICE_BIN?.trim() || 'soffice', [
+        `-env:UserInstallation=${profileUrl}`, '--headless', '--convert-to',
+        'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}',
+        '--outdir', tmpDir, pptxPath,
+      ]);
       const pdfPath = path.join(tmpDir, 'input.pdf');
       await execPromise('pdftoppm', ['-png', '-r', '150', pdfPath, path.join(tmpDir, 'slide')], 120000);
 
@@ -4154,6 +4139,7 @@ Return ONLY valid JSON with keys:
         .filter((f) => /^slide-\d+\.png$/i.test(f))
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
+      if (!generatedFiles.length) throw new Error('LibreOffice không xuất được trang nào.');
       const slidesOut: Array<{ slideIndex: number; asset: Awaited<ReturnType<typeof saveUploadedDocumentaryBinaryAsset>> }> = [];
       for (let i = 0; i < generatedFiles.length; i++) {
         const pngBuf = await fs.promises.readFile(path.join(tmpDir, generatedFiles[i]));
@@ -4163,10 +4149,14 @@ Return ONLY valid JSON with keys:
 
       res.json({ ok: true, available: true, slides: slidesOut });
     } catch (err) {
-      res.status(500).json({
+      const error = err instanceof Error ? err.message : '';
+      const missingTool = /spawn .* ENOENT/.test(error);
+      res.status(missingTool ? 503 : 500).json({
         ok: false,
-        available: Boolean(sofficeBin),
-        error: err instanceof Error ? err.message : 'Lỗi chuyển đổi PowerPoint trên server.',
+        available: !missingTool,
+        error: missingTool
+          ? 'Cần LibreOffice và pdftoppm trên máy chủ để dựng ảnh slide.'
+          : error || 'Lỗi chuyển đổi PowerPoint trên server.',
       });
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -4184,11 +4174,12 @@ Return ONLY valid JSON with keys:
       const diskPath = resolveDocumentaryAssetFile(diskName);
       let durationSec = 0;
       if (diskPath) {
-        const meta = await probeMediaMeta(diskPath).catch(() => null);
-        if (meta && typeof meta.durationSec === 'number' && Number.isFinite(meta.durationSec)) {
-          durationSec = meta.durationSec;
+        const meta = await probeMediaMeta(diskPath, true).catch(() => null);
+        if (meta && meta.width && meta.height && Number.isFinite(meta.duration)) {
+          durationSec = meta.duration;
         }
       }
+      if (durationSec <= 0) throw new Error('Không đọc được thời lượng của video.');
       res.json({
         ok: true,
         asset,

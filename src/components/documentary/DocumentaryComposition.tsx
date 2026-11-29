@@ -2,7 +2,7 @@ import React from 'react';
 import {
   AbsoluteFill,
   Audio,
-  interpolate,
+  Freeze,
   Sequence,
   useCurrentFrame,
   useVideoConfig,
@@ -15,6 +15,9 @@ import {
   DocumentaryScene,
   DocumentaryStoryboard,
   getSceneOverlays,
+  getDocumentarySceneFrames,
+  getDocumentaryVideoUrl,
+  hasPowerPointVideo,
 } from '../../engine/documentarySchema';
 import {
   DocumentaryOutroSvg,
@@ -24,8 +27,9 @@ import {
   getArchivalPhotoFrameRect,
   getDocumentaryDimensions,
   isDenseDetailScene,
+  useDocumentaryPreviewImage,
 } from './DocumentarySvgTemplates';
-import type { WatermarkOutroConfig } from '../../engine/types';
+import type { SubtitleDisplayConfig, WatermarkOutroConfig } from '../../engine/types';
 
 export interface DocumentaryCompositionProps {
   storyboard: DocumentaryStoryboard;
@@ -33,6 +37,7 @@ export interface DocumentaryCompositionProps {
   resolvedAssetsBySceneId: Record<string, string>;
   audioUrl?: string | null;
   showNarrationCaption?: boolean;
+  captionConfig?: SubtitleDisplayConfig;
   watermarkOutro?: WatermarkOutroConfig;
   selectedTarget?: DocumentaryPreviewTarget | null;
   onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
@@ -45,6 +50,8 @@ const SceneTransitionWrapper: React.FC<{
   language?: DocumentaryLanguage;
   resolvedImageUrl?: string;
   showNarrationCaption: boolean;
+  captionConfig?: SubtitleDisplayConfig;
+  useDrawableFallback?: boolean;
   selectedTarget?: DocumentaryPreviewTarget | null;
   onSelectTarget?: (target: DocumentaryPreviewTarget) => void;
 }> = ({
@@ -54,12 +61,17 @@ const SceneTransitionWrapper: React.FC<{
   language,
   resolvedImageUrl,
   showNarrationCaption,
+  captionConfig,
+  useDrawableFallback,
   selectedTarget,
   onSelectTarget,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const hasVideo = Boolean(scene.videoUrl);
+  const videoUrl = getDocumentaryVideoUrl(scene);
+  const readyImageUrl = useDocumentaryPreviewImage(resolvedImageUrl, useDrawableFallback);
+  const [measuredDuration, setMeasuredDuration] = React.useState(0);
+  const isPowerPoint = hasPowerPointVideo(scene);
   const { width, height } = getDocumentaryDimensions(aspectRatio);
   const isDense = isDenseDetailScene(scene);
   const overlayCount = isDense
@@ -68,70 +80,43 @@ const SceneTransitionWrapper: React.FC<{
         (ov) => typeof ov.x !== 'number' || typeof ov.y !== 'number',
       ).length;
   const frameRect = getArchivalPhotoFrameRect(aspectRatio, overlayCount, scene.layoutMode);
-
-  const clipStartSec = typeof scene.videoClipStartSec === 'number' ? Math.max(0, scene.videoClipStartSec) : 0;
-  const clipEndSec =
-    typeof scene.videoClipEndSec === 'number' && scene.videoClipEndSec > clipStartSec
-      ? scene.videoClipEndSec
-      : undefined;
-  const clipSpanSec = clipEndSec ? clipEndSec - clipStartSec : scene.durationSec;
-  const videoSync = computeSyncedVideoSeekSec(0, scene.durationSec, {
-    clipDurationSec: Math.max(0.1, clipStartSec + clipSpanSec),
-    clipStartSec,
-    clipEndSec,
+  const sync = computeSyncedVideoSeekSec(0, durationInFrames / fps, {
+    clipDurationSec: measuredDuration || scene.videoClipEndSec || (scene.videoClipStartSec || 0) + scene.durationSec,
+    clipStartSec: scene.videoClipStartSec,
+    clipEndSec: scene.videoClipEndSec,
     syncMode: scene.videoSyncMode,
   });
-  const startFromFrames = Math.max(0, Math.round(clipStartSec * fps));
-  const endAtFrames = clipEndSec ? Math.max(startFromFrames + 1, Math.round(clipEndSec * fps)) : undefined;
+  const mediaFrames = (sync.effectiveClipEnd - sync.effectiveClipStart) * fps;
+  const isHolding = scene.videoSyncMode === 'hold-last-frame';
+  const lastFrame = Math.max(0, Math.ceil(mediaFrames) - 1);
+  const insetVideo = !isPowerPoint && scene.templateId === 'archival-photo';
 
-  // Keep scene container fully opaque so previous slides never show/bleed behind next slides
   return (
-    <AbsoluteFill style={{ backgroundColor: '#0B0E14', opacity: 1 }}>
-      {hasVideo && scene.videoUrl ? (
-        scene.templateId === 'archival-photo' ? (
-          <div
-            style={{
-              position: 'absolute',
-              left: `${(frameRect.padX / width) * 100}%`,
-              top: `${(frameRect.frameY / height) * 100}%`,
-              width: `${(frameRect.frameW / width) * 100}%`,
-              height: `${(frameRect.frameH / height) * 100}%`,
-              overflow: 'hidden',
-              borderRadius: '8px',
-            }}
-          >
+    <AbsoluteFill style={{ backgroundColor: '#0B0E14' }}>
+      {videoUrl && (
+        <div style={insetVideo ? {
+          position: 'absolute',
+          left: `${(frameRect.padX / width) * 100}%`,
+          top: `${(frameRect.frameY / height) * 100}%`,
+          width: `${(frameRect.frameW / width) * 100}%`,
+          height: `${(frameRect.frameH / height) * 100}%`,
+          overflow: 'hidden',
+          borderRadius: '8px',
+        } : { position: 'absolute', inset: 0 }}>
+          <Freeze frame={lastFrame} active={isHolding && frame > lastFrame && Boolean(measuredDuration || scene.videoClipEndSec)}>
             <Video
-              src={scene.videoUrl}
+              src={videoUrl}
               muted
-              startFrom={startFromFrames}
-              endAt={endAtFrames}
-              playbackRate={scene.videoSyncMode === 'fit-speed' || typeof scene.videoSyncMode === 'undefined' ? videoSync.playbackRate : 1}
+              onLoadedMetadata={(event) => setMeasuredDuration(event.currentTarget.duration)}
+              trimBefore={sync.effectiveClipStart * fps}
+              trimAfter={measuredDuration || scene.videoClipEndSec ? sync.effectiveClipEnd * fps : undefined}
+              playbackRate={sync.playbackRate}
               loop={scene.videoSyncMode === 'loop'}
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: isDense ? 'contain' : 'cover',
-              }}
+              style={{ width: '100%', height: '100%', objectFit: isPowerPoint || isDense ? 'contain' : 'cover' }}
             />
-          </div>
-        ) : (
-          <Video
-            src={scene.videoUrl}
-            muted
-            startFrom={startFromFrames}
-            endAt={endAtFrames}
-            playbackRate={scene.videoSyncMode === 'fit-speed' || typeof scene.videoSyncMode === 'undefined' ? videoSync.playbackRate : 1}
-            loop={scene.videoSyncMode === 'loop'}
-            style={{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: isDense ? 'contain' : 'cover',
-            }}
-          />
-        )
-      ) : null}
+          </Freeze>
+        </div>
+      )}
       <AbsoluteFill style={{ zIndex: 2, pointerEvents: onSelectTarget ? 'auto' : 'none' }}>
         <DocumentarySceneSvg
           scene={scene}
@@ -140,8 +125,10 @@ const SceneTransitionWrapper: React.FC<{
           fps={fps}
           aspectRatio={aspectRatio}
           language={language}
-          resolvedImageUrl={resolvedImageUrl}
-          hasVideoBackdrop={hasVideo}
+          resolvedImageUrl={readyImageUrl}
+          useDrawableFallback={useDrawableFallback}
+          hasVideoBackdrop={Boolean(videoUrl)}
+          captionConfig={captionConfig}
           showNarrationCaption={showNarrationCaption}
           selectedTarget={selectedTarget}
           onSelectTarget={onSelectTarget}
@@ -179,16 +166,18 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
   resolvedAssetsBySceneId,
   audioUrl,
   showNarrationCaption = true,
+  captionConfig,
   watermarkOutro,
   selectedTarget,
   onSelectTarget,
 }) => {
   const { fps } = useVideoConfig();
+  const currentFrame = useCurrentFrame();
   const effectiveWmOutro = watermarkOutro || storyboard.watermarkOutro;
 
   let frameCursor = 0;
   const timedSequences = storyboard.scenes.map((scene) => {
-    const durationInFrames = Math.max(15, Math.round(scene.durationSec * fps));
+    const durationInFrames = getDocumentarySceneFrames(scene, fps);
     const from = frameCursor;
     frameCursor += durationInFrames;
     return {
@@ -207,7 +196,7 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
   return (
     <AbsoluteFill style={{ backgroundColor: '#0B0E14' }}>
       {audioUrl ? <Audio src={audioUrl} /> : null}
-      {timedSequences.map(({ scene, from, durationInFrames }) => {
+      {timedSequences.filter(({ from, durationInFrames }) => currentFrame >= from && currentFrame < from + durationInFrames).map(({ scene, from, durationInFrames }) => {
         const linkedAssetId =
           scene.assetId ||
           scene.archivalPhotoData?.assetId ||
@@ -231,12 +220,15 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
         return (
           <Sequence key={scene.id} from={from} durationInFrames={durationInFrames}>
             <SceneTransitionWrapper
+              key={resolvedSceneForRender.videoUrl || scene.id}
               scene={resolvedSceneForRender}
               durationInFrames={durationInFrames}
               aspectRatio={aspectRatio}
               language={storyboard.language}
               resolvedImageUrl={resolvedImageUrl}
               showNarrationCaption={showNarrationCaption}
+              captionConfig={captionConfig}
+              useDrawableFallback={storyboard.visualFallbackRequired}
               selectedTarget={selectedTarget}
               onSelectTarget={onSelectTarget}
             />
@@ -269,11 +261,11 @@ export function computeDocumentaryTotalFrames(
   watermarkOutroOverride?: WatermarkOutroConfig,
 ): number {
   const sum = storyboard.scenes.reduce(
-    (acc, s) => acc + Math.max(15, Math.round(s.durationSec * fps)),
+    (acc, s) => acc + getDocumentarySceneFrames(s, fps),
     0,
   );
   const wm = watermarkOutroOverride || storyboard.watermarkOutro;
   const outroFrames =
     wm && Number(wm.outroSeconds) > 0 ? Math.max(15, Math.round(Number(wm.outroSeconds) * fps)) : 0;
-  return Math.max(30, sum + outroFrames);
+  return Math.max(1, sum + outroFrames);
 }

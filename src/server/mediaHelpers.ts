@@ -885,7 +885,7 @@ export function sanitizeOutputStem(raw: string, fallback = 'KineticSub Video'): 
   return cleanOutputTitleStem(raw, fallback);
 }
 
-export async function probeMediaMeta(filePath: string): Promise<{
+export async function probeMediaMeta(filePath: string, exact = false): Promise<{
   duration: number;
   width: number;
   height: number;
@@ -894,8 +894,8 @@ export async function probeMediaMeta(filePath: string): Promise<{
   isStereo: boolean;
 }> {
   let duration = 0;
-  let width = 1080;
-  let height = 1920;
+  let width = exact ? 0 : 1080;
+  let height = exact ? 0 : 1920;
   let fps = 30;
   let hasAudio = false;
   let isStereo = false;
@@ -954,7 +954,7 @@ export async function probeMediaMeta(filePath: string): Promise<{
     // fallback values preserved
   }
 
-  return { duration: Math.max(0.5, duration || 3), width, height, fps, hasAudio, isStereo };
+  return { duration: exact ? duration : Math.max(0.5, duration || 3), width, height, fps, hasAudio, isStereo };
 }
 
 export function spawnTrackedFfmpeg(

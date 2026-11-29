@@ -44,6 +44,15 @@ const LANGUAGE_PROMPT_INSTRUCTIONS: Record<DocumentaryLanguage, string> = {
   de: 'German (klares, tiefgründiges und fesselndes Dokumentarfilm-Deutsch)',
 };
 
+const VISUAL_AUTHORING_RULES = `VISUAL AUTHORING CONTRACT
+- Start from what the viewer needs to see to understand this specific scene. A relationship can use a schematic, a change over time can use a timeline, and a contrast can use side-by-side compositions. Use a document frame for a real excerpt, a quote card for a sourced quote, and a chapter card only for a real chapter break. Templates are optional. Avoid repeating a layout on consecutive scenes unless the story intentionally compares them.
+- Search for relevant, downloadable photographs for scenes that need them. A missing image, failed search, failed download, unavailable generator or failed embedding MUST trigger a scene-specific drawing. Keep drawable fallback geometry whenever delivery relies on a remote URL or image search. A prompt, URL guess, empty image slot, heading, generic card or instruction such as “add infographic” never counts as a drawing.
+- Put the actual visual in JSON: use a properly linked schematicDiagramData (at least two labeled nodes and a connecting edge), timelineComparisonData (at least two meaningful items), or customPrimitives containing visible non-text geometry. Encode positions, dimensions, strokes/fills, points and endpoints. For example, draw two differently sized bars for a measured comparison, connected labeled shapes for a process, or a subject-specific silhouette for a physical object. Use only sourced quantities and relationships.
+- Bootstrap 5, Tailwind CSS 4, shadcn/ui and Modern CSS are design options through registered component variants. SVG ideas must be encoded as drawable schema data, using Custom Primitives for geometry and OOXML Animation / animation fields for motion. Do not put arbitrary HTML, CSS, SVG markup or executable code into storyboard JSON. Do not use the component catalog as a checklist.
+- Subtitles are timed from narration and rendered by Studio. Reserve space near the lower edge, keep the backdrop fitted to the current subtitle text with small padding, allow wrapping, and avoid fixed-width subtitle bars or baked-in narration text.
+- Read a supplied full article, script or source passage as source material. Preserve its key facts and narrative intent and size the adaptation to the requested duration.
+`;
+
 export function computeDocumentaryPromptTargets(targetDurationMinutes = 1.0): {
   targetSec: number;
   targetScenes: number;
@@ -64,9 +73,7 @@ export function buildDocumentaryStoryboardPrompt(options: DocumentaryPromptOptio
   const { targetSec, targetScenes } = computeDocumentaryPromptTargets(mins);
   const langInstruction =
     LANGUAGE_PROMPT_INSTRUCTIONS[options.language] || LANGUAGE_PROMPT_INSTRUCTIONS.ja;
-  const sourceBlock = String(options.topicOrSource || '')
-    .trim()
-    .slice(0, 14000);
+  const sourceBlock = String(options.topicOrSource || '').trim();
   const isAutonomousTopic = sourceBlock.length === 0;
 
   const durationDisplay =
@@ -108,8 +115,8 @@ TASK: Follow the Story-First production workflow and deliver a strictly validate
      - RULE B — WHEN TO USE ImageGen ("imagePrompt" / "assets/"): **ONLY** generate bespoke AI images when:
        (1) No matching real image can be found on the internet (or search returns nothing relevant), OR
        (2) You specifically want an **image with rich multi-element explanatory content inside it** (e.g., an annotated cutaway, comparative visual breakdown, multi-part mechanism, or conceptual scene that photography cannot capture — set "denseVisualContent": true and keep "imageFit": "contain").
-     - RULE C — TOKEN / QUOTA FALLBACK & PARTIAL BUNDLES: IF ImageGen is unavailable or you **run out of ImageGen tokens / hit daily quota mid-project**, NEVER invent fake URLs or abort! Put verified search results in "imageUrl" OR omit "imageUrl"/"assetId"/"assetPath" and always supply clean English keywords in "imageQuery" (ready for Studio auto-search and manual image upload). Partial "assets/" bundles (e.g. 2 custom generated diagrams + 8 internet-searched scenes) are 100% supported!
-  3. [Finalize Strict Storyboard JSON] → Ensure every scene strictly passes schema validation (especially payload matching "templateId", unique scene "id", "custom-composition" MUST include non-empty "customPrimitives" and/or "componentOverlays"). Attach "assetId", "assetPath" (if saved locally), "imageUrl" (ONLY if directly verified from live search), "imageQuery", optional "imagePrompt" (ONLY when ImageGen is needed), "visualDescription", and top-level "assets": [...].
+     - RULE C — TOKEN / QUOTA FALLBACK & PARTIAL BUNDLES: IF ImageGen is unavailable or you **run out of ImageGen tokens / hit daily quota mid-project**, NEVER invent fake URLs or abort! Put verified search results in "imageUrl" OR omit "imageUrl"/"assetId"/"assetPath" and include clean English keywords in "imageQuery" alongside the scene-specific drawable fallback. Partial "assets/" bundles (e.g. 2 custom generated diagrams + 8 internet-searched scenes) are 100% supported!
+  3. [Finalize Strict Storyboard JSON] → Ensure every scene strictly passes schema validation (especially payload matching "templateId", unique scene "id", "custom-composition" MUST include non-empty "customPrimitives" and/or "componentOverlays"). Set "visualFallbackRequired": true at the root and attach verified media metadata where applicable.
   4. [Deliver as File] →
      - IF generating images + files: Export and provide a downloadable **".zip" file** containing "storyboard.json" at root and images inside "assets/".
      - IF outputting JSON ONLY (without generated images): **YOU MUST WRITE AND DELIVER A DOWNLOADABLE ".json" FILE (e.g. "storyboard.json")** whenever your environment supports creating/saving files! Do NOT dump raw JSON text inside chat if you can export a ".json" file. Only output raw RFC-8259 JSON in chat as a last resort when your environment cannot create or attach files.
@@ -118,6 +125,7 @@ Never output AI video clips.
 
 ${sourceSection}
 
+${VISUAL_AUTHORING_RULES}
 PRODUCTION PARAMETERS:
 - "language": "${options.language}" (${langInstruction})
 - "aspectRatio": "${options.aspectRatio}" (Engine supports responsive framing across "16:9", "9:16", "1:1", and "4:5")
@@ -162,6 +170,10 @@ DENSE-TEXT, DIAGRAM & MULTI-DETAIL IMAGE RULE (CRITICAL):
 STRUCTURAL & ENGINE CONSTRAINTS (STRICT — VALIDATOR WILL REJECT VIOLATIONS):
 - Every scene MUST have a unique non-empty "id", valid "templateId", non-empty "title", and non-empty "narration" (>= 3 chars).
 - Template payload requirements (MUST MATCH "templateId"):
+  - "chapter-card" -> MUST have "chapterData" with "chapterNumber", "eraLabel", "title", and "subtitle".
+  - "quote-card" -> MUST have "quoteCardData" with "quote", "author", and "roleOrContext".
+  - "archival-photo" -> MUST have "archivalPhotoData" with "title" and "caption".
+  - Every "componentOverlay" or entry in "componentOverlays" MUST have a catalog "variant" and nonempty "title". Omit unused entries.
   - "timeline-comparison" -> MUST have "timelineComparisonData.items" with >= 2 items.
   - "schematic-diagram" -> MUST have "schematicDiagramData.nodes" with >= 2 nodes (all "x" inside [5..95], "y" inside [10..90]), and every "edge.from" / "edge.to" MUST match a valid "node.id".
   - "document-zoom" -> MUST have "documentZoomData.excerptLines" with >= 1 line.
@@ -180,7 +192,7 @@ IMAGE SOURCING & CONDITIONAL IMAGEGEN LINKING (Search Internet First → ImageGe
   4. "assetId", "assetPath" & "imageUrl":
      - Case A (Verified real public image URL found from Web Search): set "imageUrl": "https://..." ONLY if that exact URL came from live search (NEVER invent URLs).
      - Case B (Generated or saved local file in "assets/" e.g. "assets/diagram-01.png"): set "assetId": "asset-diagram-01", "assetPath": "assets/diagram-01.png", and register it in top-level "assets": [{ "id": "asset-diagram-01", "name": "diagram-01.png", "assetPath": "assets/diagram-01.png", "kind": "image", "source": "imagegen", "query": "...", "imagePrompt": "..." }].
-     - Case C (Relying on Studio auto-search or manual user upload, or out of ImageGen tokens): OMIT "imageUrl", "assetId", and "assetPath" on that scene and keep a crisp English "imageQuery" (plus fallback "imagePrompt" only if needed for manual upload/generation).
+     - Case C (Relying on Studio auto-search or manual user upload, or out of ImageGen tokens): OMIT "imageUrl", "assetId", and "assetPath" on that scene and keep a crisp English "imageQuery" for Studio or manual image upload. Add drawable fallback geometry in "customPrimitives".
 
 AVAILABLE COMPONENT LIBRARY (Use ONLY when content-driven graphics genuinely clarify the story — NEVER spam cards):
 ${fullComponentCatalog}
@@ -190,6 +202,7 @@ STRICT JSON OUTPUT CONTRACT (save as "storyboard.json" file — inside ".zip" wi
 2. Do NOT include markdown code fences (\`\`\`json or \`\`\`), commentary, trailing commas, or "//" comments inside the JSON file.
 3. Top-level object MUST contain:
    - "version": "1.0"
+   - "visualFallbackRequired": true
    - "title": string (>= 2 chars, strictly in "${options.language}")
    - "subtitle": string (concise thesis statement strictly in "${options.language}")
    - "topic": string (strictly in "${options.language}")
@@ -215,6 +228,7 @@ ${schemaJson}
 STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORDER — let your story decide how to open and how many scenes it needs):
 {
   "version": "1.0",
+  "visualFallbackRequired": true,
   "title": "...",
   "subtitle": "...",
   "topic": "...",
@@ -276,6 +290,10 @@ STRUCTURAL SYNTAX ILLUSTRATION ONLY (DO NOT COPY THIS SCENE COUNT OR OPENING ORD
       "visualDescription": "Clean natural photograph highlighting the real-world subject in balanced light matching ${options.aspectRatio} framing",
       "imageQuery": "Concise factual English internet search keywords",
       "estimatedDurationSec": 9.0,
+      "customPrimitives": [
+        { "id": "fallback-outline", "shape": "ellipse", "coordSystem": "percent", "x": 50, "y": 48, "rx": 21, "ry": 17, "fill": "#2563EB" },
+        { "id": "fallback-detail", "shape": "line", "coordSystem": "percent", "x": 47, "y": 47, "x2": 65, "y2": 31, "stroke": "#F8FAFC" }
+      ],
       "archivalPhotoData": {
         "title": "...",
         "caption": "...",
@@ -320,9 +338,7 @@ export function buildPowerPointJsonVideoPrompt(options: DocumentaryPromptOptions
   const { targetSec, targetScenes } = computeDocumentaryPromptTargets(mins);
   const langInstruction =
     LANGUAGE_PROMPT_INSTRUCTIONS[options.language] || LANGUAGE_PROMPT_INSTRUCTIONS.vi;
-  const sourceBlock = String(options.topicOrSource || '')
-    .trim()
-    .slice(0, 14000);
+  const sourceBlock = String(options.topicOrSource || '').trim();
   const isAutonomousTopic = sourceBlock.length === 0;
 
   const durationDisplay =
@@ -382,6 +398,7 @@ IMPORTANT WORKFLOW BOUNDARY & TOKEN CONSERVATION (CRITICAL):
 
 ${sourceSection}
 
+${VISUAL_AUTHORING_RULES}
 PRODUCTION PARAMETERS:
 - Language: "${options.language}" (${langInstruction})
 - Slide & Video Aspect Ratio: "${options.aspectRatio}" → ${slideSizeSpec}
@@ -400,15 +417,15 @@ MANDATORY TECHNICAL SPECIFICATIONS:
    - **REAL OOXML ANIMATIONS**: Text, images, diagrams, arrows, and callout annotations MUST carry real PowerPoint animations (entrance: fade/appear/fly-in, emphasis: grow/zoom/shrink/pulse, motion path move, and exit/disappear) matching the cue timings in JSON.
 
 2. TÌM KIẾM THẬT NHIỀU HÌNH ẢNH TRÊN INTERNET (KHÔNG CẦN NGUỒN CHÍNH THỐNG):
-   - **AGGRESSIVE OPEN-INTERNET IMAGE SOURCING**: Actively search the wider open Internet to gather rich, vivid photographs, illustrations, editorial graphics, diagrams, or infographics across **MOST slides** (aim for >= 60-80% of slides containing verified real images rather than sparse text-only slides!).
+   - Search the open internet wherever a real photograph or artifact helps explain the scene. If a relevant image cannot be downloaded, build editable native shapes in the PPTX and matching non-text drawable primitives in JSON. There is no image quota.
    - **DO NOT restrict searches to official, academic, government, or museum archives!** Unsplash, Pexels, Pixabay, Google Image search results, tech blogs, editorial articles, magazines, educational sites, Wikimedia, and social/community photography are ALL great sources as long as the image is visually sharp, accurate to the slide, and free of intrusive stock-logo watermarks.
    - Download each selected image into "assets/" (e.g., "assets/slide-02.jpg") and embed it directly into both "presentation.pptx" AND "storyboard.json" ("assets[]" + scene "sourceUrl"/"assetPath"/"assetId").
-   - Only use AI image generation if live internet search returns no relevant visual or a specialized cutaway diagram cannot be found online.
+   - If a scene relies on search or a remote image, it still needs a vector fallback in the JSON.
 
 3. TẠO FILE JSON LIÊN KẾT 1:1 VỚI POWERPOINT ("storyboard.json" — STUDIO COMPATIBLE):
    - Output "storyboard.json" at the root of the ".zip" so BOTH PowerPoint AND our Studio App Preview/Editor read the exact same structure seamlessly:
    - Top-level fields:
-     * "version": "1.0"
+     * "version": "1.0", "visualFallbackRequired": true
      * "title", "subtitle", "topic" (in "${options.language}")
      * "language": "${options.language}"
      * "aspectRatio": "${options.aspectRatio}"
@@ -437,7 +454,7 @@ MANDATORY TECHNICAL SPECIFICATIONS:
    - If an image contains dense printed text/charts/diagrams, set "denseVisualContent": true, "imageFit": "contain", "kenBurnsDirection": "none", omit covering "componentOverlays", and use "focusCallouts" + narration to highlight regions!
 
 5. STRICT VALIDITY & COMPATIBILITY CONTRACT (CRITICAL):
-   - "storyboard.json" MUST be strictly valid RFC-8259 JSON matching every field above (remember: if "templateId" is "custom-composition", it MUST include non-empty "customPrimitives" and/or "componentOverlays").
+   - Before delivery, parse the saved JSON. For every scene verify the payload matching its template, each overlay variant and title, node IDs and edges, minimum array lengths, and actual drawable fallback geometry. Use zero-based pptxSlideIndex throughout. Use custom-composition for scene-specific PPTX originals with drawable primitives.
    - "presentation.pptx" and "storyboard.json" MUST stay 100% compatible and linked 1:1 by identical slide index/ID, shape names ("pptxShapeName"), coordinates, image assets ("assets/*"), animations, and narration flow — NEVER create two unrelated files!
 
 6. DELIVERABLE OUTPUT (FILE ZIP — ZERO EXTRA UNREQUESTED FILES):
@@ -476,8 +493,9 @@ MANDATORY CONSTRAINTS:
 - In "document-zoom": excerptLines >= 1 line and highlightText non-empty.
 - Never include React/JSX/JavaScript source code anywhere inside the JSON.
 
+${VISUAL_AUTHORING_RULES}
 PREVIOUS INVALID OUTPUT TO REPAIR:
-${invalidRawOutput.slice(0, 12000)}
+${invalidRawOutput}
 
 RETURN ONLY THE REPAIRED RAW JSON OBJECT:`;
 }
@@ -583,7 +601,11 @@ export function extractDocumentaryJsonCandidate(rawText: string): {
   return { candidate: cleaned, extractedFromFences };
 }
 
-function runStrictDocumentaryChecks(raw: unknown): string[] {
+function runStrictDocumentaryChecks(
+  raw: unknown,
+  linkedScenes: ReadonlySet<number>,
+  availableAssetPaths?: ReadonlySet<string>,
+): string[] {
   const errors: string[] = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return errors;
@@ -592,6 +614,7 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
   if (!Array.isArray(obj.scenes)) return errors;
 
   const seenIds = new Set<string>();
+  const variants = obj.visualFallbackRequired === true ? new Set(getEffectiveVectorCatalog().map((item) => item.variant)) : undefined;
   obj.scenes.forEach((item, idx) => {
     const prefix = `$.scenes[${idx}]`;
     if (!item || typeof item !== 'object' || Array.isArray(item)) return;
@@ -729,6 +752,39 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
       }
     }
 
+    if (obj.visualFallbackRequired === true && !linkedScenes.has(idx) && tid === 'schematic-diagram') {
+      const diagram = s.schematicDiagramData as { edges?: Array<{ from?: string; to?: string }> } | undefined;
+      if (!diagram?.edges?.some?.((edge) => edge?.from && edge.to && edge.from !== edge.to)) {
+        errors.push(`${prefix}.schematicDiagramData.edges: cần ít nhất một kết nối giữa hai nút khác nhau.`);
+      }
+    }
+
+    if (obj.visualFallbackRequired === true && !linkedScenes.has(idx) && (
+      tid === 'archival-photo' || tid === 'document-zoom' || tid === 'custom-composition'
+    )) {
+      const assets = Array.isArray(obj.assets) ? obj.assets : [];
+      const hasLocalMedia = assets.some((asset) =>
+        typeof asset?.assetPath === 'string' && asset.assetPath.startsWith('assets/') &&
+        (!availableAssetPaths || availableAssetPaths.has(asset.assetPath.toLowerCase())) &&
+        ((typeof s.assetId === 'string' && asset.id === s.assetId) || asset.assetPath === s.assetPath)
+      );
+      const shapes = Array.isArray(s.customPrimitives) ? s.customPrimitives : [];
+      const hasDrawing = shapes.some((shape) => {
+        if (!shape || !Number.isFinite(shape.x) || !Number.isFinite(shape.y) || shape.opacity === 0) return false;
+        if (shape.shape === 'line' || shape.shape === 'arrow') {
+          return Number.isFinite(shape.x2) && Number.isFinite(shape.y2) && (shape.x !== shape.x2 || shape.y !== shape.y2);
+        }
+        if (shape.shape === 'polygon') return Array.isArray(shape.points) && shape.points.length >= 3;
+        if (shape.shape === 'circle') return shape.r > 0;
+        if (shape.shape === 'ellipse') return shape.rx > 0 && shape.ry > 0;
+        return ['rect', 'pill', 'card', 'progress'].includes(shape.shape) && shape.w > 0 && shape.h > 0 &&
+          (shape.fill !== 'transparent' && shape.fill !== 'none' || Boolean(shape.stroke && shape.stroke !== 'none'));
+      });
+      if (!hasLocalMedia && !hasDrawing && !(typeof s.videoUrl === 'string' && s.videoUrl.trim())) {
+        errors.push(`${prefix}.customPrimitives: cần hình vẽ có tọa độ và kích thước khi thiếu tệp media cục bộ.`);
+      }
+    }
+
     if (s.componentOverlay !== undefined) {
       if (!s.componentOverlay || typeof s.componentOverlay !== 'object' || Array.isArray(s.componentOverlay)) {
         errors.push(`${prefix}.componentOverlay: phải là một object hợp lệ.`);
@@ -736,6 +792,9 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
         const ov = s.componentOverlay as Record<string, unknown>;
         if (typeof ov.variant !== 'string' || !ov.variant.trim()) {
           errors.push(`${prefix}.componentOverlay.variant: thiếu mã component (vd: bs-card-header, css-bento-stats).`);
+        }
+        if (typeof ov.variant === 'string' && variants && !variants.has(ov.variant.trim())) {
+          errors.push(`${prefix}.componentOverlay.variant: dùng mã có trong danh mục component.`);
         }
         if (typeof ov.title !== 'string' || !ov.title.trim()) {
           errors.push(`${prefix}.componentOverlay.title: thiếu tiêu đề componentOverlay.`);
@@ -755,6 +814,9 @@ function runStrictDocumentaryChecks(raw: unknown): string[] {
           const ov = ovRaw as Record<string, unknown>;
           if (typeof ov.variant !== 'string' || !ov.variant.trim()) {
             errors.push(`${prefix}.componentOverlays[${ovIdx}].variant: thiếu mã component.`);
+          }
+          if (typeof ov.variant === 'string' && variants && !variants.has(ov.variant.trim())) {
+            errors.push(`${prefix}.componentOverlays[${ovIdx}].variant: dùng mã có trong danh mục component.`);
           }
           if (typeof ov.title !== 'string' || !ov.title.trim()) {
             errors.push(`${prefix}.componentOverlays[${ovIdx}].title: thiếu tiêu đề component.`);
@@ -1210,6 +1272,8 @@ export function parseAndValidateDocumentaryJson(
   options?: {
     fallbackAspectRatio?: DocumentaryAspectRatio;
     strictPayloads?: boolean;
+    linkedPowerPoint?: { slideCount: number; aspectRatio: DocumentaryAspectRatio };
+    availableAssetPaths?: ReadonlySet<string>;
   },
 ): DocumentaryJsonParseResult {
   const fallbackAspectRatio = options?.fallbackAspectRatio ?? '16:9';
@@ -1243,13 +1307,48 @@ export function parseAndValidateDocumentaryJson(
     }
   }
 
-  const adapted = normalizePresentationSlidesPayload(parsed);
+  let adapted = normalizePresentationSlidesPayload(parsed);
+  const linked = options?.linkedPowerPoint;
+  const linkedScenes = new Set<number>();
+  if (linked && adapted && typeof adapted === 'object' && !Array.isArray(adapted)) {
+    const board = adapted as Record<string, unknown>;
+    if (Array.isArray(board.scenes)) {
+      const explicitIndices = board.scenes.map((scene) => scene?.pptxSlideIndex);
+      const oneBased = explicitIndices.every((index) => index !== 0) &&
+        explicitIndices.some((index) => index === linked.slideCount);
+      adapted = {
+        ...board,
+        aspectRatio: linked.aspectRatio,
+        scenes: board.scenes.map((scene, index) => {
+          if (!scene || typeof scene !== 'object' || Array.isArray(scene)) return scene;
+          const slideIndex = Number.isInteger(scene.pptxSlideIndex)
+            ? scene.pptxSlideIndex - (oneBased ? 1 : 0)
+            : index;
+          if (slideIndex < 0 || slideIndex >= linked.slideCount) return scene;
+          linkedScenes.add(index);
+          const validOverlay = (overlay: unknown) => {
+            if (!overlay || typeof overlay !== 'object') return false;
+            const { variant, title } = overlay as Record<string, unknown>;
+            return typeof variant === 'string' && variant.trim() && typeof title === 'string' && title.trim();
+          };
+          return {
+            ...scene,
+            templateId: 'custom-composition',
+            pptxSlideIndex: slideIndex,
+            visualBrief: scene.visualBrief || scene.title,
+            componentOverlay: validOverlay(scene.componentOverlay) ? scene.componentOverlay : undefined,
+            componentOverlays: Array.isArray(scene.componentOverlays) ? scene.componentOverlays.filter(validOverlay) : undefined,
+          };
+        }),
+      };
+    }
+  }
 
   const baseCheck: StoryboardValidationResult = validateDocumentaryStoryboard(
     adapted,
     fallbackAspectRatio,
   );
-  const strictErrors = strictPayloads ? runStrictDocumentaryChecks(adapted) : [];
+  const strictErrors = strictPayloads ? runStrictDocumentaryChecks(adapted, linkedScenes, options?.availableAssetPaths) : [];
   const allErrors = [...baseCheck.errors, ...strictErrors];
 
   if (allErrors.length > 0 || !baseCheck.valid || !baseCheck.storyboard) {
