@@ -4173,6 +4173,35 @@ Return ONLY valid JSON with keys:
     }
   });
 
+  app.post('/api/documentary/slice-video', express.raw({ type: () => true, limit: '150mb' }), async (req, res) => {
+    try {
+      const ctype = String(req.headers['content-type'] || 'video/mp4').toLowerCase();
+      const headerName = req.headers['x-file-name'];
+      const decodedName = typeof headerName === 'string' ? decodeURIComponent(headerName) : 'presentation.mp4';
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      const asset = await saveUploadedDocumentaryBinaryAsset(decodedName, ctype, buf);
+      const diskName = decodeURIComponent(asset.url.split('/').pop() || '');
+      const diskPath = resolveDocumentaryAssetFile(diskName);
+      let durationSec = 0;
+      if (diskPath) {
+        const meta = await probeMediaMeta(diskPath).catch(() => null);
+        if (meta && typeof meta.durationSec === 'number' && Number.isFinite(meta.durationSec)) {
+          durationSec = meta.durationSec;
+        }
+      }
+      res.json({
+        ok: true,
+        asset,
+        durationSec,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Không xử lý được video PowerPoint MP4.',
+      });
+    }
+  });
+
   app.post('/api/render/start', express.json({ limit: '1mb' }), async (req, res) => {
     try {
       const requestedFps = Number(req.body?.fps ?? 30);

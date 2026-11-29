@@ -9,6 +9,7 @@ import {
   Video,
 } from 'remotion';
 import {
+  computeSyncedVideoSeekSec,
   DocumentaryAspectRatio,
   DocumentaryLanguage,
   DocumentaryScene,
@@ -58,7 +59,6 @@ const SceneTransitionWrapper: React.FC<{
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const fadeFrames = Math.min(10, Math.floor(durationInFrames / 5));
   const hasVideo = Boolean(scene.videoUrl);
   const { width, height } = getDocumentaryDimensions(aspectRatio);
   const isDense = isDenseDetailScene(scene);
@@ -69,18 +69,24 @@ const SceneTransitionWrapper: React.FC<{
       ).length;
   const frameRect = getArchivalPhotoFrameRect(aspectRatio, overlayCount, scene.layoutMode);
 
-  const opacity =
-    fadeFrames > 1
-      ? interpolate(
-          frame,
-          [0, fadeFrames, Math.max(fadeFrames + 1, durationInFrames - fadeFrames), durationInFrames],
-          [0.96, 1, 1, 0.7],
-          { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
-        )
-      : 1;
+  const clipStartSec = typeof scene.videoClipStartSec === 'number' ? Math.max(0, scene.videoClipStartSec) : 0;
+  const clipEndSec =
+    typeof scene.videoClipEndSec === 'number' && scene.videoClipEndSec > clipStartSec
+      ? scene.videoClipEndSec
+      : undefined;
+  const clipSpanSec = clipEndSec ? clipEndSec - clipStartSec : scene.durationSec;
+  const videoSync = computeSyncedVideoSeekSec(0, scene.durationSec, {
+    clipDurationSec: Math.max(0.1, clipStartSec + clipSpanSec),
+    clipStartSec,
+    clipEndSec,
+    syncMode: scene.videoSyncMode,
+  });
+  const startFromFrames = Math.max(0, Math.round(clipStartSec * fps));
+  const endAtFrames = clipEndSec ? Math.max(startFromFrames + 1, Math.round(clipEndSec * fps)) : undefined;
 
+  // Keep scene container fully opaque so previous slides never show/bleed behind next slides
   return (
-    <AbsoluteFill style={{ backgroundColor: '#0B0E14', opacity }}>
+    <AbsoluteFill style={{ backgroundColor: '#0B0E14', opacity: 1 }}>
       {hasVideo && scene.videoUrl ? (
         scene.templateId === 'archival-photo' ? (
           <div
@@ -97,7 +103,10 @@ const SceneTransitionWrapper: React.FC<{
             <Video
               src={scene.videoUrl}
               muted
-              loop
+              startFrom={startFromFrames}
+              endAt={endAtFrames}
+              playbackRate={scene.videoSyncMode === 'fit-speed' || typeof scene.videoSyncMode === 'undefined' ? videoSync.playbackRate : 1}
+              loop={scene.videoSyncMode === 'loop'}
               style={{
                 width: '100%',
                 height: '100%',
@@ -109,7 +118,10 @@ const SceneTransitionWrapper: React.FC<{
           <Video
             src={scene.videoUrl}
             muted
-            loop
+            startFrom={startFromFrames}
+            endAt={endAtFrames}
+            playbackRate={scene.videoSyncMode === 'fit-speed' || typeof scene.videoSyncMode === 'undefined' ? videoSync.playbackRate : 1}
+            loop={scene.videoSyncMode === 'loop'}
             style={{
               position: 'absolute',
               inset: 0,
@@ -144,7 +156,8 @@ const OutroSequenceView: React.FC<{
   aspectRatio: DocumentaryAspectRatio;
   durationInFrames: number;
   title?: string;
-}> = ({ config, aspectRatio, durationInFrames, title }) => {
+  language?: DocumentaryLanguage;
+}> = ({ config, aspectRatio, durationInFrames, title, language }) => {
   const frame = useCurrentFrame();
   return (
     <AbsoluteFill style={{ backgroundColor: '#0B0E14' }}>
@@ -154,6 +167,7 @@ const OutroSequenceView: React.FC<{
         localFrame={frame}
         durationFrames={durationInFrames}
         title={title}
+        language={language}
       />
     </AbsoluteFill>
   );
@@ -236,6 +250,7 @@ export const DocumentaryComposition: React.FC<DocumentaryCompositionProps> = ({
             aspectRatio={aspectRatio}
             durationInFrames={outroFrames}
             title={storyboard.title}
+            language={storyboard.language}
           />
         </Sequence>
       )}

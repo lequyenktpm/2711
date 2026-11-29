@@ -24,6 +24,7 @@ import {
 import {
   DOCUMENTARY_TEMPLATE_META,
   DocumentaryAspectRatio,
+  DocumentaryCaptionTransform,
   DocumentaryComponentOverlay,
   DocumentaryCustomPrimitive,
   DocumentaryElementAnimation,
@@ -44,6 +45,7 @@ import {
   resizeOrScaleTarget,
 } from '../../engine/documentaryEditorMath';
 import {
+  computeNarrationCaptionBox,
   computeSceneLayoutRegions,
   DocumentaryPreviewTarget,
   DocumentarySceneSvg,
@@ -67,6 +69,7 @@ interface FullscreenSceneEditorModalProps {
   onSelectTarget: (target: DocumentaryPreviewTarget | null) => void;
   onSelectSceneId?: (sceneId: string) => void;
   onUpdateScene: (sceneId: string, patch: Partial<DocumentaryScene>) => void;
+  onApplyCaptionTransformAll?: (tf?: DocumentaryCaptionTransform) => void;
   onToggleCaption: (visible: boolean) => void;
   onClose: () => void;
 }
@@ -703,11 +706,12 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
     }
 
     if (selectedTarget.kind === 'caption') {
+      const box = computeNarrationCaptionBox(scene, aspectRatio, 2);
       return {
-        xPct: 12,
-        yPct: 82,
-        wPct: 76,
-        hPct: 12,
+        xPct: (box.boxX / box.width) * 100,
+        yPct: (box.boxY / box.height) * 100,
+        wPct: (box.boxW / box.width) * 100,
+        hPct: (box.boxH / box.height) * 100,
       };
     }
 
@@ -968,7 +972,8 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
       selectedTarget.kind === 'primitive' ||
       selectedTarget.kind === 'overlay' ||
       selectedTarget.kind === 'callout' ||
-      selectedTarget.kind === 'schematic-node');
+      selectedTarget.kind === 'schematic-node' ||
+      selectedTarget.kind === 'caption');
 
   const stageStyle: React.CSSProperties =
     zoomMode === 'fit'
@@ -1911,27 +1916,99 @@ export const FullscreenSceneEditorModal: React.FC<FullscreenSceneEditorModalProp
             })()}
 
           {/* CAPTION INSPECTOR */}
-          {selectedTarget?.kind === 'caption' && (
-            <div className="bg-slate-800/70 border border-slate-700 rounded-lg p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-slate-200">Phụ đề lời bình</span>
-                <button
-                  type="button"
-                  onClick={() => onToggleCaption(!showNarrationCaption)}
-                  className="px-2 py-1 text-[11px] bg-slate-700 hover:bg-slate-600 rounded"
-                >
-                  {showNarrationCaption ? 'Ẩn phụ đề' : 'Hiện phụ đề'}
-                </button>
+          {selectedTarget?.kind === 'caption' && (() => {
+            const capTf = scene.captionTransform || { offsetX: 0, offsetY: 0, scale: 1 };
+            const updateCapTf = (patch: Partial<DocumentaryCaptionTransform>) => {
+              onUpdateScene(scene.id, {
+                captionTransform: {
+                  offsetX: patch.offsetX ?? capTf.offsetX ?? 0,
+                  offsetY: patch.offsetY ?? capTf.offsetY ?? 0,
+                  scale: patch.scale ?? capTf.scale ?? 1,
+                },
+              });
+            };
+            return (
+              <div className="bg-slate-800/70 border border-slate-700 rounded-lg p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                  <span className="font-bold text-slate-200">Phụ đề lời bình (Kéo thả được)</span>
+                  <div className="flex items-center gap-1">
+                    {scene.captionTransform && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateScene(scene.id, { captionTransform: undefined })}
+                        className="px-2 py-1 text-[10.5px] bg-slate-700 hover:bg-slate-600 rounded"
+                        title="Đặt lại vị trí phụ đề mặc định"
+                      >
+                        Mặc định
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onToggleCaption(!showNarrationCaption)}
+                      className="px-2 py-1 text-[11px] bg-slate-700 hover:bg-slate-600 rounded"
+                    >
+                      {showNarrationCaption ? 'Ẩn phụ đề' : 'Hiện phụ đề'}
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={3}
+                  data-testid="doc-fs-text-input"
+                  value={scene.narration}
+                  onChange={(e) => onUpdateScene(scene.id, { narration: e.target.value })}
+                  className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
+                />
+                <div className="grid grid-cols-1 gap-2 pt-1 border-t border-slate-700/80">
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Dịch ngang X ({Math.round(capTf.offsetX)}%)</span>
+                    <input
+                      type="range"
+                      min={-45}
+                      max={45}
+                      step={1}
+                      value={capTf.offsetX}
+                      onChange={(e) => updateCapTf({ offsetX: Number(e.target.value) })}
+                      className="mt-1 w-full accent-sky-400"
+                    />
+                  </label>
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Độ cao Y ({Math.round(capTf.offsetY)}%)</span>
+                    <input
+                      type="range"
+                      min={-75}
+                      max={15}
+                      step={1}
+                      value={capTf.offsetY}
+                      onChange={(e) => updateCapTf({ offsetY: Number(e.target.value) })}
+                      className="mt-1 w-full accent-sky-400"
+                    />
+                  </label>
+                  <label className="block text-[10.5px] text-slate-400">
+                    <span>Cỡ chữ &amp; khung ({(capTf.scale ?? 1).toFixed(2)}×)</span>
+                    <input
+                      type="range"
+                      min={0.65}
+                      max={1.6}
+                      step={0.05}
+                      value={capTf.scale ?? 1}
+                      onChange={(e) => updateCapTf({ scale: Number(e.target.value) })}
+                      className="mt-1 w-full accent-sky-400"
+                    />
+                  </label>
+                </div>
+                {onApplyCaptionTransformAll && (
+                  <button
+                    type="button"
+                    data-testid="doc-fs-caption-apply-all-btn"
+                    onClick={() => onApplyCaptionTransformAll(scene.captionTransform)}
+                    className="w-full px-2.5 py-1.5 text-[11px] font-semibold bg-sky-700 hover:bg-sky-600 text-white rounded"
+                  >
+                    Áp dụng vị trí phụ đề cho tất cả cảnh
+                  </button>
+                )}
               </div>
-              <textarea
-                rows={3}
-                data-testid="doc-fs-text-input"
-                value={scene.narration}
-                onChange={(e) => onUpdateScene(scene.id, { narration: e.target.value })}
-                className="w-full px-2.5 py-1.5 text-xs bg-slate-950 border border-slate-700 rounded text-white"
-              />
-            </div>
-          )}
+            );
+          })()}
 
           {/* Layer List */}
           <div className="space-y-1.5">

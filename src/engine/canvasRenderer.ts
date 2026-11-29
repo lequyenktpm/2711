@@ -74,7 +74,7 @@ function resolveKaraokeTargetY(
   if (pos === 'center') {
     return Math.round(stageH * 0.5);
   }
-  return aspectRatio === '16:9' ? 948 : aspectRatio === '1:1' ? 920 : aspectRatio === '4:5' ? 1160 : 1585;
+  return aspectRatio === '16:9' ? 910 : aspectRatio === '1:1' ? 885 : aspectRatio === '4:5' ? 1110 : 1510;
 }
 
 export function getEffectiveIntroSeconds(
@@ -8093,6 +8093,230 @@ function drawIllustrationProp(
     fittedKey.lines.forEach((ln, li) => ctx.fillText(ln, 0, kStartY + li * fittedKey.lineHeight, 668));
   } else if (props.variant === 'podcast-studio') {
     drawPodcastStudioScene(ctx, props.data, time, cues);
+  } else if (props.variant === 'tw-utility-card') {
+    const enter = easeOutQuint(clamp01((elElapsed - 0.05) / 0.36));
+    ctx.save();
+    ctx.globalAlpha *= enter;
+    fillCardWithShadow(ctx, -415, -138, 830, 276, 26, '#0F172A', 0.16);
+    ctx.strokeStyle = 'rgba(6, 182, 212, 0.55)';
+    ctx.lineWidth = 3;
+    drawRoundedRectPath(ctx, -415, -138, 830, 276, 26);
+    ctx.stroke();
+
+    // Top cyan accent bar & Tailwind v4 badge
+    ctx.fillStyle = '#06B6D4';
+    drawRoundedRectPath(ctx, -385, -110, 182, 34, 17);
+    ctx.fill();
+    ctx.font = `800 17px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#082F49';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TAILWIND CSS 4', -294, -93);
+
+    const twTitle = props.data?.title || 'Utility Focus Card';
+    const fitTw = fitWrappedTextBlock(ctx, twTitle, 740, 88, {
+      fontWeight: 800,
+      maxFontSize: 40,
+      minFontSize: 18,
+      maxLines: 2,
+      lineHeightRatio: 1.15,
+    });
+    ctx.font = `800 ${fitTw.fontSize}px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'left';
+    fitTw.lines.forEach((ln, li) => ctx.fillText(ln, -380, -30 + li * fitTw.lineHeight, 760));
+
+    const twSub = props.data?.subtitle || props.data?.labels?.[0] || 'Design token breakdown';
+    ctx.font = `500 22px ${FONT_SANS}`;
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillText(twSub, -380, 60, 760);
+
+    const pills = (props.data?.labels && props.data.labels.length > 0 ? props.data.labels : ['bg-cyan-500', 'ring-1', 'rounded-2xl']).slice(0, 3);
+    pills.forEach((pText, idx) => {
+      const px = -380 + idx * 248;
+      ctx.fillStyle = 'rgba(6, 182, 212, 0.16)';
+      drawRoundedRectPath(ctx, px, 90, 226, 32, 8);
+      ctx.fill();
+      ctx.font = `600 15px monospace`;
+      ctx.fillStyle = '#67E8F9';
+      ctx.textAlign = 'center';
+      ctx.fillText(pText, px + 113, 106, 210);
+    });
+    ctx.restore();
+  } else if (props.variant === 'tw-metric-grid') {
+    const items = (props.data?.labels && props.data.labels.length >= 2 ? props.data.labels : ['98% Clarity', '3x Retention', '12ms Speed']).slice(0, 3);
+    const colW = 258;
+    const gap = 22;
+    const totalW = items.length * colW + (items.length - 1) * gap;
+    const startX = -totalW / 2;
+    items.forEach((lbl, idx) => {
+      const stag = computeStaggerItemState(elElapsed, idx, 0.08, 0.34);
+      if (!stag.visible) return;
+      ctx.save();
+      ctx.globalAlpha *= stag.opacity;
+      ctx.translate(0, stag.translateY);
+      const x = startX + idx * (colW + gap);
+      fillCardWithShadow(ctx, x, -118, colW, 236, 22, '#FFFFFF', 0.09);
+      ctx.fillStyle = idx === 0 ? '#06B6D4' : idx === 1 ? '#3B82F6' : '#10B981';
+      drawRoundedRectPath(ctx, x + 22, -96, 54, 8, 4);
+      ctx.fill();
+
+      const parts = lbl.split(/[:|·]/);
+      const bigStat = parts[0]?.trim() || lbl;
+      const subStat = parts[1]?.trim() || `Chỉ số #${idx + 1}`;
+      const fitStat = fitWrappedTextBlock(ctx, bigStat, colW - 36, 90, {
+        fontWeight: 800,
+        maxFontSize: 38,
+        minFontSize: 16,
+        maxLines: 2,
+        lineHeightRatio: 1.12,
+      });
+      ctx.font = `800 ${fitStat.fontSize}px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#0F172A';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      fitStat.lines.forEach((ln, li) => ctx.fillText(ln, x + 22, -26 + li * fitStat.lineHeight, colW - 44));
+
+      ctx.font = `600 20px ${FONT_SANS}`;
+      ctx.fillStyle = '#475569';
+      ctx.fillText(subStat, x + 22, 68, colW - 44);
+      ctx.restore();
+    });
+  } else if (props.variant === 'tw-gradient-pill') {
+    const enter = easeOutQuint(clamp01((elElapsed - 0.05) / 0.35));
+    ctx.save();
+    ctx.globalAlpha *= enter;
+    const g = ctx.createLinearGradient(-410, -90, 410, 90);
+    g.addColorStop(0, '#0EA5E9');
+    g.addColorStop(0.5, '#6366F1');
+    g.addColorStop(1, '#EC4899');
+    ctx.fillStyle = g;
+    drawRoundedRectPath(ctx, -410, -84, 820, 168, 84);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    const text = props.data?.title || props.data?.subtitle || 'Gradient Key Takeaway';
+    const fitPill = fitWrappedTextBlock(ctx, text, 720, 120, {
+      fontWeight: 800,
+      maxFontSize: 38,
+      minFontSize: 18,
+      maxLines: 2,
+      lineHeightRatio: 1.16,
+    });
+    ctx.font = `800 ${fitPill.fontSize}px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const startY = -((fitPill.lines.length - 1) * fitPill.lineHeight) / 2;
+    fitPill.lines.forEach((ln, li) => ctx.fillText(ln, 0, startY + li * fitPill.lineHeight, 720));
+    ctx.restore();
+  } else if (props.variant === 'sh-card-badge') {
+    const enter = easeOutQuint(clamp01((elElapsed - 0.06) / 0.36));
+    ctx.save();
+    ctx.globalAlpha *= enter;
+    fillCardWithShadow(ctx, -415, -138, 830, 276, 18, '#FFFFFF', 0.08);
+    ctx.strokeStyle = '#E2E8F0';
+    ctx.lineWidth = 2;
+    drawRoundedRectPath(ctx, -415, -138, 830, 276, 18);
+    ctx.stroke();
+
+    // shadcn/ui Header border & pill badge
+    ctx.fillStyle = '#F3E8FF';
+    drawRoundedRectPath(ctx, -382, -108, 138, 34, 17);
+    ctx.fill();
+    ctx.font = `700 16px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#7E22CE';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('SHADCN/UI', -313, -91);
+
+    const cardTitle = props.data?.title || 'Structured UI Card';
+    const fitSh = fitWrappedTextBlock(ctx, cardTitle, 740, 86, {
+      fontWeight: 800,
+      maxFontSize: 38,
+      minFontSize: 18,
+      maxLines: 2,
+      lineHeightRatio: 1.15,
+    });
+    ctx.font = `800 ${fitSh.fontSize}px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#09090B';
+    ctx.textAlign = 'left';
+    fitSh.lines.forEach((ln, li) => ctx.fillText(ln, -380, -32 + li * fitSh.lineHeight, 750));
+
+    const subDesc = props.data?.subtitle || props.data?.labels?.[0] || 'Clean hierarchy with badge indicator';
+    ctx.font = `500 22px ${FONT_SANS}`;
+    ctx.fillStyle = '#52525B';
+    ctx.fillText(subDesc, -380, 62, 750);
+    ctx.restore();
+  } else if (props.variant === 'sh-tabs-compare') {
+    const enter = easeOutQuint(clamp01((elElapsed - 0.06) / 0.36));
+    ctx.save();
+    ctx.globalAlpha *= enter;
+    fillCardWithShadow(ctx, -420, -142, 840, 284, 20, '#FFFFFF', 0.09);
+    // Tab switcher header
+    ctx.fillStyle = '#F4F4F5';
+    drawRoundedRectPath(ctx, -385, -114, 770, 52, 12);
+    ctx.fill();
+    const tabLeft = props.data?.labels?.[0] || 'Before / Old';
+    const tabRight = props.data?.labels?.[1] || 'After / New';
+    ctx.fillStyle = '#FFFFFF';
+    drawRoundedRectPath(ctx, -378, -107, 376, 38, 9);
+    ctx.fill();
+    ctx.font = `700 20px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#09090B';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tabLeft, -190, -88, 350);
+    ctx.fillStyle = '#71717A';
+    ctx.fillText(tabRight, 190, -88, 350);
+
+    // Body content comparison
+    const bodyMain = props.data?.title || 'Side-by-side Tab Content';
+    const fitBody = fitWrappedTextBlock(ctx, bodyMain, 740, 120, {
+      fontWeight: 700,
+      maxFontSize: 32,
+      minFontSize: 16,
+      maxLines: 3,
+      lineHeightRatio: 1.2,
+    });
+    ctx.font = `700 ${fitBody.fontSize}px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#18181B';
+    ctx.textAlign = 'left';
+    fitBody.lines.forEach((ln, li) => ctx.fillText(ln, -378, -10 + li * fitBody.lineHeight, 756));
+    ctx.restore();
+  } else if (props.variant === 'sh-callout-alert') {
+    const enter = easeOutQuint(clamp01((elElapsed - 0.05) / 0.35));
+    ctx.save();
+    ctx.globalAlpha *= enter;
+    fillCardWithShadow(ctx, -415, -118, 830, 236, 16, '#FAF5FF', 0.08);
+    ctx.fillStyle = '#9333EA';
+    drawRoundedRectPath(ctx, -415, -118, 12, 236, 6);
+    ctx.fill();
+    ctx.strokeStyle = '#D8B4FE';
+    ctx.lineWidth = 2;
+    drawRoundedRectPath(ctx, -415, -118, 830, 236, 16);
+    ctx.stroke();
+
+    ctx.font = `800 20px ${FONT_DISPLAY}`;
+    ctx.fillStyle = '#7E22CE';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(props.data?.title || 'IMPORTANT NOTE', -376, -68, 740);
+
+    const bodyAlert = props.data?.subtitle || props.data?.speechText || 'Key takeaway highlighted with accessible shadcn/ui alert block.';
+    const fitAlert = fitWrappedTextBlock(ctx, bodyAlert, 740, 120, {
+      fontWeight: 600,
+      maxFontSize: 28,
+      minFontSize: 15,
+      maxLines: 3,
+      lineHeightRatio: 1.24,
+    });
+    ctx.font = `600 ${fitAlert.fontSize}px ${FONT_SANS}`;
+    ctx.fillStyle = '#1E1B4B';
+    fitAlert.lines.forEach((ln, li) => ctx.fillText(ln, -376, 0 + li * fitAlert.lineHeight, 740));
+    ctx.restore();
   } else if (props.variant === 'dynamic-scene' && props.data?.dynamicScene) {
     drawDynamicScene(ctx, props.data.dynamicScene, time);
   } else {

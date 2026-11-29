@@ -1,6 +1,7 @@
 import React from 'react';
 import { Maximize2, RotateCcw, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
+  DocumentaryCaptionTransform,
   DocumentaryComponentOverlay,
   DocumentaryCustomPrimitive,
   DocumentaryFocusCallout,
@@ -18,6 +19,7 @@ interface DocumentaryInlinePreviewEditorProps {
   scene: DocumentaryScene;
   target: DocumentaryPreviewTarget;
   onUpdateScene: (sceneId: string, patch: Partial<DocumentaryScene>) => void;
+  onApplyCaptionTransformAll?: (tf?: DocumentaryCaptionTransform) => void;
   onClearSceneMedia: (sceneId: string) => void;
   onToggleCaption: (visible: boolean) => void;
   onSelectTarget: (next: DocumentaryPreviewTarget | null) => void;
@@ -40,6 +42,7 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
   scene,
   target,
   onUpdateScene,
+  onApplyCaptionTransformAll,
   onClearSceneMedia,
   onToggleCaption,
   onSelectTarget,
@@ -685,10 +688,20 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
 
   // 6. Narration Caption Bar Editor
   if (target.kind === 'caption') {
+    const capTf = scene.captionTransform || { offsetX: 0, offsetY: 0, scale: 1 };
+    const updateCapTf = (patch: Partial<DocumentaryCaptionTransform>) => {
+      onUpdateScene(scene.id, {
+        captionTransform: {
+          offsetX: patch.offsetX ?? capTf.offsetX ?? 0,
+          offsetY: patch.offsetY ?? capTf.offsetY ?? 0,
+          scale: patch.scale ?? capTf.scale ?? 1,
+        },
+      });
+    };
     return (
       <div
         data-testid="doc-inline-preview-editor"
-        className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 space-y-2 text-xs"
+        className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 space-y-2.5 text-xs"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -697,7 +710,28 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
             </span>
             <span className="font-semibold text-slate-900">Cảnh {scene.index + 1}</span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {FullscreenBtn}
+            {onApplyCaptionTransformAll && (
+              <button
+                type="button"
+                data-testid="doc-inline-caption-apply-all-btn"
+                onClick={() => onApplyCaptionTransformAll(scene.captionTransform)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 rounded-md hover:bg-sky-100"
+              >
+                <span>Áp dụng tất cả cảnh</span>
+              </button>
+            )}
+            {scene.captionTransform && (
+              <button
+                type="button"
+                onClick={() => onUpdateScene(scene.id, { captionTransform: undefined })}
+                title="Đặt lại vị trí phụ đề mặc định"
+                className="p-1 text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               data-testid="doc-inline-delete-btn"
@@ -727,6 +761,47 @@ export const DocumentaryInlinePreviewEditor: React.FC<DocumentaryInlinePreviewEd
           onChange={(e) => onUpdateScene(scene.id, { narration: e.target.value })}
           className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
         />
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 border-t border-slate-200">
+          <label className="block text-[10.5px] text-slate-600">
+            <span>Vị trí ngang X ({Math.round(capTf.offsetX)}%)</span>
+            <input
+              type="range"
+              min={-45}
+              max={45}
+              step={1}
+              data-testid="doc-inline-caption-x-slider"
+              value={capTf.offsetX}
+              onChange={(e) => updateCapTf({ offsetX: Number(e.target.value) })}
+              className="mt-1 w-full accent-indigo-600"
+            />
+          </label>
+          <label className="block text-[10.5px] text-slate-600">
+            <span>Độ cao Y ({Math.round(capTf.offsetY)}%)</span>
+            <input
+              type="range"
+              min={-75}
+              max={15}
+              step={1}
+              data-testid="doc-inline-caption-y-slider"
+              value={capTf.offsetY}
+              onChange={(e) => updateCapTf({ offsetY: Number(e.target.value) })}
+              className="mt-1 w-full accent-indigo-600"
+            />
+          </label>
+          <label className="block text-[10.5px] text-slate-600">
+            <span>Cỡ khung ({(capTf.scale ?? 1).toFixed(2)}×)</span>
+            <input
+              type="range"
+              min={0.65}
+              max={1.6}
+              step={0.05}
+              data-testid="doc-inline-caption-scale-slider"
+              value={capTf.scale ?? 1}
+              onChange={(e) => updateCapTf({ scale: Number(e.target.value) })}
+              className="mt-1 w-full accent-indigo-600"
+            />
+          </label>
+        </div>
       </div>
     );
   }

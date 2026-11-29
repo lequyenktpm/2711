@@ -3,6 +3,8 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  assignFullVideoSegmentsToScenes,
+  computeSyncedVideoSeekSec,
   createStarterDocumentaryStoryboard,
   DOCUMENTARY_LANGUAGE_LIST,
   DocumentaryTemplateId,
@@ -19,15 +21,18 @@ import {
   parseAndValidateDocumentaryJson,
 } from '../documentaryPromptBuilder.ts';
 import {
+  computeNarrationCaptionBox,
   computeSceneLayoutRegions,
   DocumentaryOutroSvg,
   DocumentarySceneSvg,
   DocumentaryWatermarkSvg,
   getDocumentaryDimensions,
   getDocumentZoomSafeLayout,
+  safeSvgId,
   SceneRegionRect,
   wrapSvgLines,
 } from '../../components/documentary/DocumentarySvgTemplates.tsx';
+import { parsePptxArchiveEntries } from '../pptxOoxmlParser.ts';
 import { computeDocumentaryTotalFrames } from '../../components/documentary/DocumentaryComposition.tsx';
 import { RESOLUTION_OPTIONS } from '../mp4Config.ts';
 import { resolveDocumentaryExportSize } from '../documentaryExporter.ts';
@@ -1471,6 +1476,212 @@ test('buildPowerPointJsonVideoPrompt strictly forbids extra files to save tokens
     targetDurationMinutes: 3,
   });
   assert.ok(autoPrompt.includes('merely suggestive orientation examples') || autoPrompt.includes('NOT strict limits'));
+});
+
+test('Documentary & PPTX prompts authorize all 7 creative toolkits including tw-* and sh-* variants', () => {
+  const expectedToolkits = [
+    'Bootstrap 5',
+    'Tailwind CSS 4',
+    'shadcn/ui',
+    'Modern CSS',
+    'SVG',
+    'Custom Primitives',
+    'OOXML Animation',
+  ];
+
+  const docPrompt = buildDocumentaryStoryboardPrompt({
+    topicOrSource: 'Kiến trúc cầu dây văng hiện đại',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2,
+  });
+  for (const toolkit of expectedToolkits) {
+    assert.ok(docPrompt.includes(toolkit), `Documentary prompt missing toolkit "${toolkit}"`);
+  }
+  assert.ok(docPrompt.includes('tw-utility-card'));
+  assert.ok(docPrompt.includes('sh-card-badge'));
+
+  const pptxPrompt = buildPowerPointJsonVideoPrompt({
+    topicOrSource: 'Cấu tạo pin thể rắn',
+    language: 'vi',
+    aspectRatio: '16:9',
+    targetDurationMinutes: 2,
+  });
+  for (const toolkit of expectedToolkits) {
+    assert.ok(pptxPrompt.includes(toolkit), `PPTX prompt missing toolkit "${toolkit}"`);
+  }
+  assert.ok(pptxPrompt.includes('tw-utility-card'));
+  assert.ok(pptxPrompt.includes('sh-card-badge'));
+});
+
+test('PPTX OOXML parser applies normAutofit fontScale + defRPr sz and SVG generates unique safeSvgId per scene', () => {
+  const presentationXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <p:sldSz cx="12192000" cy="6858000"/>
+      <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+    </p:presentation>`;
+  const slideXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <p:cSld>
+        <p:spTree>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="TitleBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr>
+              <a:xfrm><a:off x="609600" y="685800"/><a:ext cx="6096000" cy="1371600"/></a:xfrm>
+              <a:prstGeom prst="rect"/>
+            </p:spPr>
+            <p:txBody>
+              <a:bodyPr><a:normAutofit fontScale="75000"/></a:bodyPr>
+              <a:p>
+                <a:pPr><a:defRPr sz="2400"/></a:pPr>
+                <a:r><a:t>Tiêu đề thu gọn</a:t></a:r>
+              </a:p>
+            </p:txBody>
+          </p:sp>
+        </p:spTree>
+      </p:cSld>
+    </p:sld>`;
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const parsed = parsePptxArchiveEntries({
+    'ppt/presentation.xml': enc(presentationXml),
+    'ppt/_rels/presentation.xml.rels': enc(
+      '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>',
+    ),
+    'ppt/slides/slide1.xml': enc(slideXml),
+  });
+  assert.equal(parsed.slides.length, 1);
+  const prim = parsed.slides[0].primitives[0];
+  assert.ok(prim);
+  assert.equal(prim.text, 'Tiêu đề thu gọn');
+  // 24pt scaled by 75% normAutofit should stay compact (<= 24pt rather than inflated)
+  assert.ok((prim.fontSize || 0) <= 22, `Expected scaled fontSize <= 22, got ${prim.fontSize}`);
+
+  // Unique safeSvgId prevents cross-slide clipPath/gradient bleed
+  assert.notEqual(safeSvgId('scene-1:bg'), safeSvgId('scene-2:bg'));
+  assert.match(safeSvgId('scene 1/bg#01'), /^[A-Za-z0-9_-]+$/);
+
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const svg1 = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: { ...starter.scenes[0], id: 'slide-alpha' },
+      localFrame: 15,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+    }),
+  );
+  const svg2 = renderToStaticMarkup(
+    React.createElement(DocumentarySceneSvg, {
+      scene: { ...starter.scenes[0], id: 'slide-beta' },
+      localFrame: 15,
+      durationFrames: 180,
+      fps: 30,
+      aspectRatio: '16:9',
+    }),
+  );
+  assert.ok(svg1.includes('slide-alpha'));
+  assert.ok(svg2.includes('slide-beta'));
+  assert.notEqual(svg1, svg2);
+});
+
+test('Documentary subtitle box defaults higher, moves/scales cleanly, and video sync helpers stay 1:1 with audio', async () => {
+  const starter = createStarterDocumentaryStoryboard('16:9');
+  const baseScene = starter.scenes[0];
+
+  // Default 16:9 (1920x1080) & 9:16 (1080x1920) subtitle position sits higher than bottom edge
+  const box169 = computeNarrationCaptionBox(baseScene, '16:9', 1);
+  assert.ok(1080 - (box169.boxY + box169.boxH) >= 90, `Expected 16:9 bottom clearance >= 90, got ${1080 - (box169.boxY + box169.boxH)}`);
+  const box916 = computeNarrationCaptionBox(baseScene, '9:16', 1);
+  assert.ok(1920 - (box916.boxY + box916.boxH) >= 135, `Expected 9:16 bottom clearance >= 135, got ${1920 - (box916.boxY + box916.boxH)}`);
+
+  // Dragging & scaling caption target updates captionTransform and shifts boxX/boxY/scale
+  const movedCap = moveTargetByDeltaPercent(baseScene, { kind: 'caption', sceneId: baseScene.id }, 8, -15);
+  assert.ok(movedCap?.captionTransform);
+  assert.equal(movedCap!.captionTransform!.offsetX, 8);
+  assert.equal(movedCap!.captionTransform!.offsetY, -15);
+
+  const scaledCap = resizeOrScaleTarget(
+    { ...baseScene, ...movedCap },
+    { kind: 'caption', sceneId: baseScene.id },
+    0.2,
+  );
+  assert.ok(scaledCap?.captionTransform);
+  assert.equal(scaledCap!.captionTransform!.scale, 1.2);
+
+  const movedBox = computeNarrationCaptionBox({ ...baseScene, ...movedCap, ...scaledCap }, '16:9', 1);
+  assert.ok(movedBox.boxY < box169.boxY, 'Negative offsetY should move subtitle upward');
+  assert.ok(movedBox.boxX > box169.boxX, 'Positive offsetX should shift subtitle rightward');
+
+  // Video sync modes: fit-speed, hold-last-frame, loop
+  const fitMid = computeSyncedVideoSeekSec(5, 10, {
+    clipDurationSec: 4,
+    syncMode: 'fit-speed',
+  });
+  assert.ok(Math.abs(fitMid.seekSec - 2) < 0.02);
+  assert.equal(fitMid.playbackRate, 0.4);
+
+  const holdEnd = computeSyncedVideoSeekSec(8, 10, {
+    clipDurationSec: 4,
+    syncMode: 'hold-last-frame',
+  });
+  assert.ok(holdEnd.seekSec >= 3.99 && holdEnd.seekSec <= 4);
+
+  const loopMid = computeSyncedVideoSeekSec(5.5, 10, {
+    clipDurationSec: 4,
+    syncMode: 'loop',
+  });
+  assert.ok(Math.abs(loopMid.seekSec - 1.5) < 0.01);
+
+  // Full presentation video segmentation covers contiguous [0..totalVideoSec] proportionally
+  const sliced = assignFullVideoSegmentsToScenes(
+    starter.scenes,
+    '/api/documentary/asset/full-deck.mp4',
+    60,
+    'asset-full-deck',
+  );
+  assert.equal(sliced[0].videoClipStartSec, 0);
+  assert.equal(sliced[sliced.length - 1].videoClipEndSec, 60);
+  for (let i = 1; i < sliced.length; i++) {
+    assert.equal(sliced[i].videoClipStartSec, sliced[i - 1].videoClipEndSec);
+    assert.equal(sliced[i].videoSyncMode, 'fit-speed');
+  }
+
+  // ZIP importer matches Slide1.mp4 flexibly and defaults videoSyncMode to 'fit-speed'
+  const fakeMp4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
+  const sbJson = {
+    version: '1.0',
+    title: 'Deck Slide Video Test',
+    subtitle: 'Sync test',
+    language: 'vi',
+    aspectRatio: '16:9',
+    scenes: [
+      {
+        id: 'scene-01',
+        templateId: 'archival-photo',
+        title: 'Mở đầu',
+        narration: 'Trình chiếu video slide một khớp hoàn toàn với âm thanh thuyết minh.',
+      },
+    ],
+  };
+  const zipBytes = buildZipArchive({
+    'storyboard.json': JSON.stringify(sbJson),
+    'Slide1.mp4': fakeMp4,
+  });
+  const extracted = await extractFilesFromZipArchive(zipBytes);
+  const imported = await importDocumentaryZipEntries(extracted, {
+    fallbackAspectRatio: '16:9',
+    uploadMediaFile: async (file) => ({
+      id: `srv-${file.name}`,
+      name: file.name,
+      url: `/api/documentary/asset/${file.name}`,
+      kind: 'video',
+      mimeType: file.type,
+      source: 'upload',
+      createdAt: 1700000000000,
+    }),
+  });
+  assert.equal(imported.storyboard.scenes[0].videoUrl, '/api/documentary/asset/Slide1.mp4');
+  assert.equal(imported.storyboard.scenes[0].videoSyncMode, 'fit-speed');
 });
 
 

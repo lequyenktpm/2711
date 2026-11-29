@@ -2536,7 +2536,7 @@ export function buildEnglishReelsWebAiPrompt(params: {
       ? `Bố cục NHÂN VẬT HOẠT HÌNH LIP-SYNC (@Gimmys — BẮT BUỘC đặt \`"compositionId": "cartoon-host"\` ở JSON gốc): (1) Đặt "title" ngắn gọn (~6–10 từ), (2) KHÔNG viết lời thừa làm bong bóng thoại che nhân vật; dùng \`badge\`, \`content\`, \`translation\`, \`cartoonAction\` / \`cartoonMood\` để nhân vật Gimmy biểu cảm đúng ngữ cảnh.${cartoonHostDbPrompt ? `\n${cartoonHostDbPrompt}` : ''}`
       : params.compositionId && params.compositionId !== 'ai-decide'
         ? `Ưu tiên bố cục "${params.compositionId}" (đặt \`"compositionId": "${params.compositionId}"\` ở JSON gốc) và giữ chuyển tiếp mạch lạc.`
-        : 'Chọn component minh họa (`visual.variant` như `"bs-badge-cluster"`, `"css-browser-mockup"`, `"css-sticky-note"`, `"bs-card-header"`, `"css-bento-stats"`) hợp ngữ cảnh từng thẻ.';
+        : 'Chọn component minh họa (`visual.variant` từ 7 họ **Bootstrap 5**, **Tailwind CSS 4**, **shadcn/ui**, **Modern CSS**, **SVG**, **Custom Primitives** & **OOXML Animation** như `"bs-badge-cluster"`, `"tw-utility-card"`, `"tw-metric-grid"`, `"sh-card-badge"`, `"sh-tabs-compare"`, `"css-browser-mockup"`, `"css-sticky-note"`, `"bs-card-header"`, `"css-bento-stats"`) hợp ngữ cảnh từng thẻ.';
 
   const targetLangConstraint =
     locale.code === 'none'
@@ -2590,11 +2590,11 @@ export function buildEnglishReelsWebAiPrompt(params: {
     '',
     TYPOGRAPHY_MOBILE_READABILITY_PROMPT_BLOCK,
     '',
-    '# TÙY BIẾN UI COMPONENT BOOTSTRAP 5 / MODERN CSS & TỰ VẼ (`visual` / `customPrimitives`) — LUẬT KHÔNG ĐỤNG HÀNG',
-    'Trên MỖI thẻ trong `cards`, điền object `"visual"` để chọn component hợp ngữ cảnh (**LUẬT KHÔNG ĐỤNG HÀNG**: KHÔNG lặp lại `visual.variant` trên 2 thẻ liên tiếp; hỗ trợ `"bs-badge-cluster"`, `"css-browser-mockup"`, `"css-sticky-note"`, `"bs-card-header"`, `"css-bento-stats"`):',
+    '# TÙY BIẾN UI COMPONENT (BOOTSTRAP 5 / TAILWIND CSS 4 / SHADCN/UI / MODERN CSS / SVG / CUSTOM PRIMITIVES / OOXML ANIMATION) — LUẬT KHÔNG ĐỤNG HÀNG',
+    'Trên MỖI thẻ trong `cards`, điền object `"visual"` để chọn component hợp ngữ cảnh (**LUẬT KHÔNG ĐỤNG HÀNG**: KHÔNG lặp lại `visual.variant` trên 2 thẻ liên tiếp; hỗ trợ **Bootstrap 5** `"bs-*"`, **Tailwind CSS 4** `"tw-utility-card"`/`"tw-metric-grid"`/`"tw-gradient-pill"`, **shadcn/ui** `"sh-card-badge"`/`"sh-tabs-compare"`/`"sh-callout-alert"`, **Modern CSS** `"css-*"`, **SVG** vector, **Custom Primitives** `customPrimitives[]`, và **OOXML Animation** keyframes):',
     variantsListText,
     `- Icon hợp lệ cho \`visual.sceneIcon\`: ${sceneIconsListText}`,
-    '- Khi thẻ Quiz có `contextExcerpt` (bài đọc ngắn đối chiếu), ưu tiên `"variant": "css-browser-mockup"` với `"speechText"` chứa đoạn bài đọc ngắn.',
+    '- Khi thẻ Quiz có `contextExcerpt` (bài đọc ngắn đối chiếu), ưu tiên `"variant": "css-browser-mockup"` hoặc `"sh-callout-alert"` với `"speechText"` chứa đoạn bài đọc ngắn.',
     '- **CÂU HỎI QUIZ KHÔNG CẦN DỊCH**: Với thẻ `"type": "quiz"`, luôn để `"translation": ""` rỗng (không hiển thị bản dịch dưới câu hỏi để khung câu hỏi & 4 đáp án thật to, dễ đọc; mọi giải thích nằm trong `"explanationSpeech"` đọc ở phụ đề).',
     '',
     '# NHIỆM VỤ XỬ LÝ NGUỒN DỮ LIỆU',
@@ -3575,8 +3575,9 @@ export function buildAiCreatorWebAiPrompt(params: {
     '',
     TYPOGRAPHY_MOBILE_READABILITY_PROMPT_BLOCK,
     '',
-    '## 5. COMPONENT VARIETY & ANTI-REPETITION',
+    '## 5. COMPONENT VARIETY & ANTI-REPETITION (7 CREATIVE TOOLKITS)',
     `- ${compHint}`,
+    '- **7 AUTHORIZED VISUAL & MOTION TOOLKITS**: Freely alternate **Bootstrap 5** (`bs-*`), **Tailwind CSS 4** (`tw-utility-card`, `tw-metric-grid`, `tw-gradient-pill`), **shadcn/ui** (`sh-card-badge`, `sh-tabs-compare`, `sh-callout-alert`), **Modern CSS** (`css-*`), **SVG**, **Custom Primitives** (`customPrimitives[]`), and **OOXML Animation** (`animation` / motion presets) across cards.',
     ...(params.compositionId === 'cartoon-host'
       ? [
           '- **CHẾ ĐỘ @Gimmys ĐANG BẬT**: BẮT BUỘC đặt `"compositionId": "cartoon-host"` ở JSON gốc và gắn `"cartoonAction"` + `"cartoonMood"` phù hợp từng card (KHÔNG dùng sai emotion vui lên thẻ cảnh báo/lỗi sai; dùng `worried`/`thinking-chin` cho thẻ lỗi sai và `happy`/`excited`/`clap-jump` cho khen ngợi/tổng kết).',
@@ -4469,7 +4470,8 @@ export function buildTranslationChallengePrompt(params: {
     '',
     TYPOGRAPHY_MOBILE_READABILITY_PROMPT_BLOCK,
     '',
-    '## 4. VISUAL VARIETY & @GIMMYS COMPLIANCE',
+    '## 4. VISUAL VARIETY & @GIMMYS COMPLIANCE (7 CREATIVE TOOLKITS)',
+    '- **7 AUTHORIZED VISUAL & MOTION TOOLKITS**: Freely alternate **Bootstrap 5** (`bs-*`), **Tailwind CSS 4** (`tw-utility-card`, `tw-metric-grid`, `tw-gradient-pill`), **shadcn/ui** (`sh-card-badge`, `sh-tabs-compare`, `sh-callout-alert`), **Modern CSS** (`css-*`), **SVG**, **Custom Primitives** (`customPrimitives[]`), and **OOXML Animation** (`animation` / motion presets).',
     `- ${
       params.compositionId === 'cartoon-host'
         ? `REQUIRED layout \`"compositionId": "cartoon-host"\` (@Gimmys Cartoon Host): MUST set \`"compositionId": "cartoon-host"\`, and attach matching \`"cartoonAction"\` / \`"cartoonMood"\` / \`"cartoonAnimationSpec"\` per card (NEVER put happy/excited on mistake/avoid scenes!).\n${getCartoonAnimationsPromptBlock()}`

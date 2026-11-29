@@ -115,6 +115,18 @@ export function moveTargetByDeltaPercent(
     };
   }
 
+  if (target.kind === 'caption') {
+    const ctf = scene.captionTransform || {};
+    return {
+      captionTransform: {
+        ...ctf,
+        offsetX: round1(clamp((ctf.offsetX ?? 0) + dxPercent, -42, 42)),
+        offsetY: round1(clamp((ctf.offsetY ?? 0) + dyPercent, -82, 18)),
+        scale: ctf.scale ?? 1,
+      },
+    };
+  }
+
   return null;
 }
 
@@ -254,6 +266,25 @@ export function resizeOrScaleTarget(
         offsetX: tf.offsetX ?? 0,
         offsetY: tf.offsetY ?? 0,
         scale: Number(clamp(nextScale, 0.4, 2.0).toFixed(3)),
+      },
+    };
+  }
+
+  if (target.kind === 'caption') {
+    const ctf = scene.captionTransform || {};
+    const curScale = ctf.scale ?? 1;
+    const explicitDelta =
+      typeof explicitWidthDeltaPct === 'number' || typeof explicitHeightDeltaPct === 'number'
+        ? ((explicitWidthDeltaPct || 0) + (explicitHeightDeltaPct || 0)) * 0.008
+        : 0;
+    const nextScale =
+      explicitDelta !== 0 ? curScale + explicitDelta : curScale * factor;
+    return {
+      captionTransform: {
+        ...ctf,
+        offsetX: ctf.offsetX ?? 0,
+        offsetY: ctf.offsetY ?? 0,
+        scale: Number(clamp(nextScale, 0.65, 1.7).toFixed(3)),
       },
     };
   }
@@ -409,13 +440,20 @@ export function addOverlayToScene(
 ): { patch: Partial<DocumentaryScene>; target: DocumentaryPreviewTarget } {
   const existing = getSceneOverlays(scene);
   const offset = (existing.length % 3) * 6;
+  const badgeText = variant.startsWith('tw-')
+    ? 'TAILWIND 4'
+    : variant.startsWith('sh-')
+      ? 'SHADCN/UI'
+      : variant.startsWith('css-')
+        ? 'MODERN CSS'
+        : 'BOOTSTRAP 5';
   const nextOv: DocumentaryComponentOverlay = {
     variant,
     title: label,
     subtitle: scene.title,
-    badge: variant.startsWith('css-') ? 'MODERN CSS' : 'BOOTSTRAP 5',
+    badge: badgeText,
     items: [scene.title.slice(0, 32), 'Key Detail'],
-    accentColor: '#38BDF8',
+    accentColor: variant.startsWith('tw-') ? '#06B6D4' : variant.startsWith('sh-') ? '#A855F7' : '#38BDF8',
     progressPercent: variant === 'bs-progress-meter' ? 80 : undefined,
     placement: 'auto',
     x: 60 - offset,

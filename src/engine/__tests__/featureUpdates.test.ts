@@ -55,6 +55,9 @@ import {
 } from '../outputNaming';
 import { LessonProject, SceneElement, TranscriptCue } from '../types';
 import { buildZipArchive, extractFilesFromZipArchive } from '../../utils/zipBuilder';
+import { getLocalizedOutroDefaults, isDefaultOutroPair } from '../eduStudioEffects';
+import { getEffectiveVectorCatalog, VECTOR_COMPONENT_CATALOG } from '../vectorComponentDb';
+import { inferLangFromTextSample } from '../videoDescriptionBuilder';
 
 test('zipBuilder roundtrips STORE and DEFLATE entries cleanly', async () => {
   const helloBytes = new TextEncoder().encode('{"title":"Pharsal Verbs Deep Dive","cards":[]}');
@@ -1930,6 +1933,94 @@ Answer: C`,
       const overlaps = detectActiveStageOverlaps(proj.elements, map, t, titleBox);
       assert.equal(overlaps.length, 0, `${ratio} @t=${t.toFixed(1)}s had overlaps: ${JSON.stringify(overlaps)}`);
     }
+  }
+});
+
+test('Outro defaults localize across all video languages while preserving custom Outro text', () => {
+  const ja = getLocalizedOutroDefaults('ja');
+  assert.match(ja.line1, /ご視聴|ありがとう/);
+  assert.equal(isDefaultOutroPair(ja.line1, ja.line2), true);
+
+  const vi = getLocalizedOutroDefaults('vi');
+  assert.match(vi.line1, /Cảm ơn/);
+  assert.equal(isDefaultOutroPair(vi.line1, vi.line2), true);
+
+  const en = getLocalizedOutroDefaults('en');
+  assert.equal(en.line1, 'Thanks for watching!');
+  assert.equal(isDefaultOutroPair(en.line1, en.line2), true);
+
+  for (const lang of ['zh', 'ko', 'fr', 'es', 'de'] as const) {
+    const loc = getLocalizedOutroDefaults(lang);
+    assert.ok(loc.line1.length > 0 && loc.line2.length > 0, `Missing Outro text for ${lang}`);
+    assert.equal(isDefaultOutroPair(loc.line1, loc.line2), true, `Expected ${lang} defaults recognized by isDefaultOutroPair`);
+  }
+
+  assert.equal(isDefaultOutroPair('My Custom Channel Outro', 'Subscribe now'), false);
+
+  assert.equal(inferLangFromTextSample('Xin chào các bạn hôm nay chúng ta học'), 'vi');
+  assert.equal(inferLangFromTextSample('今日はカフェで練習しましょう。'), 'ja');
+  assert.equal(inferLangFromTextSample('今天我们一起来学习中文。'), 'zh');
+  assert.equal(inferLangFromTextSample('오늘도 열심히 공부해요.'), 'ko');
+  assert.equal(inferLangFromTextSample('Guten Tag, schöne Grüße!'), 'de');
+  assert.equal(inferLangFromTextSample('¿Cómo estás hoy? ¡Gracias!'), 'es');
+  assert.equal(inferLangFromTextSample("Aujourd'hui nous allons pratiquer."), 'fr');
+  assert.equal(inferLangFromTextSample('Stop using basic phrases today.'), 'en');
+});
+
+test('All 7 visual & animation toolkits (including tw-* and sh-* catalog variants) are available across every tab and Batch prompt', () => {
+  const variants = new Set(VECTOR_COMPONENT_CATALOG.map((c) => c.variant));
+  for (const newVariant of [
+    'tw-utility-card',
+    'tw-metric-grid',
+    'tw-gradient-pill',
+    'sh-card-badge',
+    'sh-tabs-compare',
+    'sh-callout-alert',
+  ] as const) {
+    assert.ok(variants.has(newVariant), `VECTOR_COMPONENT_CATALOG missing ${newVariant}`);
+  }
+  assert.ok(getEffectiveVectorCatalog().some((c) => c.variant === 'tw-utility-card'));
+
+  const cues: TranscriptCue[] = [
+    { id: 'c1', start: 0, end: 3.5, text: 'Stop saying want water at restaurants.', words: [] },
+    { id: 'c2', start: 3.5, end: 7, text: 'Say could I get some water instead.', words: [] },
+  ];
+
+  const prompts = [
+    buildSceneGenerationPrompt(cues, { learningLanguage: 'en', level: 'B1' }),
+    buildEnglishReelsWebAiPrompt({ sourceText: 'Practice natural phrasing.', mode: 'vocab', learningLanguage: 'en', targetLang: 'Tiếng Việt' }),
+    buildAiCreatorWebAiPrompt({ topicHint: 'Natural requests', learningLanguage: 'en', level: 'B1', durationMinutes: 2, targetLang: 'Tiếng Việt' }),
+    buildTranslationChallengePrompt({ topicHint: 'Polite dining', learningLanguage: 'en', level: 'B1', durationMinutes: 2, targetLang: 'Tiếng Việt' }),
+    buildReadingWebAiPrompt({ mode: 'topic', topic: 'Morning habits', learningLanguage: 'en', level: 'B1', durationMinutes: 2 }),
+    ...generateBatchPromptsForTopics({ subTab: 'studio', topics: ['Cafe ordering'], learningLanguage: 'en', level: 'B1', promptCount: 1 }).map((p) => p.promptText),
+    ...generateBatchPromptsForTopics({ subTab: 'creator', topics: ['Cafe ordering'], learningLanguage: 'en', level: 'B1', promptCount: 1 }).map((p) => p.promptText),
+    ...generateBatchPromptsForTopics({ subTab: 'translation', topics: ['Cafe ordering'], learningLanguage: 'en', level: 'B1', promptCount: 1 }).map((p) => p.promptText),
+    ...generateBatchPromptsForTopics({ subTab: 'reading', topics: ['Cafe ordering'], learningLanguage: 'en', level: 'B1', promptCount: 1 }).map((p) => p.promptText),
+  ];
+
+  const requiredToolkits = [
+    'Bootstrap 5',
+    'Tailwind CSS 4',
+    'shadcn/ui',
+    'Modern CSS',
+    'SVG',
+    'Custom Primitives',
+    'OOXML Animation',
+  ];
+
+  prompts.forEach((p, idx) => {
+    for (const tk of requiredToolkits) {
+      assert.ok(p.includes(tk), `Prompt #${idx} missing toolkit "${tk}"`);
+    }
+  });
+
+  const zipBundle = buildBatchPromptZipBundle({
+    subTab: 'studio',
+    zipName: 'Studio_Test.zip',
+    items: [{ fileName: '01_test.txt', topic: 'Test', promptText: prompts[0] }],
+  });
+  for (const tk of requiredToolkits) {
+    assert.ok(zipBundle['00_BATCH_MANIFEST.json'].includes(tk), `Batch manifest missing toolkit "${tk}"`);
   }
 });
 

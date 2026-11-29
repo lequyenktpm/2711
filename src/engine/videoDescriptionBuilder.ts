@@ -50,7 +50,7 @@ function formatChapterTime(sec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function inferLangFromTextSample(text: string): string | null {
+export function inferLangFromTextSample(text: string): string | null {
   const s = (text || '').trim();
   if (!s) return null;
   if (/[\u3040-\u30ff]/.test(s)) return 'ja';
@@ -58,6 +58,7 @@ function inferLangFromTextSample(text: string): string | null {
   if (/[\u4e00-\u9fff]/.test(s)) return 'zh';
   if (/[ăâđêôơưàáạảãằắặẳẵầấậẩẫèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(s)) return 'vi';
   if (/[ñ¿¡]/i.test(s)) return 'es';
+  if (/[äöüß]/i.test(s)) return 'de';
   if (/[çœæàâéèêëîïôùûü]/i.test(s)) return 'fr';
   if (/[a-z]{3,}/i.test(s)) return 'en';
   return null;

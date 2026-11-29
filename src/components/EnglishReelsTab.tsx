@@ -67,6 +67,7 @@ import {
   splitMixedLanguageTtsSpans,
 } from '../engine/bilingualTtsHelper';
 import { notifyEdgeFallbackToGoogle } from '../utils/ttsFallbackNotice';
+import { getLocalizedOutroDefaults, isDefaultOutroPair } from '../engine/eduStudioEffects';
 import { resyncProjectTimingToCues } from '../engine/autoChoreographer';
 import {
   buildAiCreatorWebAiPrompt,
@@ -1782,6 +1783,24 @@ export const EnglishReelsTab: React.FC<EnglishReelsTabProps> = ({ onSendToStudio
     if (reelCreationMode === 'translation') return translationLearningLang;
     return inferLearningLangFromCards(cards, sourceLearningLang);
   }, [reelCreationMode, sourceLearningLang, creatorLearningLang, translationLearningLang, cards]);
+
+  useEffect(() => {
+    const localized = getLocalizedOutroDefaults(detectedLearningLangForDesc);
+    setWatermarkConfig((prev) => {
+      if (!isDefaultOutroPair(prev.outroLine1, prev.outroLine2)) return prev;
+      if (
+        prev.outroLine1 === localized.outroLine1 &&
+        prev.outroLine2 === localized.outroLine2
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        outroLine1: localized.outroLine1,
+        outroLine2: localized.outroLine2,
+      };
+    });
+  }, [detectedLearningLangForDesc]);
 
   const videoDescription = useMemo(
     () =>

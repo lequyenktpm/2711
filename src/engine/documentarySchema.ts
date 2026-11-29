@@ -297,6 +297,14 @@ export interface DocumentaryCaptionTiming {
   endSec: number;
 }
 
+export interface DocumentaryCaptionTransform {
+  offsetX?: number;
+  offsetY?: number;
+  scale?: number;
+}
+
+export type DocumentaryVideoSyncMode = 'fit-speed' | 'hold-last-frame' | 'loop';
+
 export interface DocumentaryScene {
   id: string;
   index: number;
@@ -312,6 +320,9 @@ export interface DocumentaryScene {
   endSec: number;
   layoutMode?: DocumentarySceneLayoutMode;
   videoUrl?: string;
+  videoClipStartSec?: number;
+  videoClipEndSec?: number;
+  videoSyncMode?: DocumentaryVideoSyncMode;
   imagePrompt?: string;
   imageQuery?: string;
   imageUrl?: string;
@@ -323,6 +334,7 @@ export interface DocumentaryScene {
   audioBase64?: string;
   audioMimeType?: string;
   captionTimings?: DocumentaryCaptionTiming[];
+  captionTransform?: DocumentaryCaptionTransform;
   pptxSlideId?: string;
   pptxSlideIndex?: number;
   pptxNativeSlide?: boolean;
@@ -388,6 +400,7 @@ export interface DocumentaryStoryboard {
   pptxFileName?: string;
   sourceFormat?: 'storyboard' | 'presentation-slides';
   watermarkOutro?: WatermarkOutroConfig;
+  captionTransform?: DocumentaryCaptionTransform;
   assets?: DocumentaryAsset[];
   scenes: DocumentaryScene[];
 }
@@ -429,7 +442,7 @@ export const DOCUMENTARY_TEMPLATE_META: Record<
   'custom-composition': {
     label: 'Custom Creative Composition',
     shortLabel: 'Bố cục tự do',
-    description: 'Bố cục sáng tạo tự do kết hợp Bootstrap 5, Modern CSS và customPrimitives.',
+    description: 'Bố cục sáng tạo tự do kết hợp Bootstrap 5, Tailwind CSS 4, shadcn/ui, Modern CSS, SVG & Custom Primitives.',
   },
 };
 
@@ -550,6 +563,9 @@ export const DOCUMENTARY_STORYBOARD_JSON_SCHEMA = {
           },
           estimatedDurationSec: { type: 'number', minimum: 2, maximum: 300 },
           videoUrl: { type: 'string' },
+          videoClipStartSec: { type: 'number', minimum: 0 },
+          videoClipEndSec: { type: 'number', minimum: 0 },
+          videoSyncMode: { type: 'string', enum: ['fit-speed', 'hold-last-frame', 'loop'] },
           imagePrompt: { type: 'string' },
           imageQuery: { type: 'string' },
           imageUrl: { type: 'string' },
@@ -1353,6 +1369,15 @@ export function ensureTemplatePayloadDefaults(
     endSec: typeof scene.endSec === 'number' ? scene.endSec : 5,
     layoutMode: scene.layoutMode,
     videoUrl: typeof scene.videoUrl === 'string' && scene.videoUrl.trim() ? scene.videoUrl.trim() : undefined,
+    ...(typeof scene.videoClipStartSec === 'number' && Number.isFinite(scene.videoClipStartSec) && scene.videoClipStartSec >= 0
+      ? { videoClipStartSec: Number(scene.videoClipStartSec.toFixed(3)) }
+      : {}),
+    ...(typeof scene.videoClipEndSec === 'number' && Number.isFinite(scene.videoClipEndSec) && scene.videoClipEndSec > 0
+      ? { videoClipEndSec: Number(scene.videoClipEndSec.toFixed(3)) }
+      : {}),
+    ...(scene.videoSyncMode === 'fit-speed' || scene.videoSyncMode === 'hold-last-frame' || scene.videoSyncMode === 'loop'
+      ? { videoSyncMode: scene.videoSyncMode }
+      : {}),
     imagePrompt: resolvedImagePrompt,
     imageQuery: resolvedImageQuery,
     imageUrl: typeof scene.imageUrl === 'string' && scene.imageUrl.trim() ? scene.imageUrl.trim() : undefined,
@@ -1361,6 +1386,36 @@ export function ensureTemplatePayloadDefaults(
     ...(resolvedImageFit ? { imageFit: resolvedImageFit } : {}),
     ...(resolvedDenseVisual ? { denseVisualContent: true } : {}),
     ...(resolvedCallouts ? { focusCallouts: resolvedCallouts } : {}),
+    ...(scene.mainFrameTransform && typeof scene.mainFrameTransform === 'object'
+      ? {
+          mainFrameTransform: {
+            ...(typeof scene.mainFrameTransform.offsetX === 'number' && Number.isFinite(scene.mainFrameTransform.offsetX)
+              ? { offsetX: scene.mainFrameTransform.offsetX }
+              : {}),
+            ...(typeof scene.mainFrameTransform.offsetY === 'number' && Number.isFinite(scene.mainFrameTransform.offsetY)
+              ? { offsetY: scene.mainFrameTransform.offsetY }
+              : {}),
+            ...(typeof scene.mainFrameTransform.scale === 'number' && Number.isFinite(scene.mainFrameTransform.scale)
+              ? { scale: scene.mainFrameTransform.scale }
+              : {}),
+          },
+        }
+      : {}),
+    ...(scene.captionTransform && typeof scene.captionTransform === 'object'
+      ? {
+          captionTransform: {
+            ...(typeof scene.captionTransform.offsetX === 'number' && Number.isFinite(scene.captionTransform.offsetX)
+              ? { offsetX: scene.captionTransform.offsetX }
+              : {}),
+            ...(typeof scene.captionTransform.offsetY === 'number' && Number.isFinite(scene.captionTransform.offsetY)
+              ? { offsetY: scene.captionTransform.offsetY }
+              : {}),
+            ...(typeof scene.captionTransform.scale === 'number' && Number.isFinite(scene.captionTransform.scale)
+              ? { scale: scene.captionTransform.scale }
+              : {}),
+          },
+        }
+      : {}),
     ...(typeof scene.pptxSlideId === 'string' && scene.pptxSlideId.trim()
       ? { pptxSlideId: scene.pptxSlideId.trim() }
       : {}),
@@ -1862,6 +1917,10 @@ export function validateDocumentaryStoryboard(
     obj.watermarkOutro && typeof obj.watermarkOutro === 'object' && !Array.isArray(obj.watermarkOutro)
       ? (obj.watermarkOutro as WatermarkOutroConfig)
       : undefined;
+  const rawCaptionTransform =
+    obj.captionTransform && typeof obj.captionTransform === 'object' && !Array.isArray(obj.captionTransform)
+      ? (obj.captionTransform as DocumentaryCaptionTransform)
+      : undefined;
   return {
     valid: true,
     errors: [],
@@ -1880,6 +1939,7 @@ export function validateDocumentaryStoryboard(
         ? { sourceFormat: obj.sourceFormat }
         : {}),
       ...(rawWatermarkOutro ? { watermarkOutro: rawWatermarkOutro } : {}),
+      ...(rawCaptionTransform ? { captionTransform: rawCaptionTransform } : {}),
       ...(normalizedAssets && normalizedAssets.length > 0 ? { assets: normalizedAssets } : {}),
       scenes: timed.scenes,
     },
@@ -2031,4 +2091,107 @@ export function createStarterDocumentaryStoryboard(
     totalDurationSec: timed.totalDurationSec,
     scenes: timed.scenes,
   };
+}
+
+/**
+ * Computes exact video seek timestamp and playback rate so an attached slide/scene video
+ * stays 1:1 synchronized with the scene's audio duration (in both Remotion preview & FFmpeg export).
+ */
+export function computeSyncedVideoSeekSec(
+  localSec: number,
+  sceneDurationSec: number,
+  opts: {
+    clipDurationSec: number;
+    clipStartSec?: number;
+    clipEndSec?: number;
+    syncMode?: DocumentaryVideoSyncMode;
+  },
+): {
+  seekSec: number;
+  effectiveClipStart: number;
+  effectiveClipEnd: number;
+  playbackRate: number;
+} {
+  const safeSceneDur = Math.max(0.25, Number.isFinite(sceneDurationSec) ? sceneDurationSec : 1);
+  const safeClipDur = Math.max(0.1, Number.isFinite(opts.clipDurationSec) ? opts.clipDurationSec : safeSceneDur);
+  const rawStart =
+    typeof opts.clipStartSec === 'number' && Number.isFinite(opts.clipStartSec)
+      ? Math.max(0, Math.min(safeClipDur - 0.05, opts.clipStartSec))
+      : 0;
+  const rawEnd =
+    typeof opts.clipEndSec === 'number' && Number.isFinite(opts.clipEndSec)
+      ? Math.max(rawStart + 0.05, Math.min(safeClipDur, opts.clipEndSec))
+      : safeClipDur;
+  const clipSpan = Math.max(0.05, rawEnd - rawStart);
+  const t = Math.max(0, Math.min(safeSceneDur, Number.isFinite(localSec) ? localSec : 0));
+  const mode: DocumentaryVideoSyncMode = opts.syncMode || 'fit-speed';
+
+  if (mode === 'hold-last-frame') {
+    const offset = Math.min(clipSpan - 0.001, t);
+    return {
+      seekSec: Number((rawStart + Math.max(0, offset)).toFixed(4)),
+      effectiveClipStart: rawStart,
+      effectiveClipEnd: rawEnd,
+      playbackRate: 1,
+    };
+  }
+
+  if (mode === 'loop') {
+    const offset = clipSpan > 0 ? t % clipSpan : 0;
+    return {
+      seekSec: Number((rawStart + offset).toFixed(4)),
+      effectiveClipStart: rawStart,
+      effectiveClipEnd: rawEnd,
+      playbackRate: 1,
+    };
+  }
+
+  // 'fit-speed': smoothly time-stretch [rawStart..rawEnd] to match exact scene audio duration
+  const progress = Math.max(0, Math.min(1, t / safeSceneDur));
+  const seekSec = rawStart + progress * Math.max(0, clipSpan - 0.001);
+  const rawRate = clipSpan / safeSceneDur;
+  const playbackRate = Number(Math.max(0.25, Math.min(4.0, rawRate)).toFixed(4));
+  return {
+    seekSec: Number(seekSec.toFixed(4)),
+    effectiveClipStart: rawStart,
+    effectiveClipEnd: rawEnd,
+    playbackRate,
+  };
+}
+
+/**
+ * Slices one full exported presentation MP4 video proportionally across all storyboard scenes
+ * (preserving timestamps 1:1 and setting videoSyncMode: 'fit-speed' so audio never drifts).
+ */
+export function assignFullVideoSegmentsToScenes(
+  scenes: DocumentaryScene[],
+  videoAssetUrl: string,
+  totalVideoSec: number,
+  assetId?: string,
+): DocumentaryScene[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return scenes;
+  const safeVideoDur = Math.max(0.5, Number.isFinite(totalVideoSec) ? totalVideoSec : scenes.length * 4);
+  const totalSceneDur = scenes.reduce(
+    (acc, sc) => acc + Math.max(0.5, sc.durationSec || sc.estimatedDurationSec || 5),
+    0,
+  );
+  let cursor = 0;
+  return scenes.map((sc, idx) => {
+    const weight =
+      totalSceneDur > 0
+        ? Math.max(0.5, sc.durationSec || sc.estimatedDurationSec || 5) / totalSceneDur
+        : 1 / scenes.length;
+    const segDur = idx === scenes.length - 1 ? Math.max(0.1, safeVideoDur - cursor) : safeVideoDur * weight;
+    const clipStart = Number(cursor.toFixed(3));
+    const clipEnd = Number(Math.min(safeVideoDur, cursor + segDur).toFixed(3));
+    cursor = clipEnd;
+    return {
+      ...sc,
+      videoUrl: videoAssetUrl,
+      ...(assetId ? { assetId } : {}),
+      videoClipStartSec: clipStart,
+      videoClipEndSec: clipEnd,
+      videoSyncMode: 'fit-speed',
+    };
+  });
 }

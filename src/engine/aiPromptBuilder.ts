@@ -76,7 +76,7 @@ export function buildSceneGenerationPrompt(
     if (cc?.accentColor?.trim()) hintParts.push(`màu nhấn (\`accentColor\`): "${cc.accentColor.trim()}"`);
 
     styleGuide = `CHẾ ĐỘ TỰ SÁNG TẠO COMPONENT TỪ KHO (AI LÀ NGƯỜI SÁNG TẠO CHÍNH — STRICT CONTEXT MATCH):
-- **NGUYÊN TẮC CỐT LÕI**: AI tự do sáng tạo, phối hợp đa dạng toàn bộ Kho Component (54+ mẫu \`bs-*\`, \`css-*\`, life scenes, \`dynamic_scene\`), \`object\`, \`connector\` VÀ \`customPrimitives[]\` cho từng scene — KHÔNG rập khuôn 1 mẫu duy nhất cho cả bài.
+- **NGUYÊN TẮC CỐT LÕI**: AI tự do sáng tạo, phối hợp đa dạng toàn bộ 7 công nghệ thị giác & chuyển động (**Bootstrap 5** \`bs-*\`, **Tailwind CSS 4** \`tw-*\`, **shadcn/ui** \`sh-*\`, **Modern CSS** \`css-*\`, **SVG**, **Custom Primitives** \`customPrimitives[]\`, và **OOXML Animation** keyframes) qua Kho Component, \`object\`, \`connector\` cho từng scene — KHÔNG rập khuôn 1 mẫu duy nhất cho cả bài.
 - **BẮT BUỘC SÁT NGỮ CẢNH (STRICT CONTEXT)**: Mỗi \`variant\`, \`sceneIcon\`, \`title\`, \`labels\` (tự nghĩ 2–3 nhãn súc tích theo đúng segment) hoặc \`customPrimitives\` phải phản ánh CHÍNH XÁC ý nghĩa từ vựng / tình huống của \`sync_anchor\` tại mốc đó. Tuyệt đối KHÔNG dùng nhãn chung chung vô nghĩa hay icon lạc đề.${
       hintParts.length > 0
         ? `\n- **Gợi ý tùy chọn từ người dùng** (chỉ áp dụng ở scene liên quan, không nhồi vào mọi scene nếu lệch ngữ cảnh): ${hintParts.join(', ')}.`
@@ -144,11 +144,11 @@ Quy tắc chọn (ưu tiên từ trên xuống):
 
 Quy tắc an toàn (KHÔNG invent type hay icon ngoài danh mục):
 - KHÔNG invent type/kind, variant, hay \`sceneIcon\` ngoài danh sách cho phép (tuyệt đối KHÔNG bịa icon như "tree" hay "lightbulb").
-- Được phép kết hợp linh hoạt 50+ vector & Bootstrap 5 / Modern CSS variants, 42 \`sceneIcon\`, \`dynamic-scene\`, \`object\`, \`connector\`, và \`customPrimitives\` để minh họa đúng từng cảnh sư phạm.`;
+- Được phép kết hợp linh hoạt 60+ mẫu từ 7 hệ thống: **Bootstrap 5** (\`bs-*\`), **Tailwind CSS 4** (\`tw-utility-card\`, \`tw-metric-grid\`, \`tw-gradient-pill\`), **shadcn/ui** (\`sh-card-badge\`, \`sh-tabs-compare\`, \`sh-callout-alert\`), **Modern CSS** (\`css-*\`), **SVG**, **Custom Primitives** (\`customPrimitives[]\`), và **OOXML Animation** (hiệu ứng entrance/emphasis/exit) kèm 42 \`sceneIcon\`, \`dynamic-scene\`, \`object\`, \`connector\` để minh họa đúng từng cảnh sư phạm.`;
   } else {
     styleGuide = `PHONG CÁCH TIKTOK GIẢNG DẠY (@englishpracticing168)${compMeta ? ` — KIỂU PHỐI: ${compMeta.name}` : ''}:
 - Đặt "theme": "${options?.theme ?? compMeta?.recommendedTheme ?? 'pastel-sunrise'}" (hoặc "soft-lavender" / "mint-breeze" / "warm-paper" / "studio-slate").
-- Kết hợp thanh đối chiếu (\`kind: "strip"\` / \`comparison_strip\`), nhãn mục tiêu (\`kind: "pill"\`), minh họa ngữ nghĩa (\`kind: "illustration"\` — ${compMeta ? `ưu tiên "${compMeta.signatureVariant}"` : 'đa dạng kho 50+ Bootstrap/CSS & vector'} hoặc \`kind: "object"\` + \`"connector"\`), thẻ câu ví dụ (\`kind: "text"\` / \`sentence_card\`), \`staircase_3d\`, và \`tone_meter\`.`;
+- Kết hợp thanh đối chiếu (\`kind: "strip"\` / \`comparison_strip\`), nhãn mục tiêu (\`kind: "pill"\`), minh họa ngữ nghĩa (\`kind: "illustration"\` — ${compMeta ? `ưu tiên "${compMeta.signatureVariant}"` : 'đa dạng kho Bootstrap 5 / Tailwind CSS 4 / shadcn/ui / Modern CSS / SVG / Custom Primitives & OOXML Animation'} hoặc \`kind: "object"\` + \`"connector"\`), thẻ câu ví dụ (\`kind: "text"\` / \`sentence_card\`), \`staircase_3d\`, và \`tone_meter\`.`;
   }
 
   const transcriptLines = effectiveCues
@@ -285,11 +285,11 @@ Thay vì tự đoán giây rời rạc, mọi element gắn với đoạn nói b
 2. \`"kind": "pill"\` (role \`"label"\` / \`"scene_title"\`): \`content\`, \`style: { bgColor, textColor }\`
 3. \`"kind": "text"\` (\`sentence_card\`): \`role\`: \`"headline" | "example_sentence" | "definition" | "note"\`, \`content\`, \`subtext\`, \`style: { badge: "check"|"cross"|"question"|"none", emphasisWord, emphasisColor, stampText, bgColor, textColor }\`
 4. \`"kind": "illustration"\`:
-   - \`variant\` CHỈ được chọn từ Kho 54+ Bootstrap 5 / Modern CSS / Vector bên dưới (hoặc \`"dynamic-scene"\` hoặc \`"custom-ui"\` kèm \`customPrimitives\`):
+   - \`variant\` CHỈ được chọn từ Kho **Bootstrap 5 / Tailwind CSS 4 / shadcn/ui / Modern CSS / SVG / Custom Primitives** bên dưới (hoặc \`"dynamic-scene"\` hoặc \`"custom-ui"\` kèm \`customPrimitives[]\` + \`animation\` chuẩn **OOXML Animation**):
 ${variantsListText}
    - **CHỈ DÙNG 42 \`sceneIcon\` HỢP LỆ SAU** (tuyệt đối KHÔNG tự bịa tên như \`"tree"\`, \`"lightbulb"\`, \`"arrow"\`...):
      ${sceneIconsListText}
-   - Có thể tùy biến tham số (\`title\`, \`subtitle\`, \`labels\`, \`formula\`, \`value\`, \`highlightWord\`, \`sceneIcon\`), dùng \`dynamicScene\`, hoặc tự vẽ qua \`customPrimitives[]\` (tọa độ tương đối tâm \`(0,0)\`: \`rect\`, \`pill\`, \`circle\`, \`ellipse\`, \`line\`, \`arrow\`, \`polygon\`, \`icon\`, \`text\`).
+   - Có thể tùy biến tham số (\`title\`, \`subtitle\`, \`labels\`, \`formula\`, \`value\`, \`highlightWord\`, \`sceneIcon\`), dùng \`dynamicScene\`, hoặc tự vẽ qua **SVG / Custom Primitives** (\`customPrimitives[]\`, tọa độ tương đối tâm \`(0,0)\`: \`rect\`, \`pill\`, \`circle\`, \`ellipse\`, \`line\`, \`arrow\`, \`polygon\`, \`icon\`, \`text\`).
 5. \`"kind": "object"\`: Vật thể ngữ nghĩa tự dựng (\`object_spec: { label, sublabel, icon, primitives? }\` hoặc \`customPrimitives[]\`).
 6. \`"kind": "connector"\`: Mũi tên / đường nối quan hệ nhân-quả hoặc chuyển đổi (\`connector_spec: { from, to, direction: "right"|"left"|"down"|"up", label, arrow: true }\`).
 7. \`"kind": "word_stack"\`: \`rows: [{ prefix, suffix, suffixColor, phonetic, sync_anchor }]\`
@@ -302,9 +302,9 @@ ${TYPOGRAPHY_MOBILE_READABILITY_PROMPT_BLOCK}
 1. **CẤM TẠO CÁCH ĐỌC CẢ CÂU**: Khi viết câu ngoại ngữ (đặc biệt tiếng Nhật), viết câu tự nhiên (漢字 + かな). **TUYỆT ĐỐI KHÔNG** viết lại cả câu bằng Hiragana, KHÔNG chèn Furigana \`漢字(かんじ)\` cho cả câu, KHÔNG nhồi Romaji/Pinyin/IPA vào \`content\` hoặc \`subtext\` theo kiểu phiên âm nguyên câu.
 2. **TỪ VỰNG / NGỮ PHÁP KHÓ SO VỚI TRÌNH ĐỘ (${options?.level || 'B1'})**: Nếu một câu có **từ vựng khó** hoặc **ngữ pháp khó** so với trình độ **${options?.level || 'B1'}**, hãy ghi **giải thích ngắn gọn + cách dùng + chú ý nếu có** vào \`subtext\` hoặc element \`role: "note"\` / \`"definition"\`. **Riêng nếu từ vựng khó là chữ Kanji thì ghi kèm cách đọc Hiragana của CHÍNH TỪ KANJI ĐÓ** (VD: \`雰囲気（ふんいき）: bầu không khí — cách dùng & chú ý...\`), không viết Hiragana cho cả câu.
 
-# LUẬT CHỐNG ĐỤNG HÀNG & ĐA DẠNG THỊ GIÁC
+# LUẬT CHỐNG ĐỤNG HÀNG & ĐA DẠNG THỊ GIÁC (7 BỘ CÔNG CỤ SÁNG TẠO)
 1. **KHÔNG lặp nguyên mẫu**: Không dùng trùng \`variant\` hoặc \`dynamicScene.layout\` ở 2 scene/nhịp liên tiếp.
-2. **Phối hợp ít nhất 3–4 họ thị giác trong 1 video**: Họ đối chiếu @englishpracticing168 (\`contrast-pair-cards\`, \`trio-icon-cards\`, \`phrase-icon-split\`, \`dialogue-upgrade\`), Họ **BOOTSTRAP 5 / MODERN CSS** (\`css-sticky-note\`, \`bs-badge-cluster\`, \`css-magnifying-word\`, \`bs-modal-quiz\`, \`bs-card-header\`, \`css-bento-stats\`...), Họ sơ đồ/3D (\`staircase_3d\`, \`object\` + \`connector\`), và \`customPrimitives\`.
+2. **Phối hợp đa dạng trong 1 video**: Họ đối chiếu @englishpracticing168 (\`contrast-pair-cards\`, \`trio-icon-cards\`, \`phrase-icon-split\`, \`dialogue-upgrade\`), **Bootstrap 5** (\`bs-badge-cluster\`, \`bs-modal-quiz\`, \`bs-card-header\`), **Tailwind CSS 4** (\`tw-utility-card\`, \`tw-metric-grid\`, \`tw-gradient-pill\`), **shadcn/ui** (\`sh-card-badge\`, \`sh-tabs-compare\`, \`sh-callout-alert\`), **Modern CSS** (\`css-sticky-note\`, \`css-magnifying-word\`, \`css-bento-stats\`...), **SVG** sơ đồ/3D (\`staircase_3d\`, \`object\` + \`connector\`), **Custom Primitives** (\`customPrimitives[]\`), và **OOXML Animation** (\`animation\` entrance/emphasis/exit).
 3. **Nhất quán nghệ thuật (\`style_profile\`)**: Khai báo \`style_profile\` cố định bảng màu chủ đạo xuyên suốt các scene.
 
 ## STAGE 4 — TỰ KIỂM TRA SEMANTIC VALIDATOR TRƯỚC KHI XUẤT JSON

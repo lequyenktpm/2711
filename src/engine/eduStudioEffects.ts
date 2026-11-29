@@ -802,7 +802,7 @@ export function hitTestReadingAlongZone(
 }
 
 export interface ReadingUiStrings {
-  langCode: 'en' | 'ja' | 'zh' | 'ko' | 'fr' | 'es';
+  langCode: 'en' | 'ja' | 'vi' | 'zh' | 'ko' | 'fr' | 'es' | 'de';
   introBadge: string;
   introDefaultTitle: string;
   introPreparingLabel: string;
@@ -834,6 +834,17 @@ const READING_UI_STRINGS_MAP: Record<ReadingUiStrings['langCode'], ReadingUiStri
     pageIndicator: (current: number, total: number) => `ページ ${current}/${total}`,
     outroLine1: 'ご視聴ありがとうございました！',
     outroLine2: 'また次回お会いしましょう',
+  },
+  vi: {
+    langCode: 'vi',
+    introBadge: 'MỤC TIÊU BÀI ĐỌC HÔM NAY',
+    introDefaultTitle: 'Luyện Đọc Tiếng Việt',
+    introPreparingLabel: 'Chuẩn bị bắt đầu đọc...',
+    introSubtitleTemplate: (title: string) =>
+      `Hôm nay chúng ta cùng đọc "${title}". Hãy lắng nghe và theo dõi từng chữ nhé!`,
+    pageIndicator: (current: number, total: number) => `Trang ${current}/${total}`,
+    outroLine1: 'Cảm ơn bạn đã theo dõi!',
+    outroLine2: 'Subscribe & hẹn gặp lại trong video tiếp theo',
   },
   zh: {
     langCode: 'zh',
@@ -879,26 +890,61 @@ const READING_UI_STRINGS_MAP: Record<ReadingUiStrings['langCode'], ReadingUiStri
     outroLine1: '¡Gracias por ver!',
     outroLine2: 'Hasta la próxima',
   },
+  de: {
+    langCode: 'de',
+    introBadge: 'HEUTIGES LESEZIEL',
+    introDefaultTitle: 'Leseübung',
+    introPreparingLabel: 'Gleich geht es los...',
+    introSubtitleTemplate: (title: string) =>
+      `Heute lesen wir „${title}“. Hör genau zu und lies Wort für Wort mit!`,
+    pageIndicator: (current: number, total: number) => `Seite ${current}/${total}`,
+    outroLine1: 'Danke fürs Zuschauen!',
+    outroLine2: 'Bis zum nächsten Mal',
+  },
 };
+
+const KNOWN_DEFAULT_OUTRO_LINE1S = new Set<string>([
+  ...Object.values(READING_UI_STRINGS_MAP).map((s) => s.outroLine1),
+  'Thanks for watching!',
+  'Cảm ơn bạn đã theo dõi!',
+]);
+
+const KNOWN_DEFAULT_OUTRO_LINE2S = new Set<string>([
+  ...Object.values(READING_UI_STRINGS_MAP).map((s) => s.outroLine2),
+  'See you next time',
+  'Subscribe & Practice daily',
+  'Follow for more English tips',
+  'Subscribe & hẹn gặp lại trong video tiếp theo',
+]);
 
 export function getReadingUiStrings(lang?: string): ReadingUiStrings {
   const norm = (lang || 'en').toLowerCase().trim();
   if (norm.startsWith('ja') || norm === 'jp') return READING_UI_STRINGS_MAP.ja;
+  if (norm.startsWith('vi') || norm === 'vn') return READING_UI_STRINGS_MAP.vi;
   if (norm.startsWith('zh') || norm === 'cn') return READING_UI_STRINGS_MAP.zh;
   if (norm.startsWith('ko') || norm === 'kr') return READING_UI_STRINGS_MAP.ko;
   if (norm.startsWith('fr')) return READING_UI_STRINGS_MAP.fr;
   if (norm.startsWith('es')) return READING_UI_STRINGS_MAP.es;
+  if (norm.startsWith('de')) return READING_UI_STRINGS_MAP.de;
   return READING_UI_STRINGS_MAP.en;
+}
+
+export function getLocalizedOutroDefaults(lang?: string): {
+  outroLine1: string;
+  outroLine2: string;
+} {
+  const s = getReadingUiStrings(lang);
+  return { outroLine1: s.outroLine1, outroLine2: s.outroLine2 };
 }
 
 export function isDefaultReadingOutroPair(line1?: string, line2?: string): boolean {
   const l1 = (line1 || '').trim();
   const l2 = (line2 || '').trim();
   if (!l1 && !l2) return true;
-  return Object.values(READING_UI_STRINGS_MAP).some(
-    (s) => s.outroLine1 === l1 && s.outroLine2 === l2,
-  );
+  return KNOWN_DEFAULT_OUTRO_LINE1S.has(l1) && (!l2 || KNOWN_DEFAULT_OUTRO_LINE2S.has(l2));
 }
+
+export const isDefaultOutroPair = isDefaultReadingOutroPair;
 
 function wrapTextForCanvas(
   text: string,

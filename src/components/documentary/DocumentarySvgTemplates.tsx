@@ -15,8 +15,13 @@ import {
 } from '../../engine/documentarySchema';
 import { resolveActiveCaptionTextAtTime } from '../../engine/documentaryCaptionSync';
 import { getCustomComponentByVariant } from '../../engine/customComponentStore';
+import { getLocalizedOutroDefaults } from '../../engine/eduStudioEffects';
 import type { VectorPrimitive } from '../../engine/customComponentTypes';
 import type { WatermarkOutroConfig } from '../../engine/types';
+
+export function safeSvgId(raw: string): string {
+  return String(raw || 's').replace(/[^a-zA-Z0-9_-]/g, '_');
+}
 
 export type DocumentaryPreviewTarget =
   | { kind: 'overlay'; sceneId: string; index: number }
@@ -636,15 +641,16 @@ const ChapterCardSvg: React.FC<{
   const subFontSize = Math.round(Math.min(28, Math.max(18, titleFontSize * 0.38)));
   const subLines = wrapSvgLines(data.subtitle, estimateCharsForWidth(region.w - 120, subFontSize, 18), 2);
 
+  const defsId = `chap-bg-${safeSvgId(scene.id)}`;
   return (
     <g>
       <defs>
-        <radialGradient id={`chap-bg-${scene.index}`} cx="50%" cy="45%" r="72%">
+        <radialGradient id={defsId} cx="50%" cy="45%" r="72%">
           <stop offset="0%" stopColor="#1E2430" stopOpacity={hasVideoBackdrop ? 0.45 : 1} />
           <stop offset="100%" stopColor="#0B0E14" stopOpacity={hasVideoBackdrop ? 0.72 : 1} />
         </radialGradient>
       </defs>
-      <rect width={width} height={height} fill={`url(#chap-bg-${scene.index})`} />
+      <rect width={width} height={height} fill={`url(#${defsId})`} />
 
       <rect
         x={region.x + 12}
@@ -849,7 +855,7 @@ const FocusCalloutsLayer: React.FC<{
           const fy = frameY + ((c.fromY ?? defaultFromY) / 100) * frameH;
           const curX = fx + (tx - fx) * enterT;
           const curY = fy + (ty - fy) * enterT;
-          const markerId = `callout-arr-${sceneIdx}-${idx}`;
+          const markerId = `callout-arr-${safeSvgId(sceneId)}-${idx}`;
           const labelX = Math.max(frameX + 6, Math.min(frameX + frameW - labelW - 6, fx - labelW / 2));
           const labelY = Math.max(frameY + 6, Math.min(frameY + frameH - 34, fy - 14));
           return (
@@ -1051,7 +1057,8 @@ const ArchivalPhotoSvg: React.FC<{
   const titleLines = wrapSvgLines(data.title, estimateCharsForWidth(frameW - 60, titleFont, 18), 2);
   const capFont = Math.round(Math.min(24, Math.max(16, frameW * 0.019)));
   const captionLines = wrapSvgLines(data.caption, estimateCharsForWidth(frameW - 24, capFont, 22), isDense ? 1 : 2);
-  const clipId = `archival-clip-${scene.index}`;
+  const clipId = `archival-clip-${safeSvgId(scene.id)}`;
+  const vigId = `archival-vignette-${safeSvgId(scene.id)}`;
   const queryLine = wrapSvgLines(data.imageQuery || scene.imageQuery || data.title, 44, 1)[0] || '';
   const preserveAspect = isDense || data.imageFit === 'contain' || scene.imageFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice';
 
@@ -1071,7 +1078,7 @@ const ArchivalPhotoSvg: React.FC<{
         <clipPath id={clipId}>
           <rect x={padX} y={frameY} width={frameW} height={frameH} rx={10} />
         </clipPath>
-        <linearGradient id={`archival-vignette-${scene.index}`} x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={vigId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="#0A0C10" stopOpacity={0.22} />
           <stop offset="62%" stopColor="#0A0C10" stopOpacity={0.08} />
           <stop offset="100%" stopColor="#0A0C10" stopOpacity={0.78} />
@@ -1153,7 +1160,7 @@ const ArchivalPhotoSvg: React.FC<{
           <rect x={padX} y={frameY} width={frameW} height={frameH} fill="rgba(120, 82, 34, 0.14)" />
         )}
         {!isDense && (
-          <rect x={padX} y={frameY} width={frameW} height={frameH} fill={`url(#archival-vignette-${scene.index})`} />
+          <rect x={padX} y={frameY} width={frameW} height={frameH} fill={`url(#${vigId})`} />
         )}
       </g>
 
@@ -1344,12 +1351,12 @@ const DocumentZoomSvg: React.FC<{
       />
 
       <defs>
-        <clipPath id={`doc-clip-${scene.index}`}>
+        <clipPath id={`doc-clip-${safeSvgId(scene.id)}`}>
           <rect x={sheetX + 26} y={sheetY + 26} width={sheetW - 52} height={sheetH - 52} rx={6} />
         </clipPath>
       </defs>
 
-      <g clipPath={`url(#doc-clip-${scene.index})`}>
+      <g clipPath={`url(#doc-clip-${safeSvgId(scene.id)})`}>
         {bgThumb && (
           <image
             href={bgThumb}
@@ -2254,10 +2261,11 @@ const CustomPrimitivesLayer: React.FC<{
         const w = sw(p.w ?? 24);
         const h = sh(p.h ?? 12);
         const op = (typeof p.opacity === 'number' ? p.opacity : 1) * anim.opacity;
-        const scaleFactor = Math.min(region.w / 1200, region.h / 800);
-        const fontSize = Math.round(
-          Math.max(12, (p.fontSize ?? 26) * Math.max(0.72, Math.min(1.2, scaleFactor))),
-        );
+        const rawScale =
+          p.pptxShapeName || isStage
+            ? Math.max(0.45, region.h / 1080)
+            : Math.max(0.72, Math.min(1.15, Math.min(region.w / 1200, region.h / 800)));
+        const fontSize = Math.round(Math.max(11, (p.fontSize ?? 26) * rawScale));
 
         const isBoxedText =
           p.shape === 'text' &&
@@ -2281,7 +2289,8 @@ const CustomPrimitivesLayer: React.FC<{
         const transform = `translate(${anim.dx}, ${anim.dy}) translate(${centerX}, ${centerY}) scale(${anim.scale})${rotPart} translate(${-centerX}, ${-centerY})`;
         const strokeColor = isSel ? '#38BDF8' : anim.isHighlighted ? '#FBBF24' : p.stroke || 'none';
         const strokeW = isSel ? 3.5 : anim.isHighlighted ? Math.max(3, (p.lineWidth || 2) + 1.5) : p.lineWidth || 2;
-        const gradId = `prim-grad-${sceneIdx}-${idx}`;
+        const sid = safeSvgId(sceneId);
+        const gradId = `prim-grad-${sid}-${idx}`;
         const hasGrad = Boolean(p.backgroundGradient?.from && p.backgroundGradient?.to);
         const resolvedFill = hasGrad ? `url(#${gradId})` : p.fill || 'rgba(15, 23, 42, 0.9)';
         const gradAngleRad = (((p.backgroundGradient?.angle ?? 135) - 90) * Math.PI) / 180;
@@ -2293,7 +2302,7 @@ const CustomPrimitivesLayer: React.FC<{
         if (p.shape === 'image') {
           const imgHref = p.imageUrl;
           const rx = Math.max(0, p.cornerRadius ?? p.radius ?? 0);
-          const clipId = `prim-img-clip-${sceneIdx}-${idx}`;
+          const clipId = `prim-img-clip-${sid}-${idx}`;
           if (!imgHref) {
             return (
               <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
@@ -2348,14 +2357,36 @@ const CustomPrimitivesLayer: React.FC<{
 
         if (p.shape === 'rect' || p.shape === 'pill' || p.shape === 'card') {
           const rx = p.shape === 'pill' ? h / 2 : p.cornerRadius ?? p.radius ?? 14;
-          const padX = p.pptxShapeName ? 14 : 18;
-          const cardTitleLines = p.text
-            ? wrapSvgLines(p.text, estimateCharsForWidth(Math.max(96, w - padX * 2), fontSize, 10), p.maxLines || (p.pptxShapeName ? 6 : 2))
+          const padX = p.pptxShapeName ? Math.min(14, Math.max(6, Math.round(w * 0.04))) : 18;
+          const padY = p.pptxShapeName ? 6 : 10;
+          const innerW = Math.max(40, w - padX * 2);
+          const availH = Math.max(18, h - padY * 2);
+          const maxBoxLines = p.maxLines || (p.pptxShapeName ? 12 : 4);
+
+          let fitFont = fontSize;
+          let fitSubFont = Math.max(10, Math.round(fitFont * 0.72));
+          let cardTitleLines = p.text
+            ? wrapSvgLines(p.text, estimateCharsForWidth(innerW, fitFont, 6), maxBoxLines)
             : [];
-          const subFont = Math.max(13, Math.round(fontSize * 0.72));
-          const cardSubLines = p.subText
-            ? wrapSvgLines(p.subText, estimateCharsForWidth(Math.max(96, w - padX * 2), subFont, 12), 4)
+          let cardSubLines = p.subText
+            ? wrapSvgLines(p.subText, estimateCharsForWidth(innerW, fitSubFont, 8), 4)
             : [];
+
+          while (fitFont > 11 && (cardTitleLines.length > 0 || cardSubLines.length > 0)) {
+            const estH =
+              cardTitleLines.length * Math.round(fitFont * 1.2) +
+              (cardSubLines.length > 0 ? 6 + cardSubLines.length * Math.round(fitSubFont * 1.22) : 0);
+            if (estH <= availH) break;
+            fitFont -= 1;
+            fitSubFont = Math.max(10, Math.round(fitFont * 0.72));
+            cardTitleLines = p.text
+              ? wrapSvgLines(p.text, estimateCharsForWidth(innerW, fitFont, 6), maxBoxLines)
+              : [];
+            cardSubLines = p.subText
+              ? wrapSvgLines(p.subText, estimateCharsForWidth(innerW, fitSubFont, 8), 4)
+              : [];
+          }
+
           const fillBase = p.fill || 'rgba(15, 23, 42, 0.9)';
           const textFill =
             p.textColor ||
@@ -2373,31 +2404,35 @@ const CustomPrimitivesLayer: React.FC<{
             : isHexColorDark(hasGrad ? p.backgroundGradient?.from : fillBase)
               ? '#CBD5E1'
               : '#475569';
-          const lineStep = Math.round(fontSize * 1.24);
-          const subStep = Math.round(subFont * 1.26);
+          const lineStep = Math.round(fitFont * 1.2);
+          const subStep = Math.round(fitSubFont * 1.22);
           const totalTextH =
             cardTitleLines.length * lineStep +
-            (cardSubLines.length > 0 ? 8 + cardSubLines.length * subStep : 0);
-          let titleStartY = y + Math.max(16, Math.round(fontSize * 1.1)) + (p.pptxShapeName ? 0 : 8);
+            (cardSubLines.length > 0 ? 6 + cardSubLines.length * subStep : 0);
+          let titleStartY = y + Math.max(fitFont * 0.9, padY + fitFont * 0.85);
           if (p.verticalAlign === 'middle') {
-            titleStartY = y + Math.max(fontSize, (h - totalTextH) / 2 + fontSize * 0.85);
+            titleStartY = y + Math.max(fitFont * 0.85, (h - totalTextH) / 2 + fitFont * 0.85);
           } else if (p.verticalAlign === 'bottom') {
-            titleStartY = y + Math.max(fontSize, h - 14 - totalTextH + fontSize * 0.85);
+            titleStartY = y + Math.max(fitFont * 0.85, h - padY - totalTextH + fitFont * 0.85);
           }
           const textX =
             p.align === 'center' ? x + w / 2 : p.align === 'right' ? x + w - padX : x + padX;
           const anchor = p.align === 'center' ? 'middle' : p.align === 'right' ? 'end' : 'start';
+          const boxClipId = `prim-box-clip-${sid}-${idx}`;
 
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
-              {hasGrad && (
-                <defs>
+              <defs>
+                {hasGrad && (
                   <linearGradient id={gradId} x1={gx1} y1={gy1} x2={gx2} y2={gy2}>
                     <stop offset="0%" stopColor={p.backgroundGradient!.from} />
                     <stop offset="100%" stopColor={p.backgroundGradient!.to} />
                   </linearGradient>
-                </defs>
-              )}
+                )}
+                <clipPath id={boxClipId}>
+                  <rect x={x} y={y} width={w} height={h} rx={rx} />
+                </clipPath>
+              </defs>
               <rect
                 x={x}
                 y={y}
@@ -2409,35 +2444,37 @@ const CustomPrimitivesLayer: React.FC<{
                 strokeWidth={strokeW}
                 strokeDasharray={isSel ? '8 5' : p.dashArray}
               />
-              {cardTitleLines.map((tl, ti) => (
-                <text
-                  key={ti}
-                  x={textX}
-                  y={titleStartY + ti * lineStep}
-                  textAnchor={anchor}
-                  fill={textFill}
-                  fontSize={fontSize}
-                  fontWeight={p.fontWeight || 700}
-                  fontStyle={p.fontStyle || 'normal'}
-                  fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
-                >
-                  {tl}
-                </text>
-              ))}
-              {cardSubLines.map((sl, si) => (
-                <text
-                  key={si}
-                  x={textX}
-                  y={titleStartY + cardTitleLines.length * lineStep + 6 + si * subStep}
-                  textAnchor={anchor}
-                  fill={subTextFill}
-                  fontSize={subFont}
-                  fontStyle={p.fontStyle || 'normal'}
-                  fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
-                >
-                  {sl}
-                </text>
-              ))}
+              <g clipPath={`url(#${boxClipId})`}>
+                {cardTitleLines.map((tl, ti) => (
+                  <text
+                    key={ti}
+                    x={textX}
+                    y={titleStartY + ti * lineStep}
+                    textAnchor={anchor}
+                    fill={textFill}
+                    fontSize={fitFont}
+                    fontWeight={p.fontWeight || 700}
+                    fontStyle={p.fontStyle || 'normal'}
+                    fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                  >
+                    {tl}
+                  </text>
+                ))}
+                {cardSubLines.map((sl, si) => (
+                  <text
+                    key={si}
+                    x={textX}
+                    y={titleStartY + cardTitleLines.length * lineStep + 6 + si * subStep}
+                    textAnchor={anchor}
+                    fill={subTextFill}
+                    fontSize={fitSubFont}
+                    fontStyle={p.fontStyle || 'normal'}
+                    fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                  >
+                    {sl}
+                  </text>
+                ))}
+              </g>
             </g>
           );
         }
@@ -2570,7 +2607,7 @@ const CustomPrimitivesLayer: React.FC<{
           }
           const curX2 = ax1 + (ax2 - ax1) * anim.drawFactor;
           const curY2 = ay1 + (ay2 - ay1) * anim.drawFactor;
-          const markerId = `prim-arrow-${sceneIdx}-${idx}`;
+          const markerId = `prim-arrow-${sid}-${idx}`;
           const lineStroke = isSel ? '#38BDF8' : anim.isHighlighted ? '#FBBF24' : p.stroke || p.fill || '#F59E0B';
           return (
             <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
@@ -2616,12 +2653,25 @@ const CustomPrimitivesLayer: React.FC<{
         if (p.shape === 'text' && p.text) {
           const anchor = p.align === 'left' ? 'start' : p.align === 'right' ? 'end' : 'middle';
           const textW = p.w ? w : region.w * 0.72;
-          const lines = wrapSvgLines(
+          const padX = isBoxedText ? 8 : 0;
+          const maxTBoxLines = p.maxLines || (isBoxedText ? 12 : 4);
+          let fitTextFont = fontSize;
+          let lines = wrapSvgLines(
             p.text,
-            estimateCharsForWidth(Math.max(80, textW - (isBoxedText ? 16 : 0)), fontSize, 8),
-            p.maxLines || (isBoxedText ? 8 : 3),
+            estimateCharsForWidth(Math.max(54, textW - padX * 2), fitTextFont, 6),
+            maxTBoxLines,
           );
-          const lineStep = Math.round(fontSize * 1.25);
+          if (isBoxedText && typeof p.h === 'number' && h > 14) {
+            while (fitTextFont > 11 && lines.length * Math.round(fitTextFont * 1.22) > h - 4) {
+              fitTextFont -= 1;
+              lines = wrapSvgLines(
+                p.text,
+                estimateCharsForWidth(Math.max(54, textW - padX * 2), fitTextFont, 6),
+                maxTBoxLines,
+              );
+            }
+          }
+          const lineStep = Math.round(fitTextFont * 1.22);
           const blockH = lines.length * lineStep;
 
           if (isBoxedText) {
@@ -2631,15 +2681,21 @@ const CustomPrimitivesLayer: React.FC<{
                 : p.align === 'right'
                   ? x + textW - 8
                   : x + textW / 2;
-            const boxH = Math.max(h, blockH + 10);
-            let topBaselineY = y + fontSize * 0.92 + 4;
+            const boxH = p.pptxShapeName && typeof p.h === 'number' ? h : Math.max(h, blockH + 10);
+            let topBaselineY = y + fitTextFont * 0.9 + 2;
             if (p.verticalAlign === 'middle') {
-              topBaselineY = y + Math.max(fontSize * 0.9, (boxH - blockH) / 2 + fontSize * 0.82);
+              topBaselineY = y + Math.max(fitTextFont * 0.85, (boxH - blockH) / 2 + fitTextFont * 0.82);
             } else if (p.verticalAlign === 'bottom') {
-              topBaselineY = y + Math.max(fontSize * 0.9, boxH - blockH + fontSize * 0.82 - 4);
+              topBaselineY = y + Math.max(fitTextFont * 0.85, boxH - blockH + fitTextFont * 0.82 - 4);
             }
+            const textClipId = `prim-txt-clip-${sid}-${idx}`;
             return (
               <g key={p.id || idx} opacity={op} transform={transform} {...clickHandlers}>
+                <defs>
+                  <clipPath id={textClipId}>
+                    <rect x={x} y={y} width={textW} height={boxH} rx={4} />
+                  </clipPath>
+                </defs>
                 {isSel && (
                   <rect
                     x={x}
@@ -2653,21 +2709,23 @@ const CustomPrimitivesLayer: React.FC<{
                     strokeDasharray="6 4"
                   />
                 )}
-                {lines.map((ln, li) => (
-                  <text
-                    key={li}
-                    x={tx}
-                    y={topBaselineY + li * lineStep}
-                    textAnchor={anchor}
-                    fill={p.textColor || p.fill || '#F8FAFC'}
-                    fontSize={fontSize}
-                    fontWeight={p.fontWeight || 700}
-                    fontStyle={p.fontStyle || 'normal'}
-                    fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
-                  >
-                    {ln}
-                  </text>
-                ))}
+                <g clipPath={`url(#${textClipId})`}>
+                  {lines.map((ln, li) => (
+                    <text
+                      key={li}
+                      x={tx}
+                      y={topBaselineY + li * lineStep}
+                      textAnchor={anchor}
+                      fill={p.textColor || p.fill || '#F8FAFC'}
+                      fontSize={fitTextFont}
+                      fontWeight={p.fontWeight || 700}
+                      fontStyle={p.fontStyle || 'normal'}
+                      fontFamily={p.fontFamily || "'Plus Jakarta Sans', sans-serif"}
+                    >
+                      {ln}
+                    </text>
+                  ))}
+                </g>
               </g>
             );
           }
@@ -2763,26 +2821,27 @@ const CustomCompositionSvg: React.FC<{
   const bgX1 = (1 - Number(bgX2)).toFixed(3);
   const bgY1 = (1 - Number(bgY2)).toFixed(3);
 
+  const customBgId = `custom-comp-bg-${safeSvgId(scene.id)}`;
   return (
     <g>
       {bgGrad || !isPptxNative ? (
         <>
           <defs>
-            <linearGradient id={`custom-comp-bg-${scene.index}`} x1={bgX1} y1={bgY1} x2={bgX2} y2={bgY2}>
-              <stop offset="0%" stopColor={bgFrom} stopOpacity={hasVideoBackdrop ? 0.55 : 1} />
-              <stop offset="100%" stopColor={bgTo} stopOpacity={hasVideoBackdrop ? 0.78 : 1} />
+            <linearGradient id={customBgId} x1={bgX1} y1={bgY1} x2={bgX2} y2={bgY2}>
+              <stop offset="0%" stopColor={bgFrom} stopOpacity={hasVideoBackdrop ? 0.45 : 1} />
+              <stop offset="100%" stopColor={bgTo} stopOpacity={hasVideoBackdrop ? 0.65 : 1} />
             </linearGradient>
           </defs>
-          <rect width={width} height={height} fill={`url(#custom-comp-bg-${scene.index})`} />
+          <rect width={width} height={height} fill={`url(#${customBgId})`} />
         </>
-      ) : (
+      ) : !hasVideoBackdrop ? (
         <rect
           width={width}
           height={height}
           fill={data.backgroundColor || '#FFFFFF'}
-          opacity={hasVideoBackdrop ? 0.45 : 1}
+          opacity={1}
         />
-      )}
+      ) : null}
 
       {imgSrc && !hasVideoBackdrop && (
         <image
@@ -2993,13 +3052,17 @@ const ComponentOverlaySvg: React.FC<{
   const variant = String(overlay.variant || 'bs-card-header').trim();
   const accent =
     overlay.accentColor ||
-    (variant.startsWith('bs-alert')
-      ? '#F59E0B'
-      : variant.startsWith('bs-pricing') || variant.startsWith('bs-progress')
-        ? '#10B981'
-        : variant.startsWith('css-')
-          ? '#38BDF8'
-          : '#2563EB');
+    (variant.startsWith('tw-')
+      ? '#06B6D4'
+      : variant.startsWith('sh-')
+        ? '#A855F7'
+        : variant.startsWith('bs-alert')
+          ? '#F59E0B'
+          : variant.startsWith('bs-pricing') || variant.startsWith('bs-progress')
+            ? '#10B981'
+            : variant.startsWith('css-')
+              ? '#38BDF8'
+              : '#2563EB');
 
   const anim = computeElementAnim(overlay.animation, progress, 0.06 + slotIdx * 0.05);
   const items = Array.isArray(overlay.items) ? overlay.items.slice(0, 4) : [];
@@ -3012,7 +3075,7 @@ const ComponentOverlaySvg: React.FC<{
   const cx = cardX + cardW / 2;
   const cy = cardY + cardH / 2;
   const transform = `translate(${anim.dx}, ${anim.dy}) translate(${cx}, ${cy}) scale(${anim.scale}) translate(${-cx}, ${-cy})`;
-  const clipId = `ov-clip-${sceneIdx}-${slotIdx}`;
+  const clipId = `ov-clip-${safeSvgId(sceneId)}-${slotIdx}`;
   const interactiveProps = onSelect
     ? {
         style: { cursor: 'pointer' } as React.CSSProperties,
@@ -3057,7 +3120,15 @@ const ComponentOverlaySvg: React.FC<{
 
   const badgeText =
     overlay.badge ||
-    (variant.startsWith('bs-') ? 'BOOTSTRAP 5' : variant.startsWith('css-') ? 'MODERN CSS' : 'STUDIO UI');
+    (variant.startsWith('tw-')
+      ? 'TAILWIND 4'
+      : variant.startsWith('sh-')
+        ? 'SHADCN/UI'
+        : variant.startsWith('bs-')
+          ? 'BOOTSTRAP 5'
+          : variant.startsWith('css-')
+            ? 'MODERN CSS'
+            : 'STUDIO UI');
 
   const compact = cardH < 200 || cardW < 420;
   const titleFont = compact ? 18 : 22;
@@ -3077,21 +3148,21 @@ const ComponentOverlaySvg: React.FC<{
     variant === 'bs-modal-quiz' ||
     variant === 'css-browser-mockup' ||
     variant === 'bs-pricing-tier';
-  const isAlertStripe = variant === 'bs-alert-tip' || variant === 'css-sticky-note';
+  const isAlertStripe = variant === 'bs-alert-tip' || variant === 'css-sticky-note' || variant === 'sh-callout-alert';
   const isSticky = variant === 'css-sticky-note';
   const isGlass = variant === 'css-glass-quote';
   const isChat = variant === 'css-chat-thread';
   const isRoadmap = variant === 'css-roadmap-steps';
-  const isToggle = variant === 'css-toggle-switch';
+  const isToggle = variant === 'css-toggle-switch' || variant === 'sh-tabs-compare';
   const isEquation = variant === 'css-grammar-equation';
   const isFlashcard = variant === 'css-flashcard-flip';
   const isMagnify = variant === 'css-magnifying-word';
   const isBreadcrumb = variant === 'bs-breadcrumb-path';
-  const isBadgeCluster = variant === 'bs-badge-cluster';
+  const isBadgeCluster = variant === 'bs-badge-cluster' || variant === 'tw-gradient-pill';
   const isAccordion = variant === 'bs-accordion-faq';
-  const isListGroup = variant === 'bs-list-group';
+  const isListGroup = variant === 'bs-list-group' || variant === 'tw-utility-card' || variant === 'sh-card-badge';
   const isToast = variant === 'bs-toast-notify';
-  const isBento = variant === 'css-bento-stats' && items.length >= 2;
+  const isBento = (variant === 'css-bento-stats' || variant === 'tw-metric-grid') && items.length >= 2;
   const showProgress = variant === 'bs-progress-meter' || typeof overlay.progressPercent === 'number';
 
   const bodyStartY = cardY + (isHeaderBar ? 68 : 60) + titleLines.length * (titleFont + 6) + subLines.length * (subFont + 5);
@@ -3423,6 +3494,39 @@ const ComponentOverlaySvg: React.FC<{
 
 // ── Lower-Third Synchronized Narration Caption ───────────────────────────────
 
+export function computeNarrationCaptionBox(
+  scene: Pick<DocumentaryScene, 'captionTransform'>,
+  aspectRatio: DocumentaryAspectRatio,
+  lineCount = 1,
+): {
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  scale: number;
+  isCompact: boolean;
+  width: number;
+  height: number;
+} {
+  const { width, height } = getDocumentaryDimensions(aspectRatio);
+  const isPortrait = aspectRatio === '9:16' || aspectRatio === '4:5';
+  const isCompact = aspectRatio !== '16:9';
+  const scale = Math.max(0.65, Math.min(1.6, scene.captionTransform?.scale ?? 1));
+  const baseW = isCompact ? width - 84 : width - 320;
+  const baseH = lineCount > 1 ? 104 : 72;
+  const boxW = Math.min(width - 24, baseW * scale);
+  const boxH = Math.min(height * 0.45, baseH * scale);
+  // Higher default baseline so subtitles stay clearly visible above mobile/YouTube player UI
+  const defaultBottomGap = isPortrait ? 142 : 96;
+  const defaultX = (width - boxW) / 2;
+  const defaultY = height - boxH - defaultBottomGap;
+  const dx = ((scene.captionTransform?.offsetX ?? 0) / 100) * width;
+  const dy = ((scene.captionTransform?.offsetY ?? 0) / 100) * height;
+  const boxX = Math.max(12, Math.min(width - boxW - 12, defaultX + dx));
+  const boxY = Math.max(12, Math.min(height - boxH - 12, defaultY + dy));
+  return { boxX, boxY, boxW, boxH, scale, isCompact, width, height };
+}
+
 const NarrationCaptionOverlay: React.FC<{
   scene: DocumentaryScene;
   localSec: number;
@@ -3432,11 +3536,10 @@ const NarrationCaptionOverlay: React.FC<{
   aspectRatio: DocumentaryAspectRatio;
   isSelected?: boolean;
   onSelect?: (target: DocumentaryPreviewTarget) => void;
-}> = ({ scene, localSec, durationSec, width, height, aspectRatio, isSelected, onSelect }) => {
+}> = ({ scene, localSec, durationSec, aspectRatio, isSelected, onSelect }) => {
   const clean = String(scene.narration || '').replace(/\s+/g, ' ').trim();
   if (!clean) return null;
 
-  const isPortrait = aspectRatio === '9:16' || aspectRatio === '4:5';
   const isCompact = aspectRatio !== '16:9';
   const lineText = resolveActiveCaptionTextAtTime(scene, localSec, durationSec, aspectRatio);
   if (!lineText) return null;
@@ -3444,10 +3547,14 @@ const NarrationCaptionOverlay: React.FC<{
   const lines = wrapSvgLines(lineText, isCompact ? 42 : 90, 2);
   if (lines.length === 0) return null;
 
-  const boxW = isCompact ? width - 84 : width - 320;
-  const boxH = lines.length > 1 ? 104 : 72;
-  const boxX = (width - boxW) / 2;
-  const boxY = height - boxH - (isPortrait ? 72 : 40);
+  const { boxX, boxY, boxW, boxH, scale } = computeNarrationCaptionBox(
+    scene,
+    aspectRatio,
+    lines.length,
+  );
+  const fontSize = Math.round((isCompact ? 26 : 27) * scale);
+  const lineGap = Math.round(36 * scale);
+  const firstY = boxY + (lines.length > 1 ? 41 : 45) * scale;
 
   return (
     <g
@@ -3467,7 +3574,7 @@ const NarrationCaptionOverlay: React.FC<{
         y={boxY}
         width={boxW}
         height={boxH}
-        rx={12}
+        rx={Math.round(12 * scale)}
         fill="rgba(9, 11, 16, 0.86)"
         stroke={isSelected ? '#38BDF8' : 'rgba(255, 255, 255, 0.14)'}
         strokeWidth={isSelected ? 3 : 1.5}
@@ -3476,11 +3583,11 @@ const NarrationCaptionOverlay: React.FC<{
       {lines.map((l, i) => (
         <text
           key={i}
-          x={width / 2}
-          y={boxY + (lines.length > 1 ? 41 : 45) + i * 36}
+          x={boxX + boxW / 2}
+          y={firstY + i * lineGap}
           textAnchor="middle"
           fill="#F8FAFC"
-          fontSize={isCompact ? 26 : 27}
+          fontSize={fontSize}
           fontWeight={500}
           fontFamily="'Plus Jakarta Sans', 'Hiragino Sans', 'Yu Gothic', sans-serif"
         >
@@ -3817,17 +3924,20 @@ export const DocumentaryOutroSvg: React.FC<{
   localFrame: number;
   durationFrames: number;
   title?: string;
-}> = ({ config, aspectRatio, localFrame, durationFrames, title }) => {
+  language?: DocumentaryLanguage;
+}> = ({ config, aspectRatio, localFrame, durationFrames, title, language }) => {
   const { width, height } = getDocumentaryDimensions(aspectRatio);
   const progress = clamp01(localFrame / Math.max(1, durationFrames));
   const enterOp = easeOutCubic(progress / 0.25);
-  const line1 = config.outroLine1?.trim() || 'Cảm ơn bạn đã theo dõi!';
-  const line2 = config.outroLine2?.trim() || title || 'Subscribe & hẹn gặp lại trong video tiếp theo';
+  const locOutro = getLocalizedOutroDefaults(language);
+  const line1 = config.outroLine1?.trim() || locOutro.outroLine1;
+  const line2 = config.outroLine2?.trim() || title || locOutro.outroLine2;
   const wm = config.watermarkEnabled && config.watermarkText?.trim() ? config.watermarkText.trim() : '';
   const f1 = Math.round(Math.min(72, width * 0.044));
   const f2 = Math.round(Math.min(34, f1 * 0.5));
   const lines1 = wrapSvgLines(line1, estimateCharsForWidth(width * 0.76, f1, 14), 2);
   const lines2 = wrapSvgLines(line2, estimateCharsForWidth(width * 0.72, f2, 18), 2);
+  const outroGradId = `doc-outro-bg-${safeSvgId(language || 'vi')}`;
 
   return (
     <svg
@@ -3838,12 +3948,12 @@ export const DocumentaryOutroSvg: React.FC<{
       style={{ display: 'block', background: '#0B0E14' }}
     >
       <defs>
-        <radialGradient id="doc-outro-bg" cx="50%" cy="46%" r="72%">
+        <radialGradient id={outroGradId} cx="50%" cy="46%" r="72%">
           <stop offset="0%" stopColor="#1E293B" />
           <stop offset="100%" stopColor="#090D16" />
         </radialGradient>
       </defs>
-      <rect width={width} height={height} fill="url(#doc-outro-bg)" />
+      <rect width={width} height={height} fill={`url(#${outroGradId})`} />
       <rect
         x={48}
         y={48}

@@ -43,6 +43,7 @@ import { choreographFromTranscript, resyncProjectTimingToCues } from '../engine/
 import { BACKGROUND_PRESETS } from '../engine/backgroundPresets';
 import {
   computeReadingTimelineMetrics,
+  getLocalizedOutroDefaults,
   READING_BOOK_FRAMES,
   READING_BOOK_PALETTES,
   READING_POINTER_STYLES,
@@ -1397,6 +1398,7 @@ export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
     setPreviewError(null);
     const payload = item.payload;
     const override = itemOverrides[item.id];
+    const localizedOutro = getLocalizedOutroDefaults(item.learningLanguage || 'en');
     const proj = reelCardsToLessonProject(payload.cards, {
       title: payload.title,
       theme: override?.theme ?? reelBatchTheme,
@@ -1411,8 +1413,8 @@ export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
         watermarkCorner: 'bottom-right',
         watermarkOpacity: 0.65,
         outroSeconds: reelBatchOutroSec,
-        outroLine1: 'Thanks for watching!',
-        outroLine2: 'See you next time',
+        outroLine1: localizedOutro.outroLine1,
+        outroLine2: localizedOutro.outroLine2,
       },
     });
     setPreviewState({ itemId: item.id, project: proj });
@@ -2239,6 +2241,7 @@ export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
                 )
               : null;
 
+          const localizedBatchOutro = getLocalizedOutroDefaults(item.learningLanguage || 'en');
           let proj = reelCardsToLessonProject(payload.cards, {
             title: payload.title,
             theme: override?.theme ?? reelBatchTheme,
@@ -2256,8 +2259,8 @@ export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
               watermarkCorner: 'bottom-right',
               watermarkOpacity: 0.65,
               outroSeconds: reelBatchOutroSec,
-              outroLine1: 'Thanks for watching!',
-              outroLine2: 'See you next time',
+              outroLine1: localizedBatchOutro.outroLine1,
+              outroLine2: localizedBatchOutro.outroLine2,
             },
           });
 

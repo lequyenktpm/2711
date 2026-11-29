@@ -858,6 +858,7 @@ function buildStudioBatchPrompt(params: {
 - Thời lượng mục tiêu tối thiểu: **${params.durationMinutes} phút (~${Math.round(params.durationMinutes * 60)} giây, tối thiểu ~${targetWordFloor}+ ${unitShort} lời đọc)**
 - Lưu ý: Vì chưa có audio sẵn, hãy tự viết toàn bộ kịch bản \`source_segments[]\` (~${approxCuesCount} segments phân bổ đều để chạm hoặc vượt **${Math.round(params.durationMinutes * 60)} giây** với tối thiểu **~${targetWordFloor}+ ${unitShort}**) thay thế hoàn toàn các placeholder bên dưới rồi dựng trọn vẹn JSON \`schema_version: "1.9"\`.
 - Kỷ luật nội dung: Tuyệt đối KHÔNG dừng sớm ở 3 phút, KHÔNG lan man, KHÔNG lặp lại cùng ví dụ/cấu trúc giải thích; mỗi chương/scene phải thật sâu sắc (lý do tự nhiên, sắc thái, bẫy lỗi sai & ứng dụng thực tế). Nếu không thể đạt tối thiểu ${params.durationMinutes} phút (VD do giới hạn độ dài output của phiên AI), BẮT BUỘC ghi rõ lý do vào \`"durationReport.shortfallReason"\`.
+- Tự do sáng tạo đa dạng bằng 7 bộ công cụ đồ họa & chuyển động: **Bootstrap 5** (\`bs-*\`), **Tailwind CSS 4** (\`tw-utility-card\`, \`tw-metric-grid\`, \`tw-gradient-pill\`), **shadcn/ui** (\`sh-card-badge\`, \`sh-tabs-compare\`, \`sh-callout-alert\`), **Modern CSS** (\`css-*\`), **SVG**, **Custom Primitives** (\`customPrimitives[]\`), và **OOXML Animation** (\`animation\` entrance/emphasis/exit).
 ${bilingualTtsGuidance}
 
 ${baseStoryboardPrompt}`;
@@ -1065,7 +1066,7 @@ export function buildBatchPromptZipBundle(params: {
     resultZipSuggestion: resultZipName,
     instructionsForWebAI: [
       'Unzip this archive and inspect 00_BATCH_MANIFEST.json.',
-      'For EVERY task in tasks[], read prompts/<file>, follow ALL schema/language/duration rules inside that prompt carefully, and generate 1 complete valid JSON file (NEVER summarize, skip tasks, or include markdown ```json fences inside .json files).',
+      'For EVERY task in tasks[], read prompts/<file>, follow ALL schema/language/duration rules inside that prompt carefully (creatively combining Bootstrap 5, Tailwind CSS 4, shadcn/ui, Modern CSS, SVG, Custom Primitives, and OOXML Animation where visual elements are supported), and generate 1 complete valid JSON file (NEVER summarize, skip tasks, or include markdown ```json fences inside .json files).',
       'Save each generated JSON file strictly as results/<expectedJsonFile> using UTF-8 encoding.',
       `Compress ONLY the results/ folder (or all generated .json files) into a single ZIP file named "${resultZipName}" and return the download link to the user.`,
     ],

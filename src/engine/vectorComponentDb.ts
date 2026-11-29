@@ -552,6 +552,56 @@ export const VECTOR_COMPONENT_CATALOG: VectorComponentMeta[] = [
     keywords: /\b(quick check|pop quiz|choose one|pick the best|mini test)\b/i,
     defaultIcon: 'brain',
   },
+
+  // ── Tailwind CSS 4 & shadcn/ui Component Variants ─────────────────────────
+  {
+    variant: 'tw-utility-card',
+    category: 'grammar',
+    label: 'Tailwind 4 Utility Ring Card',
+    description: 'Thẻ thiết kế Tailwind CSS 4 với gradient ring tinh gọn, pill tag và danh sách gạch đầu dòng',
+    keywords: /\b(tailwind|utility|modern card|feature card|key concept|core idea|highlight box)\b/i,
+    defaultIcon: 'sparkles',
+  },
+  {
+    variant: 'tw-metric-grid',
+    category: 'vocab',
+    label: 'Tailwind 4 Metric Bento Grid',
+    description: 'Lưới chỉ số Tailwind CSS 4 bo góc mềm với accent bar và đối chiếu 2–4 ô dữ liệu',
+    keywords: /\b(metrics|stats|kpis|numbers|data points|percentage|statistics|benchmark)\b/i,
+    defaultIcon: 'scale',
+  },
+  {
+    variant: 'tw-gradient-pill',
+    category: 'dialogue',
+    label: 'Tailwind 4 Gradient Banner Pill',
+    description: 'Thanh pill chuyển sắc Tailwind CSS 4 nổi bật cho cụm từ khóa, định nghĩa hoặc kết luận nhanh',
+    keywords: /\b(takeaway|key phrase|banner|summary pill|motto|golden tip|punchline)\b/i,
+    defaultIcon: 'lightning',
+  },
+  {
+    variant: 'sh-card-badge',
+    category: 'grammar',
+    label: 'shadcn/ui Elevated Card + Badge',
+    description: 'Thẻ shadcn/ui tối giản viền hairline, badge trạng thái và typography chuẩn hệ thống',
+    keywords: /\b(shadcn|ui card|structured summary|clean card|definition card|specification)\b/i,
+    defaultIcon: 'book',
+  },
+  {
+    variant: 'sh-tabs-compare',
+    category: 'dialogue',
+    label: 'shadcn/ui Segmented Tabs Compare',
+    description: 'Thanh tab phân đoạn shadcn/ui so sánh 2 trạng thái / phương án kèm nội dung chi tiết',
+    keywords: /\b(tabs|compare|versus|option a|option b|before after|pros cons)\b/i,
+    defaultIcon: 'scale',
+  },
+  {
+    variant: 'sh-callout-alert',
+    category: 'grammar',
+    label: 'shadcn/ui Precision Alert Callout',
+    description: 'Hộp cảnh báo / ghi chú shadcn/ui thanh lịch với icon badge và nội dung súc tích',
+    keywords: /\b(callout|important note|attention|rule|exception|must know)\b/i,
+    defaultIcon: 'lightning',
+  },
   // ── @englishpracticing168 Signature Infographic Templates ────────────────
   {
     variant: 'p168-step-quiz-formula',

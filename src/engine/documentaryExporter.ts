@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { buildApiKeyHeaders, loadClientApiKeys } from '../utils/apiKeysStore';
 import {
+  computeSyncedVideoSeekSec,
   DocumentaryAspectRatio,
   DocumentaryAsset,
   DocumentaryAssetResolveItem,
@@ -164,8 +165,8 @@ async function preloadVideoHandle(
 
 async function seekVideoToTime(video: HTMLVideoElement, targetSec: number): Promise<void> {
   const dur = Number.isFinite(video.duration) && video.duration > 0.1 ? video.duration : 1;
-  const wrapped = Math.max(0, Math.min(dur - 0.03, targetSec % dur));
-  if (Math.abs(video.currentTime - wrapped) < 0.012) {
+  const clamped = Math.max(0, Math.min(dur - 0.03, targetSec));
+  if (Math.abs(video.currentTime - clamped) < 0.012) {
     return;
   }
   await new Promise<void>((resolve) => {
@@ -178,7 +179,7 @@ async function seekVideoToTime(video: HTMLVideoElement, targetSec: number): Prom
     };
     video.addEventListener('seeked', finish);
     try {
-      video.currentTime = wrapped;
+      video.currentTime = clamped;
     } catch {
       finish();
     }
@@ -340,6 +341,51 @@ export async function uploadDocumentaryAssetApi(
       throw new Error(data.error || `Lỗi tải ảnh/video lên (HTTP ${res.status}).`);
     }
     return data.asset;
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
+export async function sliceDocumentaryVideoApi(
+  file: File,
+  signal?: AbortSignal,
+): Promise<{ asset: DocumentaryAsset; durationSec: number }> {
+  checkAborted(signal);
+  const timeoutCtrl = new AbortController();
+  const onCallerAbort = () => timeoutCtrl.abort(signal?.reason);
+  if (signal) {
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timeoutCtrl.abort(new Error(`Tải video "${file.name}" lên server quá thời gian (60s).`));
+  }, 60000);
+
+  try {
+    const res = await fetch('/api/documentary/slice-video', {
+      method: 'POST',
+      signal: timeoutCtrl.signal,
+      headers: {
+        'Content-Type': file.type || 'video/mp4',
+        'x-file-name': encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      asset?: DocumentaryAsset;
+      durationSec?: number;
+      error?: string;
+    };
+    if (!res.ok || !data.asset) {
+      throw new Error(data.error || `Lỗi xử lý video PowerPoint (HTTP ${res.status}).`);
+    }
+    return {
+      asset: data.asset,
+      durationSec: Number(data.durationSec) || 0,
+    };
   } finally {
     clearTimeout(timer);
     if (signal) {
@@ -949,20 +995,12 @@ export async function renderAndVerifyDocumentaryMp4(params: {
     let globalFrame = 0;
     for (const item of sceneSchedule) {
       const { scene, durationFrames } = item;
-      const fadeFrames = Math.min(10, Math.floor(durationFrames / 5));
 
       for (let localFrame = 0; localFrame < durationFrames; localFrame++) {
         checkAborted(signal);
 
-        let opacity = 1;
-        if (fadeFrames > 1) {
-          if (localFrame < fadeFrames) {
-            opacity = 0.25 + (0.75 * localFrame) / fadeFrames;
-          } else if (localFrame > durationFrames - fadeFrames) {
-            const rem = durationFrames - localFrame;
-            opacity = 0.25 + (0.75 * Math.max(0, rem)) / fadeFrames;
-          }
-        }
+        // Keep every scene at full opacity so adjacent slides never cross-fade or bleed through
+        const opacity = 1;
 
         const vHandle = videoHandles[scene.id];
         const hasVideoBackdrop = Boolean(vHandle);
@@ -988,7 +1026,17 @@ export async function renderAndVerifyDocumentaryMp4(params: {
         );
 
         if (vHandle) {
-          await seekVideoToTime(vHandle.video, localFrame / fps);
+          const vDuration =
+            Number.isFinite(vHandle.video.duration) && vHandle.video.duration > 0.1
+              ? vHandle.video.duration
+              : scene.durationSec;
+          const syncedSeek = computeSyncedVideoSeekSec(localFrame / fps, scene.durationSec, {
+            clipDurationSec: vDuration,
+            clipStartSec: scene.videoClipStartSec,
+            clipEndSec: scene.videoClipEndSec,
+            syncMode: scene.videoSyncMode,
+          });
+          await seekVideoToTime(vHandle.video, syncedSeek.seekSec);
           ctx.save();
           ctx.fillStyle = '#0B0E14';
           ctx.fillRect(0, 0, width, height);
@@ -1061,6 +1109,7 @@ export async function renderAndVerifyDocumentaryMp4(params: {
             localFrame,
             durationFrames: outroFrames,
             title: storyboard.title,
+            language: storyboard.language,
           }),
         ).replace(
           /^<svg([^>]*)width="100%"\s+height="100%"/,

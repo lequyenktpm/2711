@@ -43,8 +43,13 @@ import {
   syncCartoonAnimationsFromServer,
   upsertCartoonAnimation,
 } from './engine/cartoonAnimationDb';
+import { getLocalizedOutroDefaults, isDefaultOutroPair } from './engine/eduStudioEffects';
 import { syncCustomComponentsFromServer } from './engine/customComponentStore';
-import { buildVideoDescription, VideoDescriptionStyle } from './engine/videoDescriptionBuilder';
+import {
+  buildVideoDescription,
+  inferLangFromTextSample,
+  VideoDescriptionStyle,
+} from './engine/videoDescriptionBuilder';
 import { hydrateClientApiKeysFromServer } from './utils/apiKeysStore';
 import { playExportCompleteSound } from './utils/soundEffects';
 import {
@@ -125,6 +130,16 @@ import {
   WatermarkOutroConfig,
   WordTiming,
 } from './engine/types';
+
+function syncDefaultOutroLanguage(
+  wm: WatermarkOutroConfig | undefined,
+  sampleTexts: string[],
+): WatermarkOutroConfig | undefined {
+  if (!wm || !isDefaultOutroPair(wm.outroLine1, wm.outroLine2)) return wm;
+  const lang = inferLangFromTextSample(sampleTexts.join(' ')) || 'en';
+  const loc = getLocalizedOutroDefaults(lang);
+  return { ...wm, outroLine1: loc.outroLine1, outroLine2: loc.outroLine2 };
+}
 
 export default function App() {
   const [initialSavedSettings] = useState<PersistedStudioSettings>(() => loadPersistedSettings());
@@ -525,7 +540,10 @@ export default function App() {
         aspectRatio: prev.aspectRatio ?? mp4Settings.aspectRatio ?? '9:16',
         subtitleConfig: prev.subtitleConfig,
         backgroundImage: prev.backgroundImage,
-        watermark: prev.watermark,
+        watermark: syncDefaultOutroLanguage(prev.watermark, [
+          next.title,
+          ...next.cues.slice(0, 6).map((c) => c.text),
+        ]),
       };
     });
     const baseSeek =
@@ -589,7 +607,10 @@ export default function App() {
           duration: nextDur,
           subtitleConfig: prev.subtitleConfig,
           backgroundImage: prev.backgroundImage,
-          watermark: prev.watermark,
+          watermark: syncDefaultOutroLanguage(prev.watermark, [
+            title,
+            ...cues.slice(0, 6).map((c) => c.text),
+          ]),
         };
         return prev.compositionId === 'plain'
           ? {
@@ -666,7 +687,10 @@ export default function App() {
         duration: Number((baseDur + extraSec).toFixed(2)),
         subtitleConfig: project.subtitleConfig,
         backgroundImage: project.backgroundImage,
-        watermark: project.watermark,
+        watermark: syncDefaultOutroLanguage(project.watermark, [
+          title,
+          ...built.cues.slice(0, 6).map((c) => c.text),
+        ]),
       };
       setProject(next);
       const firstVisual = next.elements.find((e) => e.type !== 'karaoke-card');
@@ -852,7 +876,10 @@ export default function App() {
           aspectRatio: prev.aspectRatio ?? mp4Settings.aspectRatio ?? '9:16',
           subtitleConfig: prev.subtitleConfig,
           backgroundImage: prev.backgroundImage,
-          watermark: prev.watermark,
+          watermark: syncDefaultOutroLanguage(prev.watermark, [
+            title?.trim() || prev.title,
+            ...nextCues.slice(0, 6).map((c) => c.text),
+          ]),
         };
         return prev.compositionId === 'plain'
           ? {

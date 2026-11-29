@@ -453,11 +453,13 @@ ${volumeArchitectureBlock ? `${volumeArchitectureBlock}\n` : ''}- **KỶ LUẬT 
 - Nhãn trình độ dành cho ai khi xuất file sẽ được hệ thống tự gắn bằng **đúng ${meta.nativeName}** (\`${formatAudienceLevelLabel(level, learningLang)}\`), TUYỆT ĐỐI KHÔNG chèn tiếng Việt vào \`"title"\`.
 
 # ĐỊNH DẠNG ĐẦU RA BẮT BUỘC (XUẤT RA FILE .JSON)
+- (Tùy chọn sáng tạo thị giác trên app): Có thể gắn gợi ý hệ thống hiển thị \`"visualToolkit"\` kết hợp **Bootstrap 5**, **Tailwind CSS 4**, **shadcn/ui**, **Modern CSS**, **SVG**, **Custom Primitives**, và **OOXML Animation** nếu cần đồng bộ minh họa.
 \`\`\`json
 {
   "title": "<Tiêu đề hook thật hay, khơi gợi tò mò 100% bằng ${meta.nativeName} — VD: '${meta.exampleTitle}'>",
   "topicBadge": "${meta.badgeSystem} ${level} · READING",
   "level": "${level}",
+  "visualToolkit": "Bootstrap 5 · Tailwind CSS 4 · shadcn/ui · Modern CSS · SVG · Custom Primitives · OOXML Animation",
   "text": "${meta.exampleText}",
   "lessonSummary": {
     "coreMessage": "<Tóm tắt nội dung chính vừa đọc/nghe trong 1–2 câu>",

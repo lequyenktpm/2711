@@ -41,9 +41,10 @@ import {
   EduKaraokeSize,
   EduWatermarkCorner,
   EduWatermarkOutroConfig,
+  getLocalizedOutroDefaults,
   getReadingUiStrings,
   hitTestReadingAlongZone,
-  isDefaultReadingOutroPair,
+  isDefaultOutroPair,
   KARAOKE_EFFECT_PRESETS,
   READING_BOOK_FRAMES,
   READING_BOOK_PALETTES,
@@ -97,7 +98,7 @@ import {
   STUDIO_BGM_PRESETS,
   StudioBgmPresetId,
 } from '../engine/audioMixHelper';
-import { buildVideoDescription } from '../engine/videoDescriptionBuilder';
+import { buildVideoDescription, inferLangFromTextSample } from '../engine/videoDescriptionBuilder';
 import { downloadTextAsPlainFile, isHtmlPayload } from '../utils/safeFileDownload';
 import { playExportCompleteSound, playTtsCompleteSound } from '../utils/soundEffects';
 import { ShutdownCountdownBanner } from '../utils/systemShutdownHelper';
@@ -2048,10 +2049,22 @@ export const EducationalStudioTab: React.FC<EducationalStudioTabProps> = ({
   }, [readingTitle, readingLearningLang, isReadingIntroCustom, buildDefaultIntroForLang]);
 
   useEffect(() => {
-    if (subTab !== 'align') return;
-    const localizedOutro = getReadingUiStrings(readingLearningLang);
+    const inferredKaraokeLang =
+      inferLangFromTextSample(
+        kmParsedPreviewCues
+          .slice(0, 6)
+          .map((c) => c.text)
+          .join(' ') || kmSrtInput,
+      ) || 'en';
+    const targetOutroLang =
+      subTab === 'align'
+        ? readingLearningLang
+        : subTab === 'karaoke'
+          ? inferredKaraokeLang
+          : inferLangFromTextSample(mergeOutputName || '') || 'en';
+    const localizedOutro = getLocalizedOutroDefaults(targetOutroLang);
     setWatermarkOutro((prev) => {
-      if (!isDefaultReadingOutroPair(prev.outroLine1, prev.outroLine2)) {
+      if (!isDefaultOutroPair(prev.outroLine1, prev.outroLine2)) {
         return prev;
       }
       if (
@@ -2066,7 +2079,7 @@ export const EducationalStudioTab: React.FC<EducationalStudioTabProps> = ({
         outroLine2: localizedOutro.outroLine2,
       };
     });
-  }, [subTab, readingLearningLang]);
+  }, [subTab, readingLearningLang, kmParsedPreviewCues, kmSrtInput, mergeOutputName]);
 
   const outroSpeechText = useMemo(
     () => [watermarkOutro.outroLine1.trim(), watermarkOutro.outroLine2.trim()].filter(Boolean).join('. '),

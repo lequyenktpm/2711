@@ -58,6 +58,7 @@ import {
   generateDocumentaryStoryboardApi,
   renderAndVerifyDocumentaryMp4,
   resolveDocumentaryAssetsApi,
+  sliceDocumentaryVideoApi,
   synthesizeAllDocumentaryScenesTts,
   synthesizeSingleSceneTtsApi,
   uploadDocumentaryAssetApi,
@@ -69,6 +70,7 @@ import {
   parseAndValidateDocumentaryJson,
 } from '../engine/documentaryPromptBuilder';
 import {
+  assignFullVideoSegmentsToScenes,
   createStarterDocumentaryStoryboard,
   DOCUMENTARY_LANGUAGE_LIST,
   DOCUMENTARY_STORYBOARD_JSON_SCHEMA,
@@ -76,17 +78,20 @@ import {
   DocumentaryAspectRatio,
   DocumentaryAsset,
   DocumentaryAssetResolveItem,
+  DocumentaryCaptionTransform,
   DocumentaryLanguage,
   DocumentaryOverlayPlacement,
   DocumentaryScene,
   DocumentaryStoryboard,
   DocumentaryTemplateId,
+  DocumentaryVideoSyncMode,
   ensureTemplatePayloadDefaults,
   getDocumentaryTemplateFallbackLabels,
   getSceneOverlays,
   normalizeDocumentaryLanguage,
   recalculateDocumentaryTiming,
 } from '../engine/documentarySchema';
+import { getLocalizedOutroDefaults, isDefaultOutroPair } from '../engine/eduStudioEffects';
 import {
   ExportResolutionId,
   RESOLUTION_OPTIONS,
@@ -119,14 +124,15 @@ import { playExportCompleteSound } from '../utils/soundEffects';
 import { loadPersistedSettings, updatePersistedSettings } from '../utils/studioSettingsStore';
 import { extractFilesFromZipArchive } from '../utils/zipBuilder';
 
+const INITIAL_JA_OUTRO = getLocalizedOutroDefaults('ja');
 const DEFAULT_DOC_WATERMARK_OUTRO: WatermarkOutroConfig = {
   watermarkEnabled: false,
   watermarkText: '@DocumentaryStudio',
   watermarkCorner: 'bottom-right',
   watermarkOpacity: 0.65,
   outroSeconds: 0,
-  outroLine1: 'Cảm ơn bạn đã theo dõi!',
-  outroLine2: 'Đăng ký kênh để xem thêm nhiều nội dung hữu ích',
+  outroLine1: INITIAL_JA_OUTRO.outroLine1,
+  outroLine2: INITIAL_JA_OUTRO.outroLine2,
 };
 
 const STAGE_ORDER: Array<{ id: DocumentaryPipelineStage; label: string }> = [
@@ -182,10 +188,19 @@ export const DocumentaryStudioTab: React.FC = () => {
   const [isAutoIllustrating, setIsAutoIllustrating] = useState<boolean>(false);
   const autoIllustrateCycleRef = useRef<number>(0);
   const uploadTargetSceneIdRef = useRef<string | null>(null);
-  const [watermarkOutro, setWatermarkOutro] = useState<WatermarkOutroConfig>(() => ({
-    ...DEFAULT_DOC_WATERMARK_OUTRO,
-    ...(loadPersistedSettings().documentary?.watermarkOutro || {}),
-  }));
+  const [watermarkOutro, setWatermarkOutro] = useState<WatermarkOutroConfig>(() => {
+    const saved = loadPersistedSettings().documentary?.watermarkOutro;
+    const merged: WatermarkOutroConfig = {
+      ...DEFAULT_DOC_WATERMARK_OUTRO,
+      ...(saved || {}),
+    };
+    if (isDefaultOutroPair(merged.outroLine1, merged.outroLine2)) {
+      const loc = getLocalizedOutroDefaults('ja');
+      merged.outroLine1 = loc.outroLine1;
+      merged.outroLine2 = loc.outroLine2;
+    }
+    return merged;
+  });
   const handleChangeWatermarkOutro = useCallback((next: WatermarkOutroConfig) => {
     setWatermarkOutro(next);
     updatePersistedSettings({ documentary: { watermarkOutro: next } });
@@ -260,7 +275,9 @@ export const DocumentaryStudioTab: React.FC = () => {
   const lastActionModeRef = useRef<'auto' | 'audio' | 'mp4'>('auto');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const fullVideoInputRef = useRef<HTMLInputElement | null>(null);
   const jsonTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [isSlicingFullVideo, setIsSlicingFullVideo] = useState<boolean>(false);
 
   const strictWebAiPrompt = useMemo(
     () =>
@@ -292,6 +309,8 @@ export const DocumentaryStudioTab: React.FC = () => {
     const priority = all.filter(
       (c) =>
         c.variant.startsWith('bs-') ||
+        c.variant.startsWith('tw-') ||
+        c.variant.startsWith('sh-') ||
         c.variant.startsWith('css-') ||
         c.variant.startsWith('p168-') ||
         c.isCustom,
@@ -406,6 +425,17 @@ export const DocumentaryStudioTab: React.FC = () => {
       const nextLang = normalizeDocumentaryLanguage(nextLangRaw);
       setLanguage(nextLang);
       setStoryboard((p) => ({ ...p, language: nextLang }));
+      setWatermarkOutro((prev) => {
+        if (!isDefaultOutroPair(prev.outroLine1, prev.outroLine2)) return prev;
+        const localized = getLocalizedOutroDefaults(nextLang);
+        const updated = {
+          ...prev,
+          outroLine1: localized.outroLine1,
+          outroLine2: localized.outroLine2,
+        };
+        updatePersistedSettings({ documentary: { watermarkOutro: updated } });
+        return updated;
+      });
       if (nextLang !== 'ja' && ttsProvider === 'voicevox') {
         setTtsProvider('edge');
         setTtsVoice(DEFAULT_EDGE_VOICE_BY_DOC_LANG[nextLang]);
@@ -1549,6 +1579,17 @@ export const DocumentaryStudioTab: React.FC = () => {
       setSelectedSceneId(nextBoard.scenes[0]?.id || '');
       setAspectRatio(nextBoard.aspectRatio);
       setLanguage(nextBoard.language);
+      setWatermarkOutro((prev) => {
+        if (!isDefaultOutroPair(prev.outroLine1, prev.outroLine2)) return prev;
+        const localized = getLocalizedOutroDefaults(nextBoard.language);
+        const updated = {
+          ...prev,
+          outroLine1: localized.outroLine1,
+          outroLine2: localized.outroLine2,
+        };
+        updatePersistedSettings({ documentary: { watermarkOutro: updated } });
+        return updated;
+      });
       if (nextBoard.language !== 'ja' && ttsProvider === 'voicevox') {
         setTtsProvider('edge');
         setTtsVoice(DEFAULT_EDGE_VOICE_BY_DOC_LANG[nextBoard.language]);
@@ -2181,6 +2222,60 @@ export const DocumentaryStudioTab: React.FC = () => {
     }
   };
 
+  const handleApplyCaptionTransformAll = useCallback(
+    (tf?: DocumentaryCaptionTransform) => {
+      updateStoryboardTimed((prev) => ({
+        ...prev,
+        captionTransform: tf ? { ...tf } : undefined,
+        scenes: prev.scenes.map((sc) => ({
+          ...sc,
+          captionTransform: tf ? { ...tf } : undefined,
+        })),
+      }));
+      setSceneStatusMsg('Đã đồng bộ vị trí & cỡ phụ đề cho toàn bộ các cảnh!');
+    },
+    [updateStoryboardTimed],
+  );
+
+  const handleUploadFullPresentationVideo = async (file: File | null) => {
+    if (!file) return;
+    setIsSlicingFullVideo(true);
+    setPipelineError(null);
+    setPptxConvertNotice(null);
+    setMediaActionNotice(null);
+    try {
+      const { asset, durationSec } = await sliceDocumentaryVideoApi(file);
+      setAssets((prev) => [asset, ...prev]);
+      const nextUrlMap: Record<string, string> = {};
+      updateStoryboardTimed((prev) => {
+        const nextScenes = assignFullVideoSegmentsToScenes(
+          prev.scenes,
+          asset.url,
+          durationSec,
+          asset.id,
+        );
+        for (const sc of nextScenes) {
+          nextUrlMap[sc.id] = asset.url;
+        }
+        return {
+          ...prev,
+          scenes: nextScenes,
+        };
+      });
+      setResolvedAssetsBySceneId((prev) => ({ ...prev, ...nextUrlMap }));
+      const msg = `Đã nạp video PowerPoint (${file.name} · ${durationSec.toFixed(1)}s) & tự chia khớp mốc từng cảnh ở chế độ Khớp Audio (fit-speed) — animation gốc 100%, không lẫn slide!`;
+      setMediaActionNotice(msg);
+      setPptxConvertNotice(msg);
+      setSceneStatusMsg(msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi khi xử lý video MP4 PowerPoint.';
+      setPipelineError(msg);
+      setPptxConvertNotice(msg);
+    } finally {
+      setIsSlicingFullVideo(false);
+    }
+  };
+
   const handleResetStarter = () => {
     const starter = createStarterDocumentaryStoryboard(aspectRatio);
     setStoryboard(starter);
@@ -2677,6 +2772,26 @@ export const DocumentaryStudioTab: React.FC = () => {
 
                 <button
                   type="button"
+                  disabled={isSlicingFullVideo || isRunningPipeline}
+                  onClick={() => fullVideoInputRef.current?.click()}
+                  data-testid="doc-upload-full-pptx-video-btn"
+                  title="Xuất 1 file .mp4 toàn bộ bài trình chiếu từ PowerPoint rồi nạp vào đây: hệ thống tự chia mốc từng slide & co giãn tốc độ khớp 100% Audio TTS từng cảnh"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isSlicingFullVideo ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Film className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isSlicingFullVideo
+                      ? 'Đang chia video MP4...'
+                      : 'Nạp MP4 PowerPoint → Tự chia & khớp Audio'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
                   disabled={isRunningPipeline}
                   onClick={() => {
                     if (!applyJsonTextToStoryboard(jsonDraft, true, true)) {
@@ -2746,6 +2861,16 @@ export const DocumentaryStudioTab: React.FC = () => {
                       Đã liên kết PowerPoint: <strong className="font-mono">{linkedPptxFile.fileName}</strong> — đang dựng lại bố cục từng slide bằng bộ đọc OOXML. Nếu cần giữ 100% animation/hiệu ứng gốc của PowerPoint, hãy dùng nút chuyển LibreOffice (khi chạy trên máy có LibreOffice) hoặc xuất <strong className="font-mono">.pptx → .mp4</strong> từ PowerPoint rồi upload/đính kèm <span className="font-mono">slide-*.mp4</span> vào từng cảnh.
                     </span>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isSlicingFullVideo}
+                        onClick={() => fullVideoInputRef.current?.click()}
+                        data-testid="doc-linked-pptx-upload-mp4-btn"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-md whitespace-nowrap"
+                      >
+                        {isSlicingFullVideo ? <Loader2 className="w-3 h-3 animate-spin" /> : <Film className="w-3 h-3" />}
+                        <span>Nạp 1 file .mp4 từ PowerPoint</span>
+                      </button>
                       <button
                         type="button"
                         disabled={isConvertingPptx}
@@ -4111,12 +4236,71 @@ export const DocumentaryStudioTab: React.FC = () => {
                       </div>
 
                       {selectedScene.videoUrl && (
-                        <video
-                          controls
-                          muted
-                          src={selectedScene.videoUrl}
-                          className="w-full max-h-44 rounded border border-slate-300 bg-black"
-                        />
+                        <div className="space-y-2">
+                          <video
+                            controls
+                            muted
+                            src={selectedScene.videoUrl}
+                            className="w-full max-h-44 rounded border border-slate-300 bg-black"
+                          />
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                            <label className="block text-[10.5px] text-slate-600">
+                              <span className="font-semibold">Đồng bộ Video ↔ Audio</span>
+                              <select
+                                data-testid="doc-scene-video-sync-select"
+                                value={selectedScene.videoSyncMode || 'fit-speed'}
+                                onChange={(e) =>
+                                  handleUpdateSelectedScene({
+                                    videoSyncMode: e.target.value as DocumentaryVideoSyncMode,
+                                  })
+                                }
+                                className="mt-0.5 w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded"
+                              >
+                                <option value="fit-speed">Co/giãn tốc độ khớp Audio (fit-speed)</option>
+                                <option value="hold-last-frame">Giữ khung cuối chờ Audio</option>
+                                <option value="loop">Lặp lại video</option>
+                              </select>
+                            </label>
+                            <label className="block text-[10.5px] text-slate-600">
+                              <span>Mốc bắt đầu đoạn video (s)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0}
+                                value={selectedScene.videoClipStartSec ?? ''}
+                                placeholder="0"
+                                onChange={(e) =>
+                                  handleUpdateSelectedScene({
+                                    videoClipStartSec:
+                                      e.target.value === ''
+                                        ? undefined
+                                        : Math.max(0, Number(e.target.value) || 0),
+                                  })
+                                }
+                                className="mt-0.5 w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                              />
+                            </label>
+                            <label className="block text-[10.5px] text-slate-600">
+                              <span>Mốc kết thúc đoạn video (s)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0}
+                                value={selectedScene.videoClipEndSec ?? ''}
+                                placeholder="Hết clip"
+                                onChange={(e) =>
+                                  handleUpdateSelectedScene({
+                                    videoClipEndSec:
+                                      e.target.value === ''
+                                        ? undefined
+                                        : Math.max(0, Number(e.target.value) || 0),
+                                  })
+                                }
+                                className="mt-0.5 w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                              />
+                            </label>
+                          </div>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -4575,6 +4759,7 @@ export const DocumentaryStudioTab: React.FC = () => {
                     scene={targetScene}
                     target={previewSelectedTarget}
                     onUpdateScene={handleInlineUpdateScene}
+                    onApplyCaptionTransformAll={handleApplyCaptionTransformAll}
                     onClearSceneMedia={handleClearSceneMedia}
                     onToggleCaption={setShowNarrationCaption}
                     onSelectTarget={setPreviewSelectedTarget}
@@ -4848,6 +5033,19 @@ export const DocumentaryStudioTab: React.FC = () => {
         }}
       />
 
+      {/* Hidden file input for 1-click full PowerPoint MP4 upload & scene timestamp slicing */}
+      <input
+        ref={fullVideoInputRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime"
+        data-testid="doc-full-pptx-video-input"
+        className="hidden"
+        onChange={(e) => {
+          void handleUploadFullPresentationVideo(e.target.files?.[0] || null);
+          e.target.value = '';
+        }}
+      />
+
       {fullscreenEditorOpen && selectedScene && (
         <FullscreenSceneEditorModal
           scene={selectedScene}
@@ -4866,6 +5064,7 @@ export const DocumentaryStudioTab: React.FC = () => {
           }}
           onSelectTarget={setPreviewSelectedTarget}
           onUpdateScene={handleInlineUpdateScene}
+          onApplyCaptionTransformAll={handleApplyCaptionTransformAll}
           onToggleCaption={setShowNarrationCaption}
           onClose={() => setFullscreenEditorOpen(false)}
         />

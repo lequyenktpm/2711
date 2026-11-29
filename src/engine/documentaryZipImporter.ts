@@ -311,6 +311,7 @@ function bindAssetToScene(
       assetId: asset.id,
       ...(assetPath ? { assetPath } : {}),
       videoUrl: asset.url,
+      videoSyncMode: scene.videoSyncMode || 'fit-speed',
     };
   }
   const normApath = assetPath ? normalizeZipEntryPath(assetPath).toLowerCase() : '';
@@ -992,6 +993,7 @@ export async function importDocumentaryZipEntries(
         const numMatch = nextScene.id.match(/(\d+)/);
         const slideNum = numMatch ? Number(numMatch[1]) : sIdx + 1;
         const padded = String(slideNum).padStart(2, '0');
+        const tokenRe = new RegExp(`^(?:slide|scene|sc|s)?[-_]?0*${slideNum}(?:[-_.]|$)`, 'i');
         return (
           m.stem === nextScene.id.toLowerCase() ||
           m.stem === `slide-${padded}` ||
@@ -1000,7 +1002,8 @@ export async function importDocumentaryZipEntries(
           m.stem === `scene-${padded}` ||
           m.stem === `scene-${slideNum}` ||
           m.stem === padded ||
-          m.stem === String(slideNum)
+          m.stem === String(slideNum) ||
+          tokenRe.test(m.stem)
         );
       });
       if (videoHit) {
@@ -1010,6 +1013,7 @@ export async function importDocumentaryZipEntries(
             ...nextScene,
             videoUrl: uploadedVid.url,
             assetId: uploadedVid.id,
+            videoSyncMode: nextScene.videoSyncMode || 'fit-speed',
           };
         }
       }

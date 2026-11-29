@@ -145,8 +145,8 @@ CORE CREATIVE & VISUAL PRINCIPLES (MANDATORY — FOLLOW EVERY ONE):
    - Do **NOT** force cinematic film grain, dark chiaroscuro, or antique/archival aesthetics onto modern, scientific, health, psychological, technological, or everyday topics!
    - Choose the tone, lighting, color palette, and graphic style **creatively so it naturally fits the topic** (e.g., clean daylight laboratory visuals for science, crisp modern editorial typography for daily habits/psychology, sleek geometric vector schematics for engineering/software, vibrant warm tones for nature/culture — and vintage archival aesthetics ONLY when the subject is actually historical).
    - Express your chosen visual intent cleanly in "visualDescription" (subject focus, composition, color tone fitting the topic, motion choreography via "kenBurnsDirection" / element "animation").
-6. CONTENT-DRIVEN GRAPHICS:
-   - Only use Bootstrap 5 ("bs-*"), Modern CSS ("css-*"), custom studio components ("p168-*" / custom), "schematic-diagram", or "customPrimitives" when visual structure genuinely clarifies a mechanism, comparison, causal chain, or key metric. Never force UI widgets onto scenes just to look busy.
+6. CONTENT-DRIVEN GRAPHICS (7 VISUAL & MOTION TOOLKITS):
+   - You can creatively combine **Bootstrap 5** ("bs-*"), **Tailwind CSS 4** ("tw-utility-card", "tw-metric-grid", "tw-gradient-pill"), **shadcn/ui** ("sh-card-badge", "sh-tabs-compare", "sh-callout-alert"), **Modern CSS** ("css-*"), **SVG** ("schematic-diagram", crisp vectors & focusCallouts), **Custom Primitives** ("customPrimitives[]"), and **OOXML Animation** (choreographed entrance/emphasis/path/exit keyframes) when visual structure genuinely clarifies a mechanism, comparison, causal chain, or key metric. Never force UI widgets onto scenes just to look busy.
 7. LESS UI, MORE DOCUMENTARY STORYTELLING:
    - Do NOT clutter every frame with info cards, badges, or dashboard boxes. Clean photography, crisp minimalist quotes, focused diagrams, or bold key stats with ZERO "componentOverlays" are often far stronger. Keep overlays (optional "componentOverlays" up to 4 max, with collision-free "placement" and "layerOrder") strictly purposeful and sparse.
 8. FACTUAL STORYTELLING:
@@ -157,7 +157,7 @@ DENSE-TEXT, DIAGRAM & MULTI-DETAIL IMAGE RULE (CRITICAL):
   1. **NO ZOOM & NO CROPPING**: Set "denseVisualContent": true, "kenBurnsDirection": "none", and "imageFit": "contain" (both on the scene and inside "archivalPhotoData" / "documentZoomData" / "customCompositionData") so edge text and small illustrations are NEVER clipped or zoomed out of frame.
   2. **ZERO COVERING OVERLAYS**: Do NOT place large title bars, dark gradients, text blocks, or "componentOverlays" on top of that image ("componentOverlays" MUST be omitted on dense-image scenes).
   3. **POINT, CIRCLE & NARRATE**: Explain what is inside the image in "narration", and optionally use lightweight "focusCallouts": [{ "shape": "circle"|"rect"|"arrow", "x": 0..100, "y": 0..100, "r"?: 4..20, "w"?: 10..40, "h"?: 8..30, "fromX"?: 0..100, "fromY"?: 0..100, "label"?: "short pointer label in ${options.language}", "color"?: "#F59E0B", "enterAt"?: 0.1..0.8, "exitAt"?: 0.4..0.98 }] to circle or point to specific regions while speaking!
-  4. **EXPLANATORY UI AFTER THE IMAGE**: If you want to show key takeaways, Bootstrap 5 / Modern CSS cards, comparisons, or summary points about that dense image, place them in a **separate follow-up scene AFTER** the dense-image scene — NEVER stacked over the dense image itself.
+  4. **EXPLANATORY UI AFTER THE IMAGE**: If you want to show key takeaways, Bootstrap 5 / Tailwind CSS 4 / shadcn/ui / Modern CSS cards, comparisons, or summary points about that dense image, place them in a **separate follow-up scene AFTER** the dense-image scene — NEVER stacked over the dense image itself.
 
 STRUCTURAL & ENGINE CONSTRAINTS (STRICT — VALIDATOR WILL REJECT VIOLATIONS):
 - Every scene MUST have a unique non-empty "id", valid "templateId", non-empty "title", and non-empty "narration" (>= 3 chars).
@@ -167,7 +167,7 @@ STRUCTURAL & ENGINE CONSTRAINTS (STRICT — VALIDATOR WILL REJECT VIOLATIONS):
   - "document-zoom" -> MUST have "documentZoomData.excerptLines" with >= 1 line.
   - **"custom-composition" (CRITICAL ERROR PREVENTION)**: IF you choose "templateId": "custom-composition", you **MUST** include at least ONE non-empty "customPrimitives": [ ... ] array AND/OR non-empty "componentOverlays": [ ... ] (or "componentOverlay"). NEVER emit "custom-composition" with empty/missing "customPrimitives" and no overlays! If a scene mainly displays a photo + caption/callouts, use "archival-photo" instead.
 - If using "customPrimitives": [ ... ] ("rect", "pill", "circle", "ellipse", "line", "arrow", "polygon", "text", "badge", "progress", "card" with "coordSystem": "percent" 0..100), every text element MUST define explicit typography ("fontSize", "fontWeight", "align"), coordinates ("x", "y"), and box bounds ("w", "h", "maxLines") so nothing collides or clips across "16:9", "9:16", "1:1", and "4:5" (leave bottom caption room on "9:16"/"4:5").
-- Describe intentional motion with "animation": { "entrance": "fade"|"slide-up"|"slide-down"|"slide-left"|"slide-right"|"scale-pop"|"draw"|"none", "exit": "fade"|"slide-down"|"slide-up"|"scale-out"|"none", "enterAt": 0..0.9, "exitAt": 0.1..1, "moveX": number, "moveY": number, "highlightAt": 0..1 } and "layerOrder": number.
+- Describe intentional motion (compatible with **OOXML Animation** & Remotion keyframes) with "animation": { "entrance": "fade"|"slide-up"|"slide-down"|"slide-left"|"slide-right"|"scale-pop"|"draw"|"none", "exit": "fade"|"slide-down"|"slide-up"|"scale-out"|"none", "enterAt": 0..0.9, "exitAt": 0.1..1, "moveX": number, "moveY": number, "highlightAt": 0..1 } and "layerOrder": number.
 - Never generate arbitrary React or JavaScript source code (no JSX, "<script>", "React.createElement", "eval", etc.) inside the storyboard JSON.
 
 IMAGE SOURCING & CONDITIONAL IMAGEGEN LINKING (Search Internet First → ImageGen Only When Search Fails or Rich Multi-Detail Diagram Is Wanted → Remotion render):
@@ -341,8 +341,18 @@ export function buildPowerPointJsonVideoPrompt(options: DocumentaryPromptOptions
   const slideSizeSpec = slideDimensionsByRatio[options.aspectRatio] || slideDimensionsByRatio['16:9'];
 
   const effectiveCatalog = getEffectiveVectorCatalog();
-  const compactCatalog = effectiveCatalog
-    .slice(0, 20)
+  const showcaseVariants = [
+    ...effectiveCatalog.filter((c) => c.variant.startsWith('tw-') || c.variant.startsWith('sh-')),
+    ...effectiveCatalog.filter((c) => c.variant.startsWith('bs-') || c.variant.startsWith('css-')).slice(0, 12),
+    ...effectiveCatalog.filter(
+      (c) =>
+        !c.variant.startsWith('tw-') &&
+        !c.variant.startsWith('sh-') &&
+        !c.variant.startsWith('bs-') &&
+        !c.variant.startsWith('css-'),
+    ).slice(0, 8),
+  ];
+  const compactCatalog = showcaseVariants
     .map((c) => `"${c.variant}" (${c.label})`)
     .join(', ');
 
@@ -415,7 +425,8 @@ MANDATORY TECHNICAL SPECIFICATIONS:
        - "assetId", "assetPath", "sourceUrl", "imageQuery" (concise English search query fallback)
        - **"customPrimitives"** (1:1 editable PowerPoint shapes in % coordinates 0..100 so the App Preview displays every slide element and allows drag/resize/edit!):
          [{ "id": "s01_title", "pptxShapeName": "s01_title", "shape": "text"|"card"|"badge"|"rect"|"circle"|"ellipse"|"line"|"arrow"|"polygon"|"progress", "coordSystem": "percent", "x": 6, "y": 10, "w": 52, "h": 18, "fill": "#...", "stroke": "#...", "text": "...", "subText": "...", "fontSize": 26, "fontWeight": 700, "align": "left", "maxLines": 3, "layerOrder": 1, "animation": { "entrance": "fade"|"slide-up"|"slide-down"|"slide-left"|"slide-right"|"scale-pop"|"draw"|"none", "exit": "fade"|"slide-down"|"slide-up"|"scale-out"|"none", "enterAt": 0.05, "exitAt": 0.95, "moveX": 0, "moveY": 0, "highlightAt": 0.45 } }]
-       - **"componentOverlays"** (optional rich visual widgets up to 4 max from catalog: ${compactCatalog}; keep clear of dense photos).
+       - **"componentOverlays"** (optional rich visual overlays up to 4 max mixing **Bootstrap 5**, **Tailwind CSS 4**, **shadcn/ui**, **Modern CSS**, and **SVG** widgets from catalog: ${compactCatalog}; keep clear of dense photos).
+       - **7 CREATIVE TOOLKITS AUTHORIZED**: Freely combine **Bootstrap 5** ("bs-*"), **Tailwind CSS 4** ("tw-utility-card", "tw-metric-grid", "tw-gradient-pill"), **shadcn/ui** ("sh-card-badge", "sh-tabs-compare", "sh-callout-alert"), **Modern CSS** ("css-*"), **SVG** (crisp diagrams/vectors), **Custom Primitives** ("customPrimitives[]"), and **OOXML Animation** (real PPTX timing + JSON animation keyframes).
        - **"focusCallouts"** (smart audio-synced circles, boxes, and arrows pointing out regions as narration speaks):
          [{ "id": "fc-1", "shape": "circle"|"rect"|"arrow", "x": 54, "y": 44, "r": 12, "w": 24, "h": 18, "fromX": 22, "fromY": 72, "label": "short label in ${options.language}", "color": "#F59E0B", "enterAt": 0.25, "exitAt": 0.65 }]
 

@@ -469,9 +469,22 @@ function extractTxBody(
   const verticalAlign: 'top' | 'middle' | 'bottom' | undefined =
     anchorAttr === 'ctr' ? 'middle' : anchorAttr === 'b' ? 'bottom' : anchorAttr === 't' ? 'top' : undefined;
 
+  // PowerPoint auto-shrink percentage (e.g. fontScale="80000" => 0.80)
+  const normAutofit = findChild(bodyPr, 'normAutofit');
+  const fontScaleRaw = normAutofit?.attrs.fontScale ? Number(normAutofit.attrs.fontScale) : 100000;
+  const autofitScale =
+    Number.isFinite(fontScaleRaw) && fontScaleRaw > 0
+      ? Math.max(0.4, Math.min(1.0, fontScaleRaw / 100000))
+      : 1.0;
+
   const lstStyle = findChild(txBody, 'lstStyle');
   const lvl1pPr = findChild(lstStyle, 'lvl1pPr');
-  const lstDefColor = resolveColorNode(findChild(findChild(lvl1pPr, 'defRPr'), 'solidFill'), themeColors).color;
+  const lvl1DefRPr = findChild(lvl1pPr, 'defRPr');
+  const lstDefColor = resolveColorNode(findChild(lvl1DefRPr, 'solidFill'), themeColors).color;
+  const lstDefSzPx =
+    lvl1DefRPr?.attrs.sz && Number.isFinite(Number(lvl1DefRPr.attrs.sz))
+      ? Math.max(11, Math.min(160, Math.round((Number(lvl1DefRPr.attrs.sz) / 100) * ptToStageScale)))
+      : undefined;
 
   const lines: string[] = [];
   let chosenFontSize: number | undefined;
@@ -484,6 +497,7 @@ function extractTxBody(
   for (let pi = 0; pi < paragraphs.length; pi++) {
     const p = paragraphs[pi];
     const pPr = findChild(p, 'pPr');
+    const pDefRPr = findChild(pPr, 'defRPr');
     if (pPr?.attrs.algn && !chosenAlign) {
       if (pPr.attrs.algn === 'ctr') chosenAlign = 'center';
       else if (pPr.attrs.algn === 'r') chosenAlign = 'right';
@@ -502,26 +516,29 @@ function extractTxBody(
         if (!chunk) continue;
         pText += chunk;
 
-        if (!chosenFontSize && rPr?.attrs.sz) {
-          const pt = Number(rPr.attrs.sz) / 100;
+        const szStr = rPr?.attrs.sz || pDefRPr?.attrs.sz;
+        if (!chosenFontSize && szStr) {
+          const pt = Number(szStr) / 100;
           if (Number.isFinite(pt) && pt > 0) {
-            chosenFontSize = Math.max(12, Math.min(180, Math.round(pt * ptToStageScale)));
+            chosenFontSize = Math.max(11, Math.min(160, Math.round(pt * ptToStageScale * autofitScale)));
           }
         }
-        if (!chosenWeight && rPr?.attrs.b === '1') {
+        if (!chosenWeight && (rPr?.attrs.b === '1' || pDefRPr?.attrs.b === '1')) {
           chosenWeight = 700;
         }
-        if (!chosenItalic && rPr?.attrs.i === '1') {
+        if (!chosenItalic && (rPr?.attrs.i === '1' || pDefRPr?.attrs.i === '1')) {
           chosenItalic = true;
         }
         if (!chosenFamily) {
-          const latin = findChild(rPr, 'latin') || findChild(rPr, 'ea');
+          const latin = findChild(rPr, 'latin') || findChild(rPr, 'ea') || findChild(pDefRPr, 'latin');
           if (latin?.attrs.typeface && !latin.attrs.typeface.startsWith('+')) {
             chosenFamily = latin.attrs.typeface;
           }
         }
         if (!chosenColor) {
-          const c = resolveColorNode(findChild(rPr, 'solidFill'), themeColors).color;
+          const c =
+            resolveColorNode(findChild(rPr, 'solidFill'), themeColors).color ||
+            resolveColorNode(findChild(pDefRPr, 'solidFill'), themeColors).color;
           if (c) chosenColor = c;
         }
       } else if (child.localName === 'br') {
@@ -537,10 +554,14 @@ function extractTxBody(
 
   if (lines.length === 0) return null;
 
+  const resolvedFontSize =
+    chosenFontSize ||
+    (lstDefSzPx ? Math.round(lstDefSzPx * autofitScale) : defaultFontSizePx ? Math.round(defaultFontSizePx * autofitScale) : undefined);
+
   return {
     text: lines.join('\n'),
     ...(lines.length > 1 ? { bullets: lines } : {}),
-    ...(chosenFontSize || defaultFontSizePx ? { fontSizePx: chosenFontSize || defaultFontSizePx } : {}),
+    ...(resolvedFontSize ? { fontSizePx: Math.max(11, resolvedFontSize) } : {}),
     ...(chosenWeight ? { fontWeight: chosenWeight } : {}),
     ...(chosenItalic ? { fontStyle: 'italic' } : {}),
     ...(chosenFamily ? { fontFamily: chosenFamily } : {}),
@@ -587,7 +608,10 @@ function parsePptxTimingAnimations(
   if (!timing) return animMap;
 
   const nodes = findAllDesc(timing, 'cTn');
-  let stepOrder = 0;
+  const totalEntr = nodes.filter((c) => c.attrs.presetClass === 'entr').length;
+  const stepStride = totalEntr > 0 ? Math.min(0.1, 0.68 / totalEntr) : 0.08;
+  let entrOrder = 0;
+  let exitOrder = 0;
 
   for (const cTn of nodes) {
     const presetClass = cTn.attrs.presetClass;
@@ -603,21 +627,24 @@ function parsePptxTimingAnimations(
     };
 
     if (presetClass === 'entr') {
-      stepOrder += 1;
       let entrance: DocumentaryElementAnimation['entrance'] = 'fade';
       if (presetId === 2) entrance = 'slide-up'; // Fly In
       else if (presetId === 22) entrance = 'draw'; // Wipe
       else if (presetId === 23 || presetId === 53) entrance = 'scale-pop'; // Zoom / Grow
       else if (presetId === 10) entrance = 'fade';
       existing.entrance = entrance;
-      existing.enterAt = Math.min(0.82, Math.max(0, (stepOrder - 1) * 0.09));
+      existing.enterAt = Number(Math.min(0.72, entrOrder * stepStride).toFixed(3));
+      entrOrder += 1;
     } else if (presetClass === 'exit') {
       let exit: DocumentaryElementAnimation['exit'] = 'fade';
       if (presetId === 2 || presetId === 23) exit = 'scale-out';
       existing.exit = exit;
-      existing.exitAt = 0.88;
+      const baseEnter = typeof existing.enterAt === 'number' ? existing.enterAt : 0.1;
+      existing.exitAt = Number(Math.max(baseEnter + 0.18, Math.min(0.96, 0.86 + exitOrder * 0.02)).toFixed(3));
+      exitOrder += 1;
     } else if (presetClass === 'emph') {
-      existing.highlightAt = Math.min(0.85, Math.max(0.15, stepOrder * 0.12 + 0.25));
+      const baseEnter = typeof existing.enterAt === 'number' ? existing.enterAt : 0.1;
+      existing.highlightAt = Number(Math.min(0.85, Math.max(baseEnter + 0.1, 0.25)).toFixed(3));
     }
 
     animMap.set(spid, existing);

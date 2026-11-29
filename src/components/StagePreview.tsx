@@ -33,9 +33,11 @@ import {
 import { buildLeveledOutputStem } from '../engine/outputNaming';
 import { downloadTextAsPlainFile } from '../utils/safeFileDownload';
 import {
+  inferLangFromTextSample,
   VideoDescriptionOutput,
   VideoDescriptionStyle,
 } from '../engine/videoDescriptionBuilder';
+import { getLocalizedOutroDefaults, isDefaultOutroPair } from '../engine/eduStudioEffects';
 import { BACKGROUND_PRESETS } from '../engine/backgroundPresets';
 import {
   ensureProjectAssetsLoaded,
@@ -1065,6 +1067,14 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
                             watermarkEnabled: false,
                           });
                         } else {
+                          const inferredLang =
+                            inferLangFromTextSample(
+                              [project.title, ...project.cues.slice(0, 8).map((c) => c.text)].join(' '),
+                            ) || 'en';
+                          const localizedOutro = getLocalizedOutroDefaults(inferredLang);
+                          const keepCustomOutro =
+                            wmConfig.outroLine1?.trim() &&
+                            !isDefaultOutroPair(wmConfig.outroLine1, wmConfig.outroLine2);
                           onChangeWatermark({
                             ...DEFAULT_WATERMARK_CONFIG,
                             ...wmConfig,
@@ -1073,8 +1083,12 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
                             introTitle: wmConfig.introTitle?.trim() || '',
                             introSubtitle: wmConfig.introSubtitle?.trim() || 'Nghe kỹ & luyện nói theo nhịp',
                             outroSeconds: Math.max(3, Number(wmConfig.outroSeconds || 0)),
-                            outroLine1: wmConfig.outroLine1?.trim() || 'Thanks for watching!',
-                            outroLine2: wmConfig.outroLine2?.trim() || 'Subscribe & Practice daily',
+                            outroLine1: keepCustomOutro
+                              ? wmConfig.outroLine1.trim()
+                              : localizedOutro.outroLine1,
+                            outroLine2: keepCustomOutro
+                              ? wmConfig.outroLine2?.trim() || ''
+                              : localizedOutro.outroLine2,
                             watermarkEnabled: true,
                             watermarkText: wmConfig.watermarkText?.trim() || '@KineticSub',
                           });
